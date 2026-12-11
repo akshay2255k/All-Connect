@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "firebase_db_url": "https://all-connect2255-default-rtdb.asia-southeast1.firebasedatabase.app",
+  "named_tunnel_token": "",
+  "custom_wss_url": ""
+}

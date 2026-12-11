@@ -1,0 +1,993 @@
+package com.appu.allconnect.mobile_app
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.util.Base64
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.Executors
+
+class KeepAliveService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "all_connect_keep_alive"
+        const val TRANSFER_PROGRESS_CHANNEL_ID = "all_connect_transfer_progress"
+        const val TRANSFER_DONE_CHANNEL_ID = "all_connect_transfer_done"
+        const val BATTERY_ALERTS_CHANNEL_ID = "all_connect_battery_alerts"
+
+        const val NOTIF_ID = 1001
+        const val TRANSFER_PROGRESS_NOTIF_ID = 1002
+        const val TRANSFER_DONE_NOTIF_ID = 1003
+        const val BATTERY_ALERT_NOTIF_ID = 1004
+
+        const val ACTION_START = "all_connect.ACTION_START"
+        const val ACTION_UPDATE = "all_connect.ACTION_UPDATE"
+        const val ACTION_STOP = "all_connect.ACTION_STOP"
+        const val ACTION_SYNC_CLIPBOARD = "all_connect.ACTION_SYNC_CLIPBOARD"
+        const val ACTION_SEND_FILES = "all_connect.ACTION_SEND_FILES"
+        const val ACTION_RECEIVE_FILES = "all_connect.ACTION_RECEIVE_FILES"
+        const val ACTION_CANCEL_TRANSFER = "all_connect.ACTION_CANCEL_TRANSFER"
+        const val ACTION_HANDOFF_LINK = "all_connect.ACTION_HANDOFF_LINK"
+
+        const val EXTRA_STATUS = "status"
+        const val EXTRA_FILE_URIS = "file_uris"
+        const val EXTRA_BATCH_ID = "batch_id"
+        const val EXTRA_HANDOFF_URL = "handoff_url"
+
+        @Volatile
+        var onClipboardCaptured: ((String) -> Unit)? = null
+
+        @Volatile
+        var onClipboardImageCaptured: ((String) -> Unit)? = null
+
+        @Volatile
+        var onLinkShared: ((String) -> Unit)? = null
+
+        @Volatile
+        var pendingSharedLink: String? = null
+
+        @Volatile
+        var onTransferProgress: ((Map<String, Any>) -> Unit)? = null
+
+        @Volatile
+        var onNetworkChanged: (() -> Unit)? = null
+
+        @Volatile
+        var onBackgroundReconnectTick: (() -> Unit)? = null
+
+        @Volatile
+        var lastTransferEvent: Map<String, Any>? = null
+
+        @Volatile
+        private var peakBatchId: String = ""
+
+        @Volatile
+        private var peakSpeedMBps: Double = 0.0
+
+        @Volatile
+        private var lastPcWriteMs: Long = 0L
+
+        @Volatile
+        private var lastCapturedText: String = ""
+
+        @Volatile
+        private var lastCapturedImageHash: String = ""
+
+        @Volatile
+        private var lastReaderLaunchMs: Long = 0L
+
+        fun isRecentlyWrittenFromPc(): Boolean {
+            return System.currentTimeMillis() - lastPcWriteMs < 2500L
+        }
+
+        fun writeClipboardFromPc(context: Context, text: String): Boolean {
+            if (!AppPowerState.isEnabled(context)) return false
+            return try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                lastPcWriteMs = System.currentTimeMillis()
+                lastCapturedText = text
+                cm.setPrimaryClip(ClipData.newPlainText("All Connect", text))
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        private fun sha256Hex(bytes: ByteArray): String {
+            return try {
+                val md = MessageDigest.getInstance("SHA-256")
+                md.digest(bytes).joinToString("") { "%02x".format(it) }
+            } catch (_: Exception) {
+                bytes.size.toString()
+            }
+        }
+
+        fun writeClipboardImageFromPc(context: Context, imageB64: String): Boolean {
+            if (!AppPowerState.isEnabled(context) || imageB64.isBlank()) return false
+            return try {
+                val raw = Base64.decode(imageB64, Base64.DEFAULT)
+                val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return false
+                val dir = File(context.cacheDir, "clipboard_images")
+                if (!dir.exists()) dir.mkdirs()
+
+                // പഴയ കാഷ് ചിത്രങ്ങൾ വൃത്തിയാക്കുന്നു
+                dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach {
+                    try {
+                        it.delete()
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val outFile = File(dir, "clip_${System.currentTimeMillis()}.png")
+                FileOutputStream(outFile).use { fos ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                }
+
+                val authority = "${context.packageName}.fileprovider"
+                val contentUri = FileProvider.getUriForFile(context, authority, outFile)
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                lastPcWriteMs = System.currentTimeMillis()
+                lastCapturedImageHash = sha256Hex(raw)
+                cm.setPrimaryClip(ClipData.newUri(context.contentResolver, "All Connect Image", contentUri))
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun showBatteryAlertNotification(context: Context, title: String, body: String) {
+            if (!AppPowerState.isEnabled(context)) return
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    nm.getNotificationChannel(BATTERY_ALERTS_CHANNEL_ID) == null
+                ) {
+                    val ch = NotificationChannel(
+                        BATTERY_ALERTS_CHANNEL_ID,
+                        "Smart Battery Alerts",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                    ).apply {
+                        description = "Alerts when laptop battery is full or low"
+                    }
+                    nm.createNotificationChannel(ch)
+                }
+
+                val openIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val openPending = PendingIntent.getActivity(
+                    context,
+                    22,
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = NotificationCompat.Builder(context, BATTERY_ALERTS_CHANNEL_ID)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setAutoCancel(true)
+                    .setContentIntent(openPending)
+                    .build()
+                nm.notify(BATTERY_ALERT_NOTIF_ID, notif)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun deliverCapturedClipboard(text: String) {
+            if (text.isEmpty() || text == lastCapturedText) return
+            if (isRecentlyWrittenFromPc()) return
+            lastCapturedText = text
+            Handler(Looper.getMainLooper()).post {
+                onClipboardCaptured?.invoke(text)
+            }
+        }
+
+        fun tryReadClipboardDirect(context: Context): Boolean {
+            if (!AppPowerState.isEnabled(context)) return false
+            if (!AppPowerState.isBgPrefEnabled(context, "bg_auto_copy")) return false
+            if (isRecentlyWrittenFromPc()) return false
+            return try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    val item = clip.getItemAt(0)
+                    val uri = item.uri
+                    val mimeType = if (uri != null) context.contentResolver.getType(uri) else null
+                    val isImage = (mimeType?.startsWith("image/", ignoreCase = true) == true) ||
+                        (uri != null && clip.description?.hasMimeType("image/*") == true)
+                    if (isImage && uri != null) {
+                        val b64 = readImageUriCompressedB64(context, uri)
+                        if (!b64.isNullOrEmpty()) {
+                            return true
+                        }
+                    }
+
+                    val directText = item.text?.toString() ?: ""
+                    if (directText.isNotEmpty()) {
+                        if (directText != lastCapturedText) {
+                            deliverCapturedClipboard(directText)
+                        }
+                        return true
+                    }
+
+                    // Avoid coerceToText on non-text content URIs (prevents "unable to be received from content URI" warning)
+                    val canReadAsText = uri == null || (mimeType?.startsWith("text/", ignoreCase = true) == true)
+                    if (canReadAsText) {
+                        val text = item.coerceToText(context)?.toString() ?: ""
+                        if (text.isNotEmpty()) {
+                            if (text != lastCapturedText) {
+                                deliverCapturedClipboard(text)
+                            }
+                            return true
+                        }
+                    }
+                }
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        private fun readImageUriCompressedB64(context: Context, uri: Uri): String? {
+            return try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return null
+                if (bytes.isEmpty() || bytes.size > 20 * 1024 * 1024) return null
+                val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+                val maxDim = 1600f
+                val scale = minOf(
+                    maxDim / rawBmp.width.coerceAtLeast(1),
+                    maxDim / rawBmp.height.coerceAtLeast(1),
+                    1.0f
+                )
+                val scaled = if (scale < 0.99f) {
+                    Bitmap.createScaledBitmap(
+                        rawBmp,
+                        (rawBmp.width * scale).toInt().coerceAtLeast(1),
+                        (rawBmp.height * scale).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else {
+                    rawBmp
+                }
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+                val compressed = baos.toByteArray()
+                val hash = sha256Hex(compressed)
+                if (hash == lastCapturedImageHash) return ""
+                lastCapturedImageHash = hash
+                val b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
+                Handler(Looper.getMainLooper()).post {
+                    onClipboardImageCaptured?.invoke(b64)
+                }
+                b64
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun requestClipboardRead(context: Context, forceActivity: Boolean = false) {
+            if (!AppPowerState.isEnabled(context)) return
+            if (!AppPowerState.isBgPrefEnabled(context, "bg_auto_copy")) return
+            if (isRecentlyWrittenFromPc()) return
+            if (!forceActivity && tryReadClipboardDirect(context)) {
+                return
+            }
+            if (!forceActivity && !AppPowerState.isBgPrefEnabled(context, "bg_overlay_copy")) {
+                return
+            }
+
+            val now = System.currentTimeMillis()
+            if (!forceActivity && now - lastReaderLaunchMs < 700L) return
+            lastReaderLaunchMs = now
+
+            val canOverlay =
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+            if (!forceActivity && !canOverlay) return
+
+            try {
+                val intent = Intent(context, ClipboardReaderActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                    )
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var clipboardManager: ClipboardManager? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastTransportType: Int = -1
+    private var logProcess: Process? = null
+    private var logThread: Thread? = null
+    private val transferExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var isRunning = false
+
+    @Volatile
+    private var isForegroundStarted = false
+
+    @Volatile
+    private var lastTriggerMs: Long = 0L
+
+    private var currentStatus = "Background sync active"
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val networkNotifyRunnable = Runnable {
+        if (isRunning && AppPowerState.isEnabled(this)) {
+            onNetworkChanged?.invoke()
+        }
+    }
+
+    private val directPollRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
+            tryReadClipboardDirect(this@KeepAliveService)
+            mainHandler.postDelayed(this, 1200L)
+        }
+    }
+
+    private val reconnectTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
+            NativeBridge.triggerBackgroundReconnect(this@KeepAliveService)
+            onBackgroundReconnectTick?.invoke()
+            mainHandler.postDelayed(this, 8_000L)
+        }
+    }
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (!AppPowerState.isEnabled(this)) return@OnPrimaryClipChangedListener
+        if (!AppPowerState.isBgPrefEnabled(this, "bg_auto_copy")) return@OnPrimaryClipChangedListener
+        if (isRecentlyWrittenFromPc()) return@OnPrimaryClipChangedListener
+        if (!tryReadClipboardDirect(this)) {
+            requestClipboardRead(this)
+        }
+    }
+
+    private var bluetoothReceiver: android.content.BroadcastReceiver? = null
+    private val btReconnectRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
+            PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService)
+            mainHandler.postDelayed(this, 30_000L)
+        }
+    }
+
+    private fun registerBluetoothWatcher() {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (!AppPowerState.isEnabled(this@KeepAliveService)) return
+                val act = intent?.action ?: return
+                if (act == android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED) {
+                    val state = intent.getIntExtra(
+                        android.bluetooth.BluetoothAdapter.EXTRA_STATE,
+                        android.bluetooth.BluetoothAdapter.ERROR
+                    )
+                    if (state == android.bluetooth.BluetoothAdapter.STATE_ON) {
+                        mainHandler.postDelayed({
+                            PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = true)
+                        }, 1500L)
+                    }
+                } else if (act == android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED ||
+                    act == android.bluetooth.BluetoothDevice.ACTION_BOND_STATE_CHANGED
+                ) {
+                    mainHandler.postDelayed({
+                        PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService)
+                    }, 3000L)
+                }
+            }
+        }
+        try {
+            val filter = android.content.IntentFilter().apply {
+                addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED)
+                addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                addAction(android.bluetooth.BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            }
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            bluetoothReceiver = receiver
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        if (!AppPowerState.isEnabled(this)) {
+            isRunning = false
+            return
+        }
+        isRunning = true
+        createNotificationChannels()
+        acquireWifiLock()
+        registerNetworkWatcher()
+        registerBluetoothWatcher()
+        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboardManager?.addPrimaryClipChangedListener(clipListener)
+        PhoneCallMonitor.start(this)
+        mainHandler.postDelayed(directPollRunnable, 1200L)
+        mainHandler.postDelayed(reconnectTickRunnable, 8_000L)
+        mainHandler.postDelayed(btReconnectRunnable, 5_000L)
+        startLogcatClipboardWatcher()
+    }
+
+    private fun scheduleNetworkNotify() {
+        mainHandler.removeCallbacks(networkNotifyRunnable)
+        mainHandler.postDelayed(networkNotifyRunnable, 550L)
+    }
+
+    private fun registerNetworkWatcher() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            connectivityManager = cm
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scheduleNetworkNotify()
+                }
+
+                override fun onLost(network: Network) {
+                    lastTransportType = -1
+                    scheduleNetworkNotify()
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    caps: NetworkCapabilities
+                ) {
+                    val transport = when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
+                        else -> 0
+                    }
+                    if (lastTransportType != -1 && transport != lastTransportType) {
+                        lastTransportType = transport
+                        scheduleNetworkNotify()
+                    } else {
+                        lastTransportType = transport
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopForegroundAndClean() {
+        TurboTransferEngine.cancelCurrentTransfer()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIF_ID)
+            nm.cancel(TRANSFER_PROGRESS_NOTIF_ID)
+        } catch (_: Exception) {
+        }
+        isForegroundStarted = false
+        stopSelf()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!AppPowerState.isEnabled(this) || intent?.action == ACTION_STOP) {
+            stopForegroundAndClean()
+            return START_NOT_STICKY
+        }
+
+        when (intent?.action) {
+            ACTION_SYNC_CLIPBOARD -> {
+                if (!isForegroundStarted) startAsForeground(currentStatus)
+                requestClipboardRead(this, forceActivity = true)
+                return START_STICKY
+            }
+            ACTION_CANCEL_TRANSFER -> {
+                TurboTransferEngine.cancelCurrentTransfer()
+                return START_STICKY
+            }
+            ACTION_HANDOFF_LINK -> {
+                if (!isForegroundStarted) startAsForeground(currentStatus)
+                val sharedUrl = intent.getStringExtra(EXTRA_HANDOFF_URL)?.trim() ?: ""
+                if (sharedUrl.isNotEmpty()) {
+                    val cb = onLinkShared
+                    if (cb != null) {
+                        mainHandler.post { cb.invoke(sharedUrl) }
+                    } else {
+                        pendingSharedLink = sharedUrl
+                        try {
+                            val launch = Intent(this, MainActivity::class.java).apply {
+                                addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                )
+                            }
+                            startActivity(launch)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                return START_STICKY
+            }
+            ACTION_SEND_FILES -> {
+                if (!isForegroundStarted) startAsForeground(currentStatus)
+                val uris = extractUriList(intent)
+                if (uris.isNotEmpty()) {
+                    enqueueFileSend(uris)
+                }
+                return START_STICKY
+            }
+            ACTION_RECEIVE_FILES -> {
+                if (!isForegroundStarted) startAsForeground(currentStatus)
+                val batchId = intent.getStringExtra(EXTRA_BATCH_ID) ?: ""
+                if (batchId.isNotBlank()) {
+                    enqueueFileReceive(batchId)
+                }
+                return START_STICKY
+            }
+            ACTION_UPDATE -> {
+                currentStatus = intent.getStringExtra(EXTRA_STATUS) ?: currentStatus
+                if (isForegroundStarted) {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIF_ID, buildNotification(currentStatus))
+                } else {
+                    startAsForeground(currentStatus)
+                }
+                return START_STICKY
+            }
+            ACTION_START, null -> {
+                currentStatus = intent?.getStringExtra(EXTRA_STATUS) ?: currentStatus
+                startAsForeground(currentStatus)
+                return START_STICKY
+            }
+            else -> {
+                currentStatus = intent?.getStringExtra(EXTRA_STATUS) ?: currentStatus
+                startAsForeground(currentStatus)
+                return START_STICKY
+            }
+        }
+    }
+
+    private fun extractUriList(intent: Intent): List<Uri> {
+        val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(EXTRA_FILE_URIS, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableArrayListExtra(EXTRA_FILE_URIS)
+        }
+        if (list != null && list.isNotEmpty()) return list
+
+        val fromClip = mutableListOf<Uri>()
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { fromClip.add(it) }
+            }
+        }
+        return fromClip
+    }
+
+    private fun enqueueFileSend(uris: List<Uri>) {
+        transferExecutor.execute {
+            val wakeLock = acquireTransferWakeLock()
+            try {
+                TurboTransferEngine.sendFiles(applicationContext, uris) { event ->
+                    handleTransferEvent(event)
+                }
+            } finally {
+                releaseWakeLock(wakeLock)
+            }
+        }
+    }
+
+    private fun enqueueFileReceive(batchId: String) {
+        transferExecutor.execute {
+            val wakeLock = acquireTransferWakeLock()
+            try {
+                TurboTransferEngine.receiveFiles(applicationContext, batchId) { event ->
+                    handleTransferEvent(event)
+                }
+            } finally {
+                releaseWakeLock(wakeLock)
+            }
+        }
+    }
+
+    private fun acquireTransferWakeLock(): PowerManager.WakeLock? {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AllConnect:TurboTransfer").apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun releaseWakeLock(wl: PowerManager.WakeLock?) {
+        try {
+            if (wl?.isHeld == true) wl.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun formatDuration(totalSec: Int): String {
+        val safe = maxOf(0, totalSec)
+        val hrs = safe / 3600
+        val mins = (safe % 3600) / 60
+        val secs = safe % 60
+        return if (hrs > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        }
+    }
+
+    private fun formatSpeed(speedMbps: Double, speedMBps: Double): String {
+        return String.format(Locale.US, "%.0f Mbps (%.1f MB/s)", speedMbps, speedMBps)
+    }
+
+    private fun handleTransferEvent(event: TransferProgressEvent) {
+        if (event.batchId != peakBatchId) {
+            peakBatchId = event.batchId
+            peakSpeedMBps = 0.0
+        }
+        if (event.speedMBps > peakSpeedMBps) {
+            peakSpeedMBps = event.speedMBps
+        }
+
+        val map = event.toMap().toMutableMap()
+        map["peakSpeedMBps"] = peakSpeedMBps
+        map["peakSpeedMbps"] = peakSpeedMBps * 8.0
+
+        lastTransferEvent = map
+        mainHandler.post {
+            onTransferProgress?.invoke(map)
+        }
+        updateTransferNotifications(event)
+    }
+
+    private fun updateTransferNotifications(event: TransferProgressEvent) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            10,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val timeText = formatDuration(event.elapsedSec)
+        val speedText = formatSpeed(event.speedMbps, event.speedMBps)
+
+        if (event.active) {
+            val cancelIntent = Intent(this, KeepAliveService::class.java).apply {
+                action = ACTION_CANCEL_TRANSFER
+            }
+            val cancelPending = PendingIntent.getService(
+                this,
+                11,
+                cancelIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val verb = if (event.direction == "receive") "Receiving" else "Sending"
+            val title = "$verb ${event.currentIndex}/${event.totalFiles} • ${event.percent}% • $timeText"
+            val shortLine = if (event.status == "connecting") {
+                "${event.message} • ${event.mode}"
+            } else {
+                "$speedText • ${event.mode}"
+            }
+            val expandedText = if (event.status == "connecting") {
+                "${event.message}\n${event.mode} • Time: $timeText"
+            } else {
+                "${event.fileName}\n$speedText • Time: $timeText\n${event.mode}"
+            }
+
+            val notif = NotificationCompat.Builder(this, TRANSFER_PROGRESS_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(shortLine)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(expandedText))
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setProgress(100, event.percent, event.status == "connecting")
+                .setContentIntent(openPending)
+                .addAction(0, "Cancel", cancelPending)
+                .build()
+
+            nm.notify(TRANSFER_PROGRESS_NOTIF_ID, notif)
+            return
+        }
+
+        nm.cancel(TRANSFER_PROGRESS_NOTIF_ID)
+
+        if (event.status == "completed") {
+            val title = if (event.direction == "receive") {
+                "All Connect • Files Received ($timeText)"
+            } else {
+                "All Connect • Transfer Complete ($timeText)"
+            }
+            val body = "${event.message} • Avg $speedText • ${event.mode}"
+            val doneNotif = NotificationCompat.Builder(this, TRANSFER_DONE_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setAutoCancel(true)
+                .setContentIntent(openPending)
+                .build()
+            nm.notify(TRANSFER_DONE_NOTIF_ID, doneNotif)
+        } else if (event.status == "error" || event.status == "cancelled") {
+            val title = if (event.status == "cancelled") {
+                "All Connect • Transfer Cancelled"
+            } else {
+                "All Connect • Transfer Failed"
+            }
+            val errNotif = NotificationCompat.Builder(this, TRANSFER_DONE_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(event.message)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setAutoCancel(true)
+                .setContentIntent(openPending)
+                .build()
+            nm.notify(TRANSFER_DONE_NOTIF_ID, errNotif)
+        }
+    }
+
+    private fun startAsForeground(statusText: String) {
+        val notification = buildNotification(statusText)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            isForegroundStarted = true
+        } catch (_: Exception) {
+            try {
+                startForeground(NOTIF_ID, notification)
+                isForegroundStarted = true
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun createNotificationChannels() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+            val mainChannel = NotificationChannel(
+                CHANNEL_ID,
+                "All Connect Background Sync",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps your laptop connected and syncs clipboard in background"
+                setShowBadge(false)
+            }
+
+            val progressChannel = NotificationChannel(
+                TRANSFER_PROGRESS_CHANNEL_ID,
+                "File Transfer Progress",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Live progress bar for file transfers"
+                setShowBadge(false)
+            }
+
+            val doneChannel = NotificationChannel(
+                TRANSFER_DONE_CHANNEL_ID,
+                "File Transfer Alerts",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Notifies when files finish sending or receiving"
+            }
+
+            val batteryChannel = NotificationChannel(
+                BATTERY_ALERTS_CHANNEL_ID,
+                "Smart Battery Alerts",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Alerts when laptop battery is full or low"
+            }
+
+            nm.createNotificationChannel(mainChannel)
+            nm.createNotificationChannel(progressChannel)
+            nm.createNotificationChannel(doneChannel)
+            nm.createNotificationChannel(batteryChannel)
+        }
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val syncIntent = Intent(this, KeepAliveService::class.java).apply {
+            action = ACTION_SYNC_CLIPBOARD
+        }
+        val syncPending = PendingIntent.getService(
+            this,
+            1,
+            syncIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("All Connect")
+            .setContentText(statusText)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openPending)
+            .addAction(0, "Send Clipboard", syncPending)
+            .build()
+    }
+
+    private fun acquireWifiLock() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "AllConnect:WifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startLogcatClipboardWatcher() {
+        val hasReadLogs = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_LOGS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasReadLogs) return
+
+        logThread = Thread {
+            try {
+                logProcess = Runtime.getRuntime().exec(
+                    arrayOf("logcat", "-T", "1", "-s", "ClipboardService")
+                )
+                val reader = BufferedReader(InputStreamReader(logProcess!!.inputStream))
+                while (isRunning && AppPowerState.isEnabled(this)) {
+                    val line = reader.readLine() ?: break
+                    val lower = line.lowercase()
+                    if (lower.contains(packageName.lowercase()) && lower.contains("clipboard")) {
+                        val now = System.currentTimeMillis()
+                        if (isRecentlyWrittenFromPc()) continue
+                        if (now - lastTriggerMs < 600L) continue
+                        lastTriggerMs = now
+                        mainHandler.post { requestClipboardRead(this@KeepAliveService) }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // റീസന്റ് ആപ്സിൽ നിന്ന് സ്വൈപ്പ് ചെയ്തു കളഞ്ഞാലും ബാക്ക്ഗ്രൗണ്ട് കണക്ഷൻ തുടരാൻ ഫോർഗ്രൗണ്ട് സർവീസ് നിലനിർത്തുന്നു
+        if (AppPowerState.isEnabled(applicationContext)) {
+            NativeBridge.getOrCreateEngine(applicationContext)
+            startAsForeground(currentStatus)
+            val restartIntent = Intent(applicationContext, KeepAliveService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_STATUS, currentStatus)
+            }
+            try {
+                ContextCompat.startForegroundService(applicationContext, restartIntent)
+            } catch (_: Exception) {
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        isForegroundStarted = false
+        PhoneCallMonitor.stop(this)
+        TurboTransferEngine.cancelCurrentTransfer()
+        mainHandler.removeCallbacks(directPollRunnable)
+        mainHandler.removeCallbacks(networkNotifyRunnable)
+        mainHandler.removeCallbacks(reconnectTickRunnable)
+        mainHandler.removeCallbacks(btReconnectRunnable)
+        bluetoothReceiver?.let { br ->
+            try {
+                unregisterReceiver(br)
+            } catch (_: Exception) {
+            }
+        }
+        bluetoothReceiver = null
+        networkCallback?.let { cb ->
+            try {
+                connectivityManager?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
+        transferExecutor.shutdownNow()
+        try {
+            clipboardManager?.removePrimaryClipChangedListener(clipListener)
+        } catch (_: Exception) {
+        }
+        try {
+            logProcess?.destroy()
+        } catch (_: Exception) {
+        }
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}

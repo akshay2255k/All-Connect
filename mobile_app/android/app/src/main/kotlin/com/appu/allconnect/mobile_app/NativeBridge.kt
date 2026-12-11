@@ -1,0 +1,1272 @@
+package com.appu.allconnect.mobile_app
+
+import android.Manifest
+import android.app.Activity
+import android.app.NotificationManager
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.Process
+import android.provider.Settings
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import io.flutter.FlutterInjector
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineCache
+import io.flutter.embedding.engine.dart.DartExecutor
+import io.flutter.plugin.common.MethodChannel
+import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
+
+object NativeBridge {
+
+    const val ENGINE_ID = "all_connect_engine"
+    private const val CHANNEL = "all_connect/native"
+    const val REQ_NOTIF = 2001
+    const val REQ_PICK_FILES = 2002
+    const val REQ_COMPANION_PERMS = 2003
+    const val REQ_SCREEN_CAST = 2004
+    const val REQ_CAMERA_PERM = 2005
+
+    @Volatile
+    private var engineRef: FlutterEngine? = null
+
+    @Volatile
+    var methodChannel: MethodChannel? = null
+        private set
+
+    private var activityRef: WeakReference<MainActivity>? = null
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var pendingDocMode: String? = null
+
+    @Volatile
+    private var pendingScreenCastOnAttach: Boolean = false
+
+    fun getOrCreateEngine(context: Context): FlutterEngine {
+        FlutterEngineCache.getInstance().get(ENGINE_ID)?.let { cached ->
+            engineRef = cached
+            return cached
+        }
+        synchronized(this) {
+            FlutterEngineCache.getInstance().get(ENGINE_ID)?.let { cached ->
+                engineRef = cached
+                return cached
+            }
+            val appCtx = context.applicationContext
+            val loader = FlutterInjector.instance().flutterLoader()
+            if (!loader.initialized()) {
+                loader.startInitialization(appCtx)
+                loader.ensureInitializationComplete(appCtx, null)
+            }
+            val engine = FlutterEngine(appCtx)
+            wireEngine(appCtx, engine)
+            engine.dartExecutor.executeDartEntrypoint(
+                DartExecutor.DartEntrypoint.createDefault()
+            )
+            FlutterEngineCache.getInstance().put(ENGINE_ID, engine)
+            engineRef = engine
+            return engine
+        }
+    }
+
+    fun attachActivity(activity: MainActivity) {
+        activityRef = WeakReference(activity)
+        if (pendingScreenCastOnAttach) {
+            pendingScreenCastOnAttach = false
+            mainHandler.post { requestScreenCastFromActivity(activity) }
+        }
+    }
+
+    fun detachActivity(activity: MainActivity) {
+        if (activityRef?.get() === activity) {
+            activityRef = null
+        }
+    }
+
+    private fun currentActivity(): MainActivity? = activityRef?.get()
+
+    fun activeActivity(): MainActivity? = currentActivity()
+
+    fun triggerBackgroundReconnect(context: Context) {
+        val appCtx = context.applicationContext
+        if (!AppPowerState.isEnabled(appCtx)) return
+        if (methodChannel == null) {
+            getOrCreateEngine(appCtx)
+        }
+        mainHandler.post {
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod("onBackgroundReconnectTick", null)
+            }
+        }
+    }
+
+    fun notifyCameraRequestRejected(kind: String, reason: String) {
+        mainHandler.post {
+            methodChannel?.invokeMethod(
+                "onCameraRequestRejected",
+                mapOf("kind" to kind, "reason" to reason)
+            )
+        }
+    }
+
+    fun dispatchDocCaptureResult(payload: Map<String, Any?>) {
+        mainHandler.post {
+            methodChannel?.invokeMethod("onDocCaptureResult", payload)
+        }
+    }
+
+    private fun isAccessibilityServiceEnabled(context: Context): Boolean {
+        return try {
+            val enabled = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: return false
+            val expectedShort = "${context.packageName}/.ClipboardAccessibilityService"
+            val expectedFull = "${context.packageName}/${ClipboardAccessibilityService::class.java.name}"
+            enabled.split(':').any {
+                it.equals(expectedShort, ignoreCase = true) ||
+                    it.equals(expectedFull, ignoreCase = true)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    fun stopAllBackgroundServicesNow(context: Context) {
+        val appCtx = context.applicationContext
+        TurboTransferEngine.cancelCurrentTransfer()
+        try {
+            PhoneCompanionController.executeControl(
+                appCtx,
+                "ring_phone",
+                mapOf("ring" to false)
+            )
+        } catch (_: Exception) {
+        }
+        try {
+            appCtx.stopService(Intent(appCtx, ScreenCastService::class.java))
+        } catch (_: Exception) {
+        }
+        try {
+            appCtx.stopService(Intent(appCtx, PhoneCameraService::class.java))
+        } catch (_: Exception) {
+        }
+        try {
+            CameraRequestNotifier.cancelWebcamApproval(appCtx)
+            CameraRequestNotifier.cancelScanApproval(appCtx)
+        } catch (_: Exception) {
+        }
+        try {
+            appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
+        } catch (_: Exception) {
+        }
+        try {
+            PhoneCallMonitor.stop(appCtx)
+        } catch (_: Exception) {
+        }
+        try {
+            PhoneNotificationListenerService.unbindNow()
+        } catch (_: Exception) {
+        }
+        try {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancelAll()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun requestScreenCastFromActivity(activity: MainActivity): Boolean {
+        return try {
+            val mpm = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val captureIntent = mpm.createScreenCaptureIntent()
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(captureIntent, REQ_SCREEN_CAST)
+            true
+        } catch (e: Exception) {
+            methodChannel?.invokeMethod(
+                "onScreenCastStatus",
+                mapOf(
+                    "active" to false,
+                    "w" to 0,
+                    "h" to 0,
+                    "message" to "Open All Connect on phone to allow screen cast: ${e.message}"
+                )
+            )
+            false
+        }
+    }
+
+    private fun launchDocCaptureActivity(appCtx: Context, mode: String) {
+        try {
+            val intent = Intent(appCtx, DocCaptureActivity::class.java).apply {
+                putExtra(DocCaptureActivity.EXTRA_MODE, mode)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appCtx.startActivity(intent)
+        } catch (e: Exception) {
+            methodChannel?.invokeMethod(
+                "onDocCaptureResult",
+                mapOf("ok" to false, "mode" to mode, "message" to "Launch error: ${e.message}")
+            )
+        }
+    }
+
+    private fun openAppNotificationSettings(appCtx: Context) {
+        val pkg = appCtx.packageName
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } else {
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$pkg")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            appCtx.startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                appCtx.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$pkg")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun openAppBatterySettings(appCtx: Context) {
+        val pkg = appCtx.packageName
+        try {
+            appCtx.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$pkg")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (_: Exception) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    appCtx.startActivity(
+                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun handleActivityResult(
+        context: Context,
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ): Boolean {
+        val appCtx = context.applicationContext
+        if (requestCode == REQ_SCREEN_CAST) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                val serviceIntent = Intent(appCtx, ScreenCastService::class.java).apply {
+                    action = ScreenCastService.ACTION_START
+                    putExtra(ScreenCastService.EXTRA_RESULT_CODE, resultCode)
+                    putExtra(ScreenCastService.EXTRA_RESULT_DATA, data)
+                }
+                try {
+                    ContextCompat.startForegroundService(appCtx, serviceIntent)
+                } catch (e: Exception) {
+                    methodChannel?.invokeMethod(
+                        "onScreenCastStatus",
+                        mapOf(
+                            "active" to false,
+                            "w" to 0,
+                            "h" to 0,
+                            "message" to "Could not start screen cast service: ${e.message}"
+                        )
+                    )
+                }
+            } else {
+                methodChannel?.invokeMethod(
+                    "onScreenCastStatus",
+                    mapOf(
+                        "active" to false,
+                        "w" to 0,
+                        "h" to 0,
+                        "message" to "Screen capture permission denied on phone"
+                    )
+                )
+            }
+            return true
+        }
+
+        if (requestCode == REQ_PICK_FILES && resultCode == Activity.RESULT_OK && data != null) {
+            val uris = mutableListOf<Uri>()
+            data.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            }
+            if (uris.isEmpty()) {
+                data.data?.let { uris.add(it) }
+            }
+            if (uris.isNotEmpty()) {
+                val serviceIntent = Intent(appCtx, KeepAliveService::class.java).apply {
+                    action = KeepAliveService.ACTION_SEND_FILES
+                    putParcelableArrayListExtra(KeepAliveService.EXTRA_FILE_URIS, ArrayList(uris))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val clip = ClipData.newUri(appCtx.contentResolver, "AllConnectFiles", uris.first())
+                    for (i in 1 until uris.size) {
+                        clip.addItem(ClipData.Item(uris[i]))
+                    }
+                    clipData = clip
+                }
+                try {
+                    ContextCompat.startForegroundService(appCtx, serviceIntent)
+                } catch (_: Exception) {
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    fun handleRequestPermissionsResult(
+        context: Context,
+        requestCode: Int,
+        grantResults: IntArray
+    ) {
+        if (requestCode == REQ_COMPANION_PERMS) {
+            PhoneCallMonitor.start(context.applicationContext)
+        } else if (requestCode == REQ_CAMERA_PERM) {
+            val mode = pendingDocMode ?: return
+            pendingDocMode = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                launchDocCaptureActivity(context.applicationContext, mode)
+            } else {
+                methodChannel?.invokeMethod(
+                    "onDocCaptureResult",
+                    mapOf("ok" to false, "mode" to mode, "message" to "Camera permission denied")
+                )
+            }
+        }
+    }
+
+    private fun wireEngine(appCtx: Context, engine: FlutterEngine) {
+        val channel = MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL)
+        methodChannel = channel
+
+        KeepAliveService.onClipboardCaptured = { text ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod("onNativeClipboard", mapOf("text" to text))
+            }
+        }
+
+        KeepAliveService.onClipboardImageCaptured = { imgB64 ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod(
+                    "onNativeClipboardImage",
+                    mapOf("image_b64" to imgB64)
+                )
+            }
+        }
+
+        KeepAliveService.onLinkShared = { url ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod("onSharedLink", mapOf("url" to url))
+            }
+        }
+
+        KeepAliveService.onTransferProgress = { data ->
+            methodChannel?.invokeMethod("onTransferProgress", data)
+        }
+
+        KeepAliveService.onNetworkChanged = {
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod("onNetworkChanged", null)
+            }
+        }
+
+        KeepAliveService.onBackgroundReconnectTick = {
+            triggerBackgroundReconnect(appCtx)
+        }
+
+        PhoneNotificationListenerService.onNotificationPosted = { data ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod("onPhoneNotification", data)
+            }
+        }
+
+        PhoneCallMonitor.onCallStateChanged = { callState ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                mainHandler.post {
+                    methodChannel?.invokeMethod("onCallStateChanged", callState)
+                }
+            }
+        }
+        if (AppPowerState.isEnabled(appCtx)) {
+            PhoneCallMonitor.start(appCtx)
+        } else {
+            PhoneCallMonitor.stop(appCtx)
+        }
+
+        if (AppPowerState.isEnabled(appCtx)) {
+            PhoneNotificationListenerService.requestRebindNow(appCtx)
+        } else {
+            PhoneNotificationListenerService.unbindNow()
+        }
+
+        ScreenCastService.onFrameCaptured = { jpgB64, w, h ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod(
+                    "onScreenFrame",
+                    mapOf("jpg_b64" to jpgB64, "w" to w, "h" to h)
+                )
+            }
+        }
+
+        ScreenCastService.onStatusChanged = { active, w, h, message ->
+            methodChannel?.invokeMethod(
+                "onScreenCastStatus",
+                mapOf("active" to active, "w" to w, "h" to h, "message" to message)
+            )
+        }
+        PhoneCameraService.onFrameCaptured = { jpgB64, w, h, orient ->
+            methodChannel?.invokeMethod(
+                "onCameraFrame",
+                mapOf(
+                    "frame_b64" to jpgB64,
+                    "w" to w,
+                    "h" to h,
+                    "sensor_orientation" to orient
+                )
+            )
+        }
+        PhoneCameraService.onStatusChanged = { active, lens, torch, message ->
+            methodChannel?.invokeMethod(
+                "onCameraStatus",
+                mapOf(
+                    "active" to active,
+                    "lens" to lens,
+                    "torch" to torch,
+                    "message" to message
+                )
+            )
+        }
+
+        channel.setMethodCallHandler { call, result ->
+            val pkg = appCtx.packageName
+            when (call.method) {
+                "setMasterPowerState" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    AppPowerState.setEnabled(appCtx, enabled)
+                    if (enabled) {
+                        PhoneNotificationListenerService.requestRebindNow(appCtx)
+                        PhoneCallMonitor.start(appCtx)
+                    } else {
+                        stopAllBackgroundServicesNow(appCtx)
+                    }
+                    result.success(true)
+                }
+                "fullShutdownApp" -> {
+                    AppPowerState.setEnabled(appCtx, false)
+                    stopAllBackgroundServicesNow(appCtx)
+                    result.success(true)
+                    mainHandler.postDelayed({
+                        currentActivity()?.let { act ->
+                            try {
+                                act.finishAndRemoveTask()
+                            } catch (_: Exception) {
+                                try {
+                                    act.finishAffinity()
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                        mainHandler.postDelayed({
+                            Process.killProcess(Process.myPid())
+                        }, 180L)
+                    }, 180L)
+                }
+                "startService" -> {
+                    if (!AppPowerState.isEnabled(appCtx)) {
+                        result.success(false)
+                    } else {
+                        val status = call.argument<String>("status") ?: "Background sync active"
+                        val intent = Intent(appCtx, KeepAliveService::class.java).apply {
+                            action = KeepAliveService.ACTION_START
+                            putExtra(KeepAliveService.EXTRA_STATUS, status)
+                        }
+                        try {
+                            ContextCompat.startForegroundService(appCtx, intent)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                }
+                "updateNotification" -> {
+                    if (!AppPowerState.isEnabled(appCtx)) {
+                        result.success(false)
+                    } else {
+                        val status = call.argument<String>("status") ?: "Background sync active"
+                        val intent = Intent(appCtx, KeepAliveService::class.java).apply {
+                            action = KeepAliveService.ACTION_UPDATE
+                            putExtra(KeepAliveService.EXTRA_STATUS, status)
+                        }
+                        try {
+                            appCtx.startService(intent)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                }
+                "stopService" -> {
+                    try {
+                        appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
+                    } catch (_: Exception) {
+                    }
+                    result.success(true)
+                }
+                "sendToBackground" -> {
+                    currentActivity()?.moveTaskToBack(true)
+                    result.success(true)
+                }
+                "setClipboardText" -> {
+                    val text = call.argument<String>("text") ?: ""
+                    val ok = KeepAliveService.writeClipboardFromPc(appCtx, text)
+                    result.success(ok)
+                }
+                "setClipboardImage" -> {
+                    val imgB64 = call.argument<String>("image_b64") ?: ""
+                    bgExecutor.execute {
+                        val ok = KeepAliveService.writeClipboardImageFromPc(appCtx, imgB64)
+                        mainHandler.post { result.success(ok) }
+                    }
+                }
+                "showBatteryAlert" -> {
+                    val title = call.argument<String>("title") ?: "Battery Alert"
+                    val body = call.argument<String>("body") ?: ""
+                    KeepAliveService.showBatteryAlertNotification(appCtx, title, body)
+                    result.success(true)
+                }
+                "phoneFsOperation" -> {
+                    val op = call.argument<String>("op") ?: ""
+                    val path = call.argument<String>("path") ?: ""
+                    val paths = call.argument<List<String>>("paths") ?: emptyList()
+                    bgExecutor.execute {
+                        val resp: Map<String, Any> = when (op) {
+                            "list" -> PhoneStorageHelper.listDirectory(path)
+                            "thumb" -> PhoneStorageHelper.getThumbnailB64(path)
+                            "delete" -> PhoneStorageHelper.deletePaths(paths)
+                            "pull" -> {
+                                val uris = ArrayList<Uri>()
+                                for (raw in paths) {
+                                    val f = java.io.File(raw)
+                                    if (f.exists() && f.isFile) {
+                                        uris.add(Uri.fromFile(f))
+                                    }
+                                }
+                                if (uris.isEmpty()) {
+                                    mapOf("ok" to false, "message" to "No valid files selected")
+                                } else {
+                                    val intent = Intent(appCtx, KeepAliveService::class.java).apply {
+                                        action = KeepAliveService.ACTION_SEND_FILES
+                                        putParcelableArrayListExtra(KeepAliveService.EXTRA_FILE_URIS, uris)
+                                    }
+                                    try {
+                                        ContextCompat.startForegroundService(appCtx, intent)
+                                        mapOf(
+                                            "ok" to true,
+                                            "message" to "Transferring ${uris.size} file(s) to laptop..."
+                                        )
+                                    } catch (e: Exception) {
+                                        mapOf("ok" to false, "message" to (e.message ?: "Transfer start failed"))
+                                    }
+                                }
+                            }
+                            else -> mapOf("ok" to false, "message" to "Unknown storage operation")
+                        }
+                        mainHandler.post { result.success(resp) }
+                    }
+                }
+                "smsOperation" -> {
+                    val op = call.argument<String>("op") ?: ""
+                    val query = call.argument<String>("query") ?: ""
+                    val threadId = call.argument<String>("thread_id") ?: ""
+                    val address = call.argument<String>("address") ?: ""
+                    val body = call.argument<String>("body") ?: ""
+                    bgExecutor.execute {
+                        val resp = when (op) {
+                            "threads" -> PhoneSmsHelper.getSmsThreads(appCtx, query)
+                            "messages" -> PhoneSmsHelper.getSmsMessages(appCtx, threadId, address)
+                            "send" -> PhoneSmsHelper.sendSms(appCtx, address, body)
+                            else -> mapOf("ok" to false, "message" to "Unknown SMS operation")
+                        }
+                        mainHandler.post { result.success(resp) }
+                    }
+                }
+                "appsOperation" -> {
+                    val op = call.argument<String>("op") ?: ""
+                    val pkgName = call.argument<String>("package") ?: ""
+                    val refresh = call.argument<Boolean>("refresh") ?: false
+                    bgExecutor.execute {
+                        val resp = when (op) {
+                            "list" -> PhoneAppsHelper.getInstalledApps(appCtx, refresh)
+                            "launch" -> PhoneAppsHelper.launchApp(appCtx, pkgName)
+                            else -> mapOf("ok" to false, "message" to "Unknown apps operation")
+                        }
+                        mainHandler.post { result.success(resp) }
+                    }
+                }
+                "handleUniversalInput" -> {
+                    if (!AppPowerState.isEnabled(appCtx)) {
+                        result.success(false)
+                    } else {
+                        @Suppress("UNCHECKED_CAST")
+                        val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                        result.success(ScreenControlAccessibilityService.handleUniversalInput(args))
+                    }
+                }
+                "startDocCapture" -> {
+                    val mode = call.argument<String>("mode") ?: "scan_image"
+                    DocCaptureActivity.onResult = { payload ->
+                        mainHandler.post {
+                            methodChannel?.invokeMethod("onDocCaptureResult", payload)
+                        }
+                    }
+                    val needsCam = mode != "ocr_gallery"
+                    val camGranted = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (needsCam && !camGranted) {
+                        val act = currentActivity()
+                        if (act != null) {
+                            pendingDocMode = mode
+                            ActivityCompat.requestPermissions(
+                                act,
+                                arrayOf(Manifest.permission.CAMERA),
+                                REQ_CAMERA_PERM
+                            )
+                            result.success(true)
+                        } else {
+                            methodChannel?.invokeMethod(
+                                "onDocCaptureResult",
+                                mapOf("ok" to false, "mode" to mode, "message" to "Grant Camera permission in All Connect")
+                            )
+                            result.success(false)
+                        }
+                    } else {
+                        launchDocCaptureActivity(appCtx, mode)
+                        result.success(true)
+                    }
+                }
+                "setPresentationMode" -> {
+                    val active = call.argument<Boolean>("active") ?: false
+                    val laser = call.argument<Boolean>("laser") ?: false
+                    val recenter = call.argument<Boolean>("recenter") ?: false
+                    val useSensor = call.argument<Boolean>("useSensor") ?: true
+                    val mode = currentActivity()?.handlePresentationMode(active, laser, recenter, useSensor) ?: "none"
+                    result.success(mode)
+                }
+                "nudgePresentationLaser" -> {
+                    val dx = (call.argument<Number>("dx"))?.toFloat() ?: 0f
+                    val dy = (call.argument<Number>("dy"))?.toFloat() ?: 0f
+                    currentActivity()?.nudgeLaserPointer(dx, dy)
+                    result.success(true)
+                }
+                "consumePendingSharedLink" -> {
+                    val pending = KeepAliveService.pendingSharedLink
+                    KeepAliveService.pendingSharedLink = null
+                    result.success(pending)
+                }
+                "getBgPrefs" -> {
+                    result.success(AppPowerState.getAllBgPrefs(appCtx))
+                }
+                "setBgPref" -> {
+                    val key = call.argument<String>("key") ?: ""
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    if (key.isNotEmpty()) {
+                        AppPowerState.setBgPrefEnabled(appCtx, key, enabled)
+                    }
+                    result.success(true)
+                }
+                "replyToNotification" -> {
+                    val notifKey = call.argument<String>("notifKey") ?: ""
+                    val replyText = call.argument<String>("replyText") ?: ""
+                    val (ok, msg) = PhoneNotificationListenerService.sendDirectReply(
+                        appCtx,
+                        notifKey,
+                        replyText
+                    )
+                    result.success(mapOf("ok" to ok, "message" to msg))
+                }
+                "getPhoneTelemetry" -> {
+                    result.success(PhoneCompanionController.getTelemetry(appCtx))
+                }
+                "getPhoneWallpaper" -> {
+                    bgExecutor.execute {
+                        val b64 = PhoneCompanionController.getWallpaperBase64(appCtx)
+                        mainHandler.post { result.success(b64) }
+                    }
+                }
+                "getPhoneContacts" -> {
+                    bgExecutor.execute {
+                        val list = PhoneCompanionController.getContacts(appCtx)
+                        mainHandler.post { result.success(list) }
+                    }
+                }
+                "getPhoneCallLog" -> {
+                    bgExecutor.execute {
+                        val list = PhoneCompanionController.getCallLog(appCtx)
+                        mainHandler.post { result.success(list) }
+                    }
+                }
+                "executePhoneControl" -> {
+                    val command = call.argument<String>("command") ?: ""
+                    @Suppress("UNCHECKED_CAST")
+                    val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                    result.success(PhoneCompanionController.executeControl(appCtx, command, args))
+                }
+                "answerCallOnPc" -> {
+                    result.success(PhoneCallMonitor.onAnswerOnPcTriggered(appCtx))
+                }
+                "declineCall", "endCall" -> {
+                    result.success(PhoneCompanionController.endCall(appCtx))
+                }
+                "setCallAudioRoute" -> {
+                    val toPc = call.argument<Boolean>("toPc") ?: false
+                    result.success(PhoneCallMonitor.setAudioOnPc(appCtx, toPc))
+                }
+                "setCallMute" -> {
+                    val muted = call.argument<Boolean>("muted") ?: false
+                    result.success(PhoneCallMonitor.setCallMute(appCtx, muted))
+                }
+                "getCallState" -> {
+                    result.success(PhoneCallMonitor.getCurrentCallState(appCtx))
+                }
+                "startScreenCast" -> {
+                    if (!AppPowerState.isEnabled(appCtx)) {
+                        result.success(false)
+                    } else if (ScreenCastService.isCasting) {
+                        result.success(true)
+                    } else {
+                        val act = currentActivity()
+                        if (act != null) {
+                            result.success(requestScreenCastFromActivity(act))
+                        } else {
+                            // If swiped from Recents, bring MainActivity forward to grant MediaProjection once
+                            pendingScreenCastOnAttach = true
+                            try {
+                                appCtx.startActivity(
+                                    Intent(appCtx, MainActivity::class.java).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                    }
+                                )
+                                result.success(true)
+                            } catch (e: Exception) {
+                                pendingScreenCastOnAttach = false
+                                methodChannel?.invokeMethod(
+                                    "onScreenCastStatus",
+                                    mapOf(
+                                        "active" to false,
+                                        "w" to 0,
+                                        "h" to 0,
+                                        "message" to "Open All Connect on phone to allow screen cast: ${e.message}"
+                                    )
+                                )
+                                result.success(false)
+                            }
+                        }
+                    }
+                }
+                "stopScreenCast" -> {
+                    val intent = Intent(appCtx, ScreenCastService::class.java).apply {
+                        action = ScreenCastService.ACTION_STOP
+                    }
+                    try {
+                        appCtx.startService(intent)
+                    } catch (_: Exception) {
+                    }
+                    result.success(true)
+                }
+                "requestRemoteDocScanApproval" -> {
+                    val mode = call.argument<String>("mode") ?: "scan_image"
+                    val pcName = call.argument<String>("pc_name") ?: "Windows PC"
+                    val reason = call.argument<String>("reason") ?: "Quick Scan / Snap (Ctrl+Alt+C)"
+                    if (!AppPowerState.isEnabled(appCtx)) {
+                        result.success(false)
+                    } else if (mode == "ocr_gallery") {
+                        DocCaptureActivity.onResult = { payload ->
+                            dispatchDocCaptureResult(payload)
+                        }
+                        launchDocCaptureActivity(appCtx, mode)
+                        result.success(true)
+                    } else {
+                        DocCaptureActivity.onResult = { payload ->
+                            dispatchDocCaptureResult(payload)
+                        }
+                        CameraRequestNotifier.showScanApproval(appCtx, mode, pcName, reason)
+                        result.success(true)
+                    }
+                }
+                "requestPhoneCameraWithApproval", "startPhoneCamera" -> {
+                    if (!AppPowerState.isEnabled(appCtx)) {
+                        result.success(false)
+                    } else {
+                        val lens = call.argument<String>("lens") ?: "back"
+                        val torch = call.argument<Boolean>("torch") ?: false
+                        val pcName = call.argument<String>("pc_name") ?: "Windows PC"
+                        val reason = call.argument<String>("reason") ?: "Windows Virtual Camera"
+                        if (PhoneCameraService.isStreaming) {
+                            val intent = Intent(appCtx, PhoneCameraService::class.java).apply {
+                                action = PhoneCameraService.ACTION_UPDATE
+                                putExtra(PhoneCameraService.EXTRA_LENS, lens)
+                                putExtra(PhoneCameraService.EXTRA_TORCH, torch)
+                            }
+                            try {
+                                appCtx.startService(intent)
+                            } catch (_: Exception) {
+                            }
+                            result.success(true)
+                        } else {
+                            // Security rule: NEVER open Phone Camera silently without explicit user Allow tap
+                            CameraRequestNotifier.showWebcamApproval(appCtx, lens, torch, pcName, reason)
+                            result.success(true)
+                        }
+                    }
+                }
+                "updatePhoneCamera" -> {
+                    val lens = call.argument<String>("lens")
+                    val intent = Intent(appCtx, PhoneCameraService::class.java).apply {
+                        action = PhoneCameraService.ACTION_UPDATE
+                        if (lens != null) {
+                            putExtra(PhoneCameraService.EXTRA_LENS, lens)
+                        }
+                        if (call.hasArgument("torch")) {
+                            putExtra(PhoneCameraService.EXTRA_TORCH, call.argument<Boolean>("torch") ?: false)
+                        }
+                    }
+                    try {
+                        appCtx.startService(intent)
+                    } catch (_: Exception) {
+                    }
+                    result.success(true)
+                }
+                "stopPhoneCamera" -> {
+                    CameraRequestNotifier.cancelWebcamApproval(appCtx)
+                    val intent = Intent(appCtx, PhoneCameraService::class.java).apply {
+                        action = PhoneCameraService.ACTION_STOP
+                    }
+                    try {
+                        appCtx.startService(intent)
+                    } catch (_: Exception) {
+                        try {
+                            appCtx.stopService(Intent(appCtx, PhoneCameraService::class.java))
+                        } catch (_: Exception) {
+                        }
+                    }
+                    result.success(true)
+                }
+                "handleRemoteScreenInput" -> {
+                    if (!AppPowerState.isEnabled(appCtx)) {
+                        result.success(false)
+                    } else {
+                        @Suppress("UNCHECKED_CAST")
+                        val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                        result.success(ScreenControlAccessibilityService.handleRemoteInput(args))
+                    }
+                }
+                "requestCompanionPermissions" -> {
+                    val act = currentActivity()
+                    if (act == null) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    val perms = mutableListOf(
+                        Manifest.permission.READ_PHONE_STATE,
+                        Manifest.permission.CALL_PHONE,
+                        Manifest.permission.READ_CONTACTS,
+                        Manifest.permission.READ_CALL_LOG,
+                        Manifest.permission.READ_SMS,
+                        Manifest.permission.SEND_SMS,
+                        Manifest.permission.CAMERA
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        perms.add(Manifest.permission.ANSWER_PHONE_CALLS)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+                        perms.add(Manifest.permission.BLUETOOTH_SCAN)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        perms.add(Manifest.permission.READ_MEDIA_IMAGES)
+                    } else {
+                        perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    }
+                    val missing = perms.filter {
+                        ContextCompat.checkSelfPermission(act, it) != PackageManager.PERMISSION_GRANTED
+                    }
+                    if (missing.isNotEmpty()) {
+                        ActivityCompat.requestPermissions(act, missing.toTypedArray(), REQ_COMPANION_PERMS)
+                    } else {
+                        PhoneCallMonitor.start(appCtx)
+                    }
+                    result.success(true)
+                }
+                "openAllFilesAccessSettings" -> {
+                    OemSettingsRouter.openAllFilesAccessSettings(appCtx)
+                    result.success(true)
+                }
+                "openDndSettings" -> {
+                    OemSettingsRouter.openDndSettings(appCtx)
+                    result.success(true)
+                }
+                "saveTransferConfig" -> {
+                    val cfg = TransferTargetConfig(
+                        localIp = call.argument<String>("localIp") ?: "",
+                        localPort = call.argument<Int>("localPort") ?: 8766,
+                        globalWsUrl = call.argument<String>("globalWsUrl") ?: "",
+                        globalHost = call.argument<String>("globalHost") ?: "",
+                        globalPort = call.argument<Int>("globalPort") ?: 8766,
+                        deviceId = call.argument<String>("deviceId") ?: "",
+                        transferKeyB64 = call.argument<String>("transferKey") ?: "",
+                        pcName = call.argument<String>("pcName") ?: "Laptop"
+                    )
+                    TurboTransferEngine.saveConfig(appCtx, cfg)
+                    result.success(true)
+                }
+                "clearTransferConfig" -> {
+                    TurboTransferEngine.clearConfig(appCtx)
+                    result.success(true)
+                }
+                "enrollBiometricUnlockKey" -> {
+                    val reset = call.argument<Boolean>("reset") ?: false
+                    bgExecutor.execute {
+                        val res = BiometricUnlockManager.ensureOrCreateKeyPair(reset = reset)
+                        mainHandler.post { result.success(res) }
+                    }
+                }
+                "signUnlockChallenge" -> {
+                    val challengeBytes = call.argument<ByteArray>("challenge")
+                    val pcName = call.argument<String>("pc_name") ?: "Windows PC"
+                    val act = currentActivity()
+                    if (act == null) {
+                        result.success(
+                            mapOf(
+                                "ok" to false,
+                                "error" to "Open All Connect screen to scan fingerprint"
+                            )
+                        )
+                    } else if (challengeBytes == null || challengeBytes.isEmpty()) {
+                        result.success(mapOf("ok" to false, "error" to "Empty unlock challenge"))
+                    } else {
+                        mainHandler.post {
+                            BiometricUnlockManager.signChallenge(act, challengeBytes, pcName) { res ->
+                                result.success(res)
+                            }
+                        }
+                    }
+                }
+                "pickAndSendFiles" -> {
+                    val act = currentActivity()
+                    if (!AppPowerState.isEnabled(appCtx) || act == null) {
+                        result.success(false)
+                    } else {
+                        val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                        try {
+                            @Suppress("DEPRECATION")
+                            act.startActivityForResult(pickIntent, REQ_PICK_FILES)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                }
+                "receiveFilesFromPc" -> {
+                    val batchId = call.argument<String>("batchId") ?: ""
+                    val targetDir = call.argument<String>("targetDir") ?: ""
+                    if (AppPowerState.isEnabled(appCtx) && batchId.isNotBlank()) {
+                        if (targetDir.isNotBlank()) {
+                            TurboTransferEngine.setBatchTargetDir(batchId, targetDir)
+                        }
+                        val intent = Intent(appCtx, KeepAliveService::class.java).apply {
+                            action = KeepAliveService.ACTION_RECEIVE_FILES
+                            putExtra(KeepAliveService.EXTRA_BATCH_ID, batchId)
+                        }
+                        try {
+                            ContextCompat.startForegroundService(appCtx, intent)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "cancelTransfer" -> {
+                    TurboTransferEngine.cancelCurrentTransfer()
+                    result.success(true)
+                }
+                "getLastTransferState" -> {
+                    result.success(KeepAliveService.lastTransferEvent)
+                }
+                "getPermissionsStatus" -> {
+                    val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        ContextCompat.checkSelfPermission(
+                            appCtx,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                    } else {
+                        true
+                    }
+                    val pm = appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager
+                    val batteryOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        pm.isIgnoringBatteryOptimizations(pkg)
+                    } else {
+                        true
+                    }
+                    val overlayOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        Settings.canDrawOverlays(appCtx)
+                    } else {
+                        true
+                    }
+                    val dndOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.isNotificationPolicyAccessGranted
+                    } else {
+                        true
+                    }
+                    val readLogsOk = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.READ_LOGS
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val smsOk = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.READ_SMS
+                    ) == PackageManager.PERMISSION_GRANTED &&
+                        ContextCompat.checkSelfPermission(
+                            appCtx,
+                            Manifest.permission.SEND_SMS
+                        ) == PackageManager.PERMISSION_GRANTED
+                    val cameraOk = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val phoneStateOk = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.READ_PHONE_STATE
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val contactsOk = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.READ_CONTACTS
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val callLogOk = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.READ_CALL_LOG
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val bluetoothOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        ContextCompat.checkSelfPermission(
+                            appCtx,
+                            Manifest.permission.BLUETOOTH_CONNECT
+                        ) == PackageManager.PERMISSION_GRANTED
+                    } else {
+                        true
+                    }
+                    val installUnknownOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        try {
+                            appCtx.packageManager.canRequestPackageInstalls()
+                        } catch (_: Exception) {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+
+                    result.success(
+                        mapOf(
+                            "notifications" to notifOk,
+                            "batteryUnrestricted" to batteryOk,
+                            "overlay" to overlayOk,
+                            "accessibility" to isAccessibilityServiceEnabled(appCtx),
+                            "screenControl" to ScreenControlAccessibilityService.isEnabled(appCtx),
+                            "screenCasting" to ScreenCastService.isCasting,
+                            "allFilesAccess" to hasAllFilesAccess(),
+                            "notificationAccess" to PhoneNotificationListenerService.isAccessGranted(appCtx),
+                            "dndAccess" to dndOk,
+                            "readLogs" to readLogsOk,
+                            "sms" to smsOk,
+                            "camera" to cameraOk,
+                            "phoneState" to phoneStateOk,
+                            "contacts" to contactsOk,
+                            "callLog" to callLogOk,
+                            "bluetooth" to bluetoothOk,
+                            "installUnknownApps" to installUnknownOk,
+                            "pcBtBonded" to PhoneCompanionController.isPcBluetoothBonded(appCtx),
+                            "manufacturer" to OemSettingsRouter.manufacturer(),
+                            "masterEnabled" to AppPowerState.isEnabled(appCtx),
+                            "packageName" to pkg
+                        )
+                    )
+                }
+                "requestNotificationPermission" -> {
+                    val alreadyGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                        ContextCompat.checkSelfPermission(
+                            appCtx,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                    val act = currentActivity()
+                    if (!alreadyGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && act != null) {
+                        ActivityCompat.requestPermissions(
+                            act,
+                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                            REQ_NOTIF
+                        )
+                    } else {
+                        openAppNotificationSettings(appCtx)
+                    }
+                    result.success(true)
+                }
+                "openNotificationSettings" -> {
+                    OemSettingsRouter.openNotificationSettings(appCtx)
+                    result.success(true)
+                }
+                "requestBatteryExemption" -> {
+                    OemSettingsRouter.openBatteryUnrestrictedSettings(appCtx, preferPrompt = true)
+                    result.success(true)
+                }
+                "openBatterySettings" -> {
+                    OemSettingsRouter.openBatteryUnrestrictedSettings(appCtx, preferPrompt = false)
+                    result.success(true)
+                }
+                "openAutoStartSettings" -> {
+                    OemSettingsRouter.openAutoStartSettings(appCtx)
+                    result.success(true)
+                }
+                "openOverlaySettings" -> {
+                    OemSettingsRouter.openOverlaySettings(appCtx)
+                    result.success(true)
+                }
+                "openAccessibilitySettings" -> {
+                    OemSettingsRouter.openAccessibilitySettings(appCtx)
+                    result.success(true)
+                }
+                "openNotificationListenerSettings" -> {
+                    OemSettingsRouter.openNotificationListenerSettings(appCtx)
+                    result.success(true)
+                }
+                "openBluetoothSettings" -> {
+                    OemSettingsRouter.openBluetoothSettings(appCtx)
+                    result.success(true)
+                }
+                "openAppPermissionsSettings" -> {
+                    OemSettingsRouter.openAppDetailsSettings(appCtx)
+                    result.success(true)
+                }
+                "openInstallUnknownAppsSettings" -> {
+                    OemSettingsRouter.openInstallUnknownAppsSettings(appCtx)
+                    result.success(true)
+                }
+                "canInstallPackages" -> {
+                    val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        try {
+                            appCtx.packageManager.canRequestPackageInstalls()
+                        } catch (_: Exception) {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                    result.success(allowed)
+                }
+                "getUpdateDownloadDir" -> {
+                    val dir = java.io.File(appCtx.cacheDir, "updates")
+                    if (!dir.exists()) dir.mkdirs()
+                    result.success(dir.absolutePath)
+                }
+                "installApk" -> {
+                    val filePath = call.argument<String>("filePath") ?: ""
+                    val apkFile = java.io.File(filePath)
+                    if (filePath.isBlank() || !apkFile.exists() || apkFile.length() <= 0L) {
+                        result.success(mapOf("ok" to false, "message" to "Update APK file not found"))
+                    } else {
+                        try {
+                            val authority = "${appCtx.packageName}.fileprovider"
+                            val contentUri = androidx.core.content.FileProvider.getUriForFile(
+                                appCtx,
+                                authority,
+                                apkFile
+                            )
+                            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                                addFlags(
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_ACTIVITY_NEW_TASK
+                                )
+                            }
+                            appCtx.startActivity(installIntent)
+                            result.success(mapOf("ok" to true, "message" to "Installer launched"))
+                        } catch (e: Exception) {
+                            result.success(mapOf("ok" to false, "message" to "Installer failed: ${e.message}"))
+                        }
+                    }
+                }
+                "openExternalUrl" -> {
+                    val url = call.argument<String>("url") ?: ""
+                    result.success(OemSettingsRouter.openExternalUrl(appCtx, url))
+                }
+                "savePcBluetoothInfo" -> {
+                    val mac = call.argument<String>("mac") ?: ""
+                    val name = call.argument<String>("name") ?: ""
+                    PhoneCompanionController.savePcBluetoothInfo(appCtx, mac, name)
+                    result.success(PhoneCompanionController.isPcBluetoothBonded(appCtx, mac, name))
+                }
+                "getBluetoothBondStatus" -> {
+                    val mac = call.argument<String>("mac") ?: ""
+                    val name = call.argument<String>("name") ?: ""
+                    result.success(PhoneCompanionController.isPcBluetoothBonded(appCtx, mac, name))
+                }
+                "pairPcBluetooth" -> {
+                    val mac = call.argument<String>("mac") ?: ""
+                    val name = call.argument<String>("name") ?: ""
+                    result.success(PhoneCompanionController.bondWithPcBluetooth(appCtx, mac, name))
+                }
+                "reconnectPcBluetooth" -> {
+                    PhoneCompanionController.reconnectPcBluetoothProfiles(appCtx, force = true)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+}

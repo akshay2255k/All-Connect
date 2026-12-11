@@ -1,0 +1,21 @@
+{
+    "clipboard_sync": true,
+    "file_sharing": true,
+    "wireless_mouse_keyboard": true,
+    "media_volume_control": true,
+    "power_lock_control": true,
+    "notifications_sync": true,
+    "auto_otp_copy": true,
+    "link_handoff": true,
+    "find_my_phone": true,
+    "battery_alerts": true,
+    "macro_deck": true,
+    "sms_sync": true,
+    "universal_input": true,
+    "proximity_auto_lock": false,
+    "remote_pc_on_phone": true,
+    "remote_phone_on_pc": true,
+    "phone_camera": true,
+    "vlc_cinema_mode": true,
+    "remote_pc_unlock": true
+}

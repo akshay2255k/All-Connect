@@ -1,0 +1,499 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+
+import '../services/connection_service.dart';
+
+class PcFileBrowserScreen extends StatefulWidget {
+  final ConnectionService connection;
+
+  const PcFileBrowserScreen({super.key, required this.connection});
+
+  @override
+  State<PcFileBrowserScreen> createState() => _PcFileBrowserScreenState();
+}
+
+class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
+  List<JsonMap> _roots = const [];
+  List<JsonMap> _entries = const [];
+  String _currentPath = '';
+  String _parentPath = '';
+  String _searchQuery = '';
+  String _errorMsg = '';
+  bool _loading = true;
+  final Map<String, Uint8List> _thumbs = {};
+  final Set<String> _thumbFetching = {};
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitial();
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadInitial() async {
+    setState(() {
+      _loading = true;
+      _errorMsg = '';
+    });
+    final roots = await widget.connection.fetchPcRoots();
+    if (!mounted) return;
+    setState(() => _roots = roots);
+
+    final startPath = roots.isNotEmpty
+        ? (roots.first['path'] ?? '').toString()
+        : '';
+    await _openDirectory(startPath);
+  }
+
+  Future<void> _openDirectory(String path) async {
+    setState(() {
+      _loading = true;
+      _errorMsg = '';
+    });
+    final res = await widget.connection.listPcDirectory(path);
+    if (!mounted) return;
+    if (res['ok'] == true) {
+      final rawEntries = res['entries'];
+      final parsed = <JsonMap>[];
+      if (rawEntries is List) {
+        for (final e in rawEntries) {
+          if (e is Map) parsed.add(Map<String, dynamic>.from(e));
+        }
+      }
+      setState(() {
+        _currentPath = (res['current_path'] ?? path).toString();
+        _parentPath = (res['parent_path'] ?? '').toString();
+        _entries = parsed;
+        _loading = false;
+      });
+      unawaited(_prefetchFolderThumbs(parsed));
+    } else {
+      setState(() {
+        _errorMsg = (res['message'] ?? 'Could not open folder').toString();
+        _loading = false;
+      });
+    }
+  }
+
+  bool _isImageFile(JsonMap item) {
+    if (item['is_dir'] == true) return false;
+    if (item['is_image'] == true) return true;
+    final lower = (item['name'] ?? '').toString().toLowerCase();
+    return lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.bmp') ||
+        lower.endsWith('.heic');
+  }
+
+  Future<void> _prefetchFolderThumbs(List<JsonMap> entries) async {
+    int count = 0;
+    for (final item in entries) {
+      if (!mounted) return;
+      if (!_isImageFile(item)) continue;
+      final path = (item['path'] ?? '').toString();
+      if (path.isEmpty ||
+          _thumbs.containsKey(path) ||
+          _thumbFetching.contains(path)) {
+        continue;
+      }
+      _thumbFetching.add(path);
+      final bytes = await widget.connection.fetchPcThumbBytes(path, maxPx: 180);
+      _thumbFetching.remove(path);
+      if (!mounted) return;
+      if (bytes != null) {
+        setState(() => _thumbs[path] = bytes);
+      }
+      count++;
+      if (count >= 24) break;
+    }
+  }
+
+  Future<void> _showImagePreview(String path, String name, int size) async {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => FutureBuilder<Uint8List?>(
+        future: widget.connection.fetchPcThumbBytes(path, maxPx: 960),
+        builder: (c, snap) {
+          final bytes = snap.data ?? _thumbs[path];
+          return Dialog(
+            backgroundColor: const Color(0xFF0F172A),
+            insetPadding: const EdgeInsets.all(16),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 14.5,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: Container(
+                      constraints: const BoxConstraints(maxHeight: 380),
+                      color: Colors.black,
+                      child: bytes != null
+                          ? InteractiveViewer(
+                              child: Image.memory(bytes, fit: BoxFit.contain),
+                            )
+                          : const SizedBox(
+                              height: 220,
+                              child: Center(
+                                child: CircularProgressIndicator(
+                                  color: Color(0xFF00D2B8),
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        _formatSize(size),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Colors.white54,
+                        ),
+                      ),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF00D2B8),
+                          foregroundColor: const Color(0xFF07111A),
+                        ),
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          widget.connection.downloadPcFiles([path]);
+                        },
+                        icon: const Icon(Icons.download_rounded, size: 18),
+                        label: const Text('Save to Phone'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  String _formatSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  IconData _fileIcon(String name, bool isDir) {
+    if (isDir) return Icons.folder_rounded;
+    final lower = name.toLowerCase();
+    if (lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp')) {
+      return Icons.image_rounded;
+    }
+    if (lower.endsWith('.mp4') ||
+        lower.endsWith('.mkv') ||
+        lower.endsWith('.mov')) {
+      return Icons.movie_rounded;
+    }
+    if (lower.endsWith('.pdf')) return Icons.picture_as_pdf_rounded;
+    if (lower.endsWith('.zip') || lower.endsWith('.rar')) {
+      return Icons.folder_zip_rounded;
+    }
+    if (lower.endsWith('.dart') ||
+        lower.endsWith('.py') ||
+        lower.endsWith('.js') ||
+        lower.endsWith('.json')) {
+      return Icons.code_rounded;
+    }
+    return Icons.insert_drive_file_rounded;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.connection,
+      builder: (context, _) {
+        final transfer = widget.connection.transferState;
+        final visible = _entries.where((e) {
+          if (_searchQuery.isEmpty) return true;
+          final n = (e['name'] ?? '').toString().toLowerCase();
+          return n.contains(_searchQuery);
+        }).toList();
+
+        return Scaffold(
+          appBar: AppBar(
+            backgroundColor: const Color(0xFF0B101B),
+            elevation: 0,
+            title: const Text(
+              'Remote PC File Browser',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+            ),
+            actions: [
+              if (_parentPath.isNotEmpty)
+                IconButton(
+                  tooltip: 'Up one folder',
+                  onPressed: () => _openDirectory(_parentPath),
+                  icon: const Icon(Icons.arrow_upward_rounded),
+                ),
+              IconButton(
+                tooltip: 'Refresh',
+                onPressed: () => _openDirectory(_currentPath),
+                icon: const Icon(Icons.refresh_rounded),
+              ),
+            ],
+          ),
+          body: Column(
+            children: [
+              if (_roots.isNotEmpty)
+                SizedBox(
+                  height: 44,
+                  child: ListView.separated(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    scrollDirection: Axis.horizontal,
+                    itemCount: _roots.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                    itemBuilder: (ctx, i) {
+                      final root = _roots[i];
+                      final rPath = (root['path'] ?? '').toString();
+                      final active = _currentPath.toLowerCase() ==
+                          rPath.toLowerCase();
+                      return ActionChip(
+                        backgroundColor: active
+                            ? const Color(0xFF00D2B8).withValues(alpha: 0.2)
+                            : const Color(0xFF131B2E),
+                        side: BorderSide(
+                          color: active
+                              ? const Color(0xFF00D2B8)
+                              : Colors.white12,
+                        ),
+                        label: Text(
+                          (root['name'] ?? '').toString(),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: active
+                                ? const Color(0xFF00D2B8)
+                                : Colors.white70,
+                          ),
+                        ),
+                        onPressed: () => _openDirectory(rPath),
+                      );
+                    },
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (_currentPath.isNotEmpty)
+                      Text(
+                        _currentPath,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: Colors.white54,
+                        ),
+                      ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: _searchCtrl,
+                      onChanged: (v) =>
+                          setState(() => _searchQuery = v.trim().toLowerCase()),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: 'Search files in this folder...',
+                        prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                        filled: true,
+                        fillColor: const Color(0xFF131B2E),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (transfer.active)
+                Container(
+                  margin: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF131B2E),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: const Color(0xFF00D2B8).withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${transfer.fileName} • ${transfer.percent}% (${transfer.speedMBps.toStringAsFixed(1)} MB/s)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      LinearProgressIndicator(
+                        value: (transfer.percent / 100.0).clamp(0.0, 1.0),
+                      ),
+                    ],
+                  ),
+                ),
+              Expanded(
+                child: _loading
+                    ? const Center(
+                        child: CircularProgressIndicator(
+                          color: Color(0xFF00D2B8),
+                        ),
+                      )
+                    : _errorMsg.isNotEmpty
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Text(
+                                _errorMsg,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: Colors.white60),
+                              ),
+                            ),
+                          )
+                        : visible.isEmpty
+                            ? const Center(
+                                child: Text(
+                                  'Folder is empty',
+                                  style: TextStyle(color: Colors.white54),
+                                ),
+                              )
+                            : ListView.separated(
+                                padding:
+                                    const EdgeInsets.fromLTRB(14, 4, 14, 24),
+                                itemCount: visible.length,
+                                separatorBuilder: (_, _) =>
+                                    const SizedBox(height: 6),
+                                itemBuilder: (ctx, idx) {
+                                  final item = visible[idx];
+                                  final name =
+                                      (item['name'] ?? '').toString();
+                                  final path =
+                                      (item['path'] ?? '').toString();
+                                  final isDir = item['is_dir'] == true;
+                                  final size =
+                                      (item['size'] as num?)?.toInt() ?? 0;
+
+                                  return Material(
+                                    color: const Color(0xFF131B2E),
+                                    borderRadius: BorderRadius.circular(14),
+                                    child: ListTile(
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(14),
+                                      ),
+                                      leading: _thumbs[path] != null
+                                          ? ClipRRect(
+                                              borderRadius: BorderRadius.circular(8),
+                                              child: Image.memory(
+                                                _thumbs[path]!,
+                                                width: 42,
+                                                height: 42,
+                                                fit: BoxFit.cover,
+                                              ),
+                                            )
+                                          : Icon(
+                                              _fileIcon(name, isDir),
+                                              color: isDir
+                                                  ? const Color(0xFFF59E0B)
+                                                  : const Color(0xFF00D2B8),
+                                            ),
+                                      title: Text(
+                                        name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        isDir ? 'Folder' : _formatSize(size),
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          color: Colors.white54,
+                                        ),
+                                      ),
+                                      trailing: isDir
+                                          ? const Icon(
+                                              Icons.chevron_right_rounded,
+                                              color: Colors.white38,
+                                            )
+                                          : IconButton(
+                                              tooltip: 'Download to Phone',
+                                              icon: const Icon(
+                                                Icons.download_rounded,
+                                                color: Color(0xFF00D2B8),
+                                              ),
+                                              onPressed: () {
+                                                widget.connection
+                                                    .downloadPcFiles([path]);
+                                              },
+                                            ),
+                                      onTap: isDir
+                                          ? () => _openDirectory(path)
+                                          : (_isImageFile(item)
+                                              ? () => _showImagePreview(path, name, size)
+                                              : () => widget.connection
+                                                  .downloadPcFiles([path])),
+                                    ),
+                                  );
+                                },
+                              ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

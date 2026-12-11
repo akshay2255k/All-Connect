@@ -1,0 +1,6233 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'about_view.dart';
+import 'update_service.dart';
+
+typedef JsonMap = Map<String, dynamic>;
+
+void main() {
+  runApp(const AllConnectWindowsApp());
+}
+
+class AllConnectWindowsApp extends StatefulWidget {
+  const AllConnectWindowsApp({super.key});
+
+  @override
+  State<AllConnectWindowsApp> createState() => _AllConnectWindowsAppState();
+}
+
+class _AllConnectWindowsAppState extends State<AllConnectWindowsApp> {
+  ThemeMode _themeMode = ThemeMode.dark;
+
+  void _setThemeMode(ThemeMode mode) {
+    setState(() {
+      _themeMode = mode;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const brandTeal = Color(0xFF00D2B8);
+    const brandLightTeal = Color(0xFF009688);
+
+    final lightScheme = ColorScheme.fromSeed(
+      seedColor: brandLightTeal,
+      brightness: Brightness.light,
+    ).copyWith(
+      primary: const Color(0xFF00897B),
+      secondary: const Color(0xFF2563EB),
+      surface: const Color(0xFFF3F6FA),
+      surfaceContainerLowest: const Color(0xFFFFFFFF),
+      surfaceContainerLow: const Color(0xFFF8FAFD),
+      surfaceContainer: const Color(0xFFEDF2F7),
+      surfaceContainerHigh: const Color(0xFFE2E8F0),
+      outlineVariant: const Color(0xFFD5DFEB),
+      onSurface: const Color(0xFF0F172A),
+      onSurfaceVariant: const Color(0xFF475569),
+    );
+
+    final darkScheme = ColorScheme.fromSeed(
+      seedColor: brandTeal,
+      brightness: Brightness.dark,
+    ).copyWith(
+      primary: brandTeal,
+      secondary: const Color(0xFF60A5FA),
+      surface: const Color(0xFF090C12),
+      surfaceContainerLowest: const Color(0xFF101520),
+      surfaceContainerLow: const Color(0xFF151C2B),
+      surfaceContainer: const Color(0xFF1B2335),
+      surfaceContainerHigh: const Color(0xFF232D42),
+      outlineVariant: const Color(0xFF26324A),
+      onSurface: const Color(0xFFF1F5F9),
+      onSurfaceVariant: const Color(0xFF94A3B8),
+    );
+
+    return MaterialApp(
+      title: 'All Connect',
+      debugShowCheckedModeBanner: false,
+      themeMode: _themeMode,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorScheme: lightScheme,
+        scaffoldBackgroundColor: lightScheme.surface,
+        fontFamily: 'Segoe UI',
+      ),
+      darkTheme: ThemeData(
+        useMaterial3: true,
+        colorScheme: darkScheme,
+        scaffoldBackgroundColor: darkScheme.surface,
+        fontFamily: 'Segoe UI',
+      ),
+      home: PhoneLinkWorkspace(
+        themeMode: _themeMode,
+        onThemeChanged: _setThemeMode,
+      ),
+    );
+  }
+}
+
+class PhoneNotificationEntry {
+  final String id;
+  final String appName;
+  final String notifKey;
+  final bool canReply;
+  final String title;
+  final String text;
+  final String otp;
+  final int ts;
+
+  const PhoneNotificationEntry({
+    required this.id,
+    required this.appName,
+    required this.notifKey,
+    required this.canReply,
+    required this.title,
+    required this.text,
+    required this.otp,
+    required this.ts,
+  });
+
+  factory PhoneNotificationEntry.fromMap(Map<dynamic, dynamic> map) {
+    final key = (map['notif_key'] ?? '').toString();
+    return PhoneNotificationEntry(
+      id: (map['id'] ?? '').toString(),
+      appName: (map['app_name'] ?? 'Phone').toString(),
+      notifKey: key,
+      canReply: map['can_reply'] == true && key.trim().isNotEmpty,
+      title: (map['title'] ?? '').toString(),
+      text: (map['text'] ?? '').toString(),
+      otp: (map['otp'] ?? '').toString(),
+      ts: (map['ts'] is num) ? (map['ts'] as num).toInt() : 0,
+    );
+  }
+}
+
+class PhoneContactEntry {
+  final String name;
+  final String number;
+
+  const PhoneContactEntry({
+    required this.name,
+    required this.number,
+  });
+
+  factory PhoneContactEntry.fromMap(Map<dynamic, dynamic> map) {
+    return PhoneContactEntry(
+      name: (map['name'] ?? '').toString(),
+      number: (map['number'] ?? '').toString(),
+    );
+  }
+}
+
+class CallLogEntry {
+  final String name;
+  final String number;
+  final String type;
+  final int ts;
+  final int duration;
+
+  const CallLogEntry({
+    required this.name,
+    required this.number,
+    required this.type,
+    required this.ts,
+    required this.duration,
+  });
+
+  factory CallLogEntry.fromMap(Map<dynamic, dynamic> map) {
+    return CallLogEntry(
+      name: (map['name'] ?? '').toString(),
+      number: (map['number'] ?? '').toString(),
+      type: (map['type'] ?? 'other').toString(),
+      ts: (map['ts'] is num) ? (map['ts'] as num).toInt() : 0,
+      duration: (map['duration'] is num) ? (map['duration'] as num).toInt() : 0,
+    );
+  }
+}
+
+class PhoneLinkWorkspace extends StatefulWidget {
+  final ThemeMode themeMode;
+  final ValueChanged<ThemeMode> onThemeChanged;
+
+  const PhoneLinkWorkspace({
+    super.key,
+    required this.themeMode,
+    required this.onThemeChanged,
+  });
+
+  @override
+  State<PhoneLinkWorkspace> createState() => _PhoneLinkWorkspaceState();
+}
+
+class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
+  static const String _ipcHost = '127.0.0.1';
+  static const int _ipcPort = 8767;
+  static const String _screenViewerUrl = 'ws://127.0.0.1:8765/screen_viewer';
+
+  int _selectedTab = 0;
+  String _notifFilter = 'all';
+  int _callsSubTab = 0; // 0 = Recent Calls, 1 = Contacts
+
+  Timer? _pollTimer;
+  Timer? _callsPollTimer;
+  Timer? _clockTimer;
+  bool _polling = false;
+  bool _pollingCalls = false;
+  DateTime _now = DateTime.now();
+
+  // Connection State
+  bool _serverOnline = false;
+  bool _phoneConnected = false;
+  String _connectionMode = 'offline';
+  String _pcName = 'AKSHAY';
+  String _phoneName = 'Android Phone';
+  String _localIp = '--';
+
+  // Live Phone Telemetry
+  Uint8List? _phoneWallpaperBytes;
+  int _batteryPercent = 0;
+  bool _isCharging = false;
+  bool _wifiConnected = false;
+  bool _bluetoothConnected = false;
+  bool _btCallAudioReady = false;
+  int _networkBars = 0;
+  String _networkLabel = '';
+
+  // Quick Phone Controls
+  bool _dndEnabled = false;
+  bool _isMuted = false;
+  bool _isRinging = false;
+  bool _audioOnLaptop = false;
+
+  // Live Screen Cast State
+  WebSocket? _screenSocket;
+  StreamSubscription<dynamic>? _screenSub;
+  bool _connectingScreenSocket = false;
+  bool _screenCastActive = false;
+  Uint8List? _screenFrameBytes;
+  int _screenWidth = 480;
+  int _screenHeight = 1040;
+  String _screenStatusHint = '';
+  Offset? _pointerDownPos;
+  DateTime? _pointerDownTime;
+  DateTime _lastScrollSent = DateTime.fromMillisecondsSinceEpoch(0);
+  final TextEditingController _remoteTextController = TextEditingController();
+
+  // Data Lists
+  List<PhoneNotificationEntry> _notifications = const [];
+  List<PhoneContactEntry> _contacts = const [];
+  List<CallLogEntry> _callLog = const [];
+  final Map<String, TextEditingController> _replyControllers = {};
+  final Set<String> _sendingReplyIds = {};
+  final Map<String, String> _replyStatusHints = {};
+
+  // Dialer & Search Controllers
+  final TextEditingController _dialController = TextEditingController();
+  final TextEditingController _searchController = TextEditingController();
+  final FocusNode _dialFocusNode = FocusNode();
+  String _searchQuery = '';
+  String _activeCallNumber = '';
+  String _activeCallName = '';
+  bool _inCall = false;
+
+  // Dynamic Call Bar State (strictly synced with active_call)
+  String _callState = 'idle'; // idle | ringing | active
+  String _callName = '';
+  String _callNumber = '';
+  bool _callAudioOnPc = false;
+  bool _callMuted = false;
+  String _callOutputDevice = '';
+  String _callInputDevice = '';
+  int _callStartedTs = 0;
+  bool _callActionBusy = false;
+  Timer? _callDurationTimer;
+  final WindowsUpdateService _updateService = WindowsUpdateService();
+
+  // Wireless Phone Storage Explorer State
+  List<JsonMap> _phoneFsShortcuts = const [];
+  List<JsonMap> _phoneFsEntries = const [];
+  final Map<String, Uint8List> _phoneFsThumbs = {};
+  String _phoneFsPath = '';
+  String _phoneFsParent = '';
+  String _phoneFsError = '';
+  bool _phoneFsLoading = false;
+  final TextEditingController _phoneFsSearchCtrl = TextEditingController();
+  String _phoneFsSearch = '';
+
+  // Universal Control + Phase 2/3 State
+  bool _universalInputActive = false;
+  bool _proximityAutoLockEnabled = false;
+  bool _universalInputToggleEnabled = true;
+  bool _smsSyncToggleEnabled = true;
+  bool _phoneCameraToggleEnabled = true;
+  bool _vlcCinemaToggleEnabled = true;
+  bool _vlcCinemaActive = false;
+  bool _vlcNeedsRestart = false;
+  String _vlcCinemaTitle = '';
+  bool _remoteUnlockToggleEnabled = false;
+  bool _remoteUnlockVaultReady = false;
+  bool _vcamDllRegistered = false;
+  bool _vcamReady = false;
+  bool _vcamStreamActive = false;
+  String _vcamLens = 'back';
+  bool _vcamTorch = false;
+  int _vcamRotation = 0;
+  String _vcamLastError = '';
+
+  // Full SMS / Messages Inbox State
+  List<JsonMap> _smsThreads = const [];
+  List<JsonMap> _smsMessages = const [];
+  String _selectedSmsThreadId = '';
+  String _selectedSmsAddress = '';
+  String _selectedSmsName = '';
+  bool _smsLoading = false;
+  bool _smsThreadLoading = false;
+  bool _smsSending = false;
+  String _smsError = '';
+  final TextEditingController _smsSearchCtrl = TextEditingController();
+  final TextEditingController _smsReplyCtrl = TextEditingController();
+
+  // Phone App Launcher State
+  List<JsonMap> _phoneApps = const [];
+  final Map<String, Uint8List> _phoneAppIcons = {};
+  Set<String> _favoriteAppPackages = {};
+  bool _appsLoading = false;
+  String _appsError = '';
+  final TextEditingController _appsSearchCtrl = TextEditingController();
+  String _appsSearch = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _pollServer();
+    _pollCallsData();
+    _ensureScreenViewerSocket();
+    _pollTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => _pollServer(),
+    );
+    _callsPollTimer = Timer.periodic(
+      const Duration(seconds: 8),
+      (_) => _pollCallsData(),
+    );
+    _clockTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) {
+        if (mounted) {
+          setState(() => _now = DateTime.now());
+        }
+      },
+    );
+    _searchController.addListener(() {
+      if (mounted) {
+        setState(
+          () => _searchQuery = _searchController.text.trim().toLowerCase(),
+        );
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    _callsPollTimer?.cancel();
+    _clockTimer?.cancel();
+    _callDurationTimer?.cancel();
+    _updateService.dispose();
+    _closeScreenViewerSocket();
+    for (final c in _replyControllers.values) {
+      c.dispose();
+    }
+    _replyControllers.clear();
+    _remoteTextController.dispose();
+    _dialController.dispose();
+    _searchController.dispose();
+    _dialFocusNode.dispose();
+    _phoneFsSearchCtrl.dispose();
+    _smsSearchCtrl.dispose();
+    _smsReplyCtrl.dispose();
+    _appsSearchCtrl.dispose();
+    super.dispose();
+  }
+
+  // ==================== SCREEN STREAM WEBSOCKET ====================
+
+  Future<void> _ensureScreenViewerSocket() async {
+    if (_screenSocket != null || _connectingScreenSocket) return;
+    _connectingScreenSocket = true;
+    try {
+      final ws = await WebSocket.connect(_screenViewerUrl)
+          .timeout(const Duration(seconds: 2));
+      if (!mounted) {
+        await ws.close();
+        return;
+      }
+      _screenSocket = ws;
+      _screenSub = ws.listen(
+        _onScreenViewerMessage,
+        onError: (_) => _closeScreenViewerSocket(),
+        onDone: _closeScreenViewerSocket,
+      );
+    } catch (_) {
+      _closeScreenViewerSocket();
+    } finally {
+      _connectingScreenSocket = false;
+    }
+  }
+
+  void _closeScreenViewerSocket() {
+    _screenSub?.cancel();
+    _screenSub = null;
+    try {
+      _screenSocket?.close();
+    } catch (_) {}
+    _screenSocket = null;
+  }
+
+  void _onScreenViewerMessage(dynamic data) {
+    if (!mounted) return;
+    if (data is List<int>) {
+      final bytes = data is Uint8List ? data : Uint8List.fromList(data);
+      setState(() {
+        _screenFrameBytes = bytes;
+        _screenCastActive = true;
+      });
+      return;
+    }
+    if (data is String) {
+      try {
+        final decoded = jsonDecode(data);
+        if (decoded is Map && decoded['type'] == 'screen_state') {
+          final active = decoded['active'] == true;
+          final w = (decoded['w'] is num) ? (decoded['w'] as num).toInt() : 0;
+          final h = (decoded['h'] is num) ? (decoded['h'] as num).toInt() : 0;
+          final msg = (decoded['message'] ?? '').toString().trim();
+          setState(() {
+            _screenCastActive = active;
+            if (w > 0 && h > 0) {
+              _screenWidth = w;
+              _screenHeight = h;
+            }
+            if (!active) {
+              _screenFrameBytes = null;
+            }
+            if (msg.isNotEmpty) {
+              _screenStatusHint = msg;
+            }
+          });
+          if (msg.isNotEmpty && !active) {
+            _showBanner(msg);
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  void _sendScreenCmd(JsonMap payload) {
+    final ws = _screenSocket;
+    if (ws != null) {
+      try {
+        ws.add(jsonEncode(payload));
+        return;
+      } catch (_) {
+        _closeScreenViewerSocket();
+      }
+    }
+    unawaited(_ensureScreenViewerSocket());
+  }
+
+  Future<void> _startScreenMirror() async {
+    if (!_phoneConnected) {
+      _showBanner('Connect your phone first');
+      return;
+    }
+    await _ensureScreenViewerSocket();
+    setState(() {
+      _screenStatusHint = 'Tap "Start now" on your phone screen prompt...';
+    });
+    _showBanner('Approve screen capture prompt on your phone');
+    if (_screenSocket != null) {
+      _sendScreenCmd({'cmd': 'start'});
+    } else {
+      await _sendPhoneControl('start_screen_cast');
+    }
+  }
+
+  Future<void> _stopScreenMirror() async {
+    if (_screenSocket != null) {
+      _sendScreenCmd({'cmd': 'stop'});
+    } else {
+      await _sendPhoneControl('stop_screen_cast');
+    }
+    if (!mounted) return;
+    setState(() {
+      _screenCastActive = false;
+      _screenFrameBytes = null;
+      _screenStatusHint = 'Screen mirror stopped';
+    });
+  }
+
+  void _sendNavKey(String key) {
+    if (!_screenCastActive) return;
+    _sendScreenCmd({'cmd': 'nav', 'key': key});
+  }
+
+  void _sendRemoteText([String? overrideText]) {
+    if (!_screenCastActive) return;
+    final txt = overrideText ?? _remoteTextController.text;
+    if (txt.isEmpty) return;
+    _sendScreenCmd({'cmd': 'text', 'text': txt});
+    if (overrideText == null) {
+      _remoteTextController.clear();
+    }
+  }
+
+  void _handleScreenPointerUp(Offset endPos, Size stageSize) {
+    final startPos = _pointerDownPos;
+    final startTime = _pointerDownTime;
+    _pointerDownPos = null;
+    _pointerDownTime = null;
+    if (!_screenCastActive || startPos == null || startTime == null) return;
+    if (stageSize.width <= 0 || stageSize.height <= 0) return;
+
+    final dist = (endPos - startPos).distance;
+    if (dist < 10.0) {
+      final nx = (endPos.dx / stageSize.width).clamp(0.0, 1.0);
+      final ny = (endPos.dy / stageSize.height).clamp(0.0, 1.0);
+      _sendScreenCmd({'cmd': 'tap', 'x': nx, 'y': ny});
+    } else {
+      final nx1 = (startPos.dx / stageSize.width).clamp(0.0, 1.0);
+      final ny1 = (startPos.dy / stageSize.height).clamp(0.0, 1.0);
+      final nx2 = (endPos.dx / stageSize.width).clamp(0.0, 1.0);
+      final ny2 = (endPos.dy / stageSize.height).clamp(0.0, 1.0);
+      final ms = DateTime.now()
+          .difference(startTime)
+          .inMilliseconds
+          .clamp(90, 900);
+      _sendScreenCmd({
+        'cmd': 'swipe',
+        'x1': nx1,
+        'y1': ny1,
+        'x2': nx2,
+        'y2': ny2,
+        'ms': ms,
+      });
+    }
+  }
+
+  void _handleScreenWheel(PointerScrollEvent event) {
+    if (!_screenCastActive) return;
+    final now = DateTime.now();
+    if (now.difference(_lastScrollSent).inMilliseconds < 150) return;
+    _lastScrollSent = now;
+
+    final dy = event.scrollDelta.dy;
+    if (dy.abs() < 1.0) return;
+    final scrollDown = dy > 0;
+    _sendScreenCmd({
+      'cmd': 'swipe',
+      'x1': 0.5,
+      'y1': scrollDown ? 0.68 : 0.32,
+      'x2': 0.5,
+      'y2': scrollDown ? 0.32 : 0.68,
+      'ms': 180,
+    });
+  }
+
+  // ==================== IPC POLLING ====================
+
+  Future<dynamic> _sendIpc(
+    JsonMap payload, {
+    Duration timeout = const Duration(milliseconds: 2500),
+  }) async {
+    Socket? socket;
+    try {
+      socket = await Socket.connect(_ipcHost, _ipcPort, timeout: timeout);
+      socket.write('${jsonEncode(payload)}\n');
+      await socket.flush();
+
+      final buffer = StringBuffer();
+      await for (final chunk in socket.timeout(timeout)) {
+        buffer.write(utf8.decode(chunk, allowMalformed: true));
+        if (buffer.toString().contains('\n')) {
+          break;
+        }
+      }
+      final line = buffer.toString().trim().split('\n').first.trim();
+      if (line.isEmpty) {
+        return {'ok': false, 'message': 'Empty response from server'};
+      }
+      final decoded = jsonDecode(line);
+      if (decoded is Map) {
+        return decoded;
+      }
+      return {'ok': false, 'message': 'Invalid response format'};
+    } catch (_) {
+      return {'ok': false, 'message': 'Could not reach background engine'};
+    } finally {
+      try {
+        await socket?.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _pollServer() async {
+    if (_polling) return;
+    _polling = true;
+    try {
+      final status = await _sendIpc({'action': 'get_status'});
+      if (!mounted) return;
+
+      if (status is! Map || status['ok'] != true) {
+        setState(() {
+          _serverOnline = false;
+          _phoneConnected = false;
+          _connectionMode = 'offline';
+          _callState = 'idle';
+          _callName = '';
+          _callNumber = '';
+          _callAudioOnPc = false;
+          _callMuted = false;
+          _callOutputDevice = '';
+          _callInputDevice = '';
+          _callStartedTs = 0;
+        });
+        _syncCallDurationTimer();
+        return;
+      }
+
+      if (_screenSocket == null) {
+        unawaited(_ensureScreenViewerSocket());
+      }
+
+      final devices = (status['connected_devices'] as List?) ?? const [];
+      final phoneState = (status['phone_state'] as Map?) ?? const {};
+      final notifsResp = await _sendIpc({'action': 'get_notifications'});
+      if (!mounted) return;
+
+      Uint8List? nextWallpaper = _phoneWallpaperBytes;
+      final wpB64 = phoneState['wallpaper_b64'];
+      if (wpB64 is String && wpB64.isNotEmpty) {
+        try {
+          nextWallpaper = base64Decode(wpB64);
+        } catch (_) {}
+      }
+
+      final rawNotifs =
+          (notifsResp is Map && notifsResp['notifications'] is List)
+              ? (notifsResp['notifications'] as List)
+              : const [];
+      final parsedNotifs = rawNotifs
+          .whereType()
+          .map((e) => PhoneNotificationEntry.fromMap(e))
+          .toList();
+
+      setState(() {
+        _serverOnline = true;
+        _phoneConnected = devices.isNotEmpty;
+        _connectionMode = (status['connection_mode'] ?? 'offline').toString();
+        _pcName = (status['pc_name'] ?? _pcName).toString();
+        _localIp = (status['local_ip'] ?? '--').toString();
+
+        if (phoneState['phone_name'] != null) {
+          _phoneName = phoneState['phone_name'].toString();
+        }
+        if (phoneState['battery_percent'] is num) {
+          _batteryPercent =
+              (phoneState['battery_percent'] as num).round().clamp(0, 100);
+        }
+        if (phoneState['is_charging'] is bool) {
+          _isCharging = phoneState['is_charging'] as bool;
+        }
+        if (phoneState['wifi_connected'] is bool) {
+          _wifiConnected = phoneState['wifi_connected'] as bool;
+        }
+        if (phoneState['bluetooth_connected'] is bool) {
+          _bluetoothConnected = phoneState['bluetooth_connected'] as bool;
+        }
+        if (phoneState['bt_call_audio_ready'] is bool) {
+          _btCallAudioReady = phoneState['bt_call_audio_ready'] as bool;
+        }
+        if (phoneState['network_bars'] is num) {
+          _networkBars =
+              (phoneState['network_bars'] as num).toInt().clamp(0, 4);
+        }
+        if (phoneState['network_type'] != null) {
+          _networkLabel = phoneState['network_type'].toString();
+        }
+        if (phoneState['dnd_enabled'] is bool) {
+          _dndEnabled = phoneState['dnd_enabled'] as bool;
+        }
+        if (phoneState['is_muted'] is bool) {
+          _isMuted = phoneState['is_muted'] as bool;
+        }
+        if (phoneState['is_ringing'] is bool) {
+          _isRinging = phoneState['is_ringing'] as bool;
+        }
+        if (phoneState['audio_on_pc'] is bool) {
+          _audioOnLaptop = phoneState['audio_on_pc'] as bool;
+        }
+        if (phoneState['universal_input_active'] is bool) {
+          _universalInputActive = phoneState['universal_input_active'] as bool;
+        }
+        final toggles = status['toggles'];
+        if (toggles is Map) {
+          if (toggles['proximity_auto_lock'] is bool) {
+            _proximityAutoLockEnabled =
+                toggles['proximity_auto_lock'] as bool;
+          }
+          if (toggles['universal_input'] is bool) {
+            _universalInputToggleEnabled = toggles['universal_input'] as bool;
+          }
+          if (toggles['sms_sync'] is bool) {
+            _smsSyncToggleEnabled = toggles['sms_sync'] as bool;
+          }
+          if (toggles['phone_camera'] is bool) {
+            _phoneCameraToggleEnabled = toggles['phone_camera'] as bool;
+          }
+          if (toggles['vlc_cinema_mode'] is bool) {
+            _vlcCinemaToggleEnabled = toggles['vlc_cinema_mode'] as bool;
+          }
+          if (toggles['remote_pc_unlock'] is bool) {
+            _remoteUnlockToggleEnabled = toggles['remote_pc_unlock'] as bool;
+          }
+        }
+        final unlockStatus = status['unlock_status'];
+        if (unlockStatus is Map) {
+          _remoteUnlockVaultReady = unlockStatus['vault_ready'] == true;
+        }
+        final vlcStatus = status['vlc_cinema'];
+        if (vlcStatus is Map) {
+          _vlcCinemaActive = vlcStatus['active'] == true;
+          _vlcNeedsRestart = vlcStatus['needs_vlc_restart'] == true;
+          _vlcCinemaTitle = (vlcStatus['title'] ?? '').toString();
+        }
+        final vcamStatus = status['vcam_status'];
+        if (vcamStatus is Map) {
+          _vcamDllRegistered = vcamStatus['dll_registered'] == true;
+          _vcamReady = vcamStatus['vcam_ready'] == true;
+          _vcamStreamActive = vcamStatus['stream_active'] == true;
+          final lens = vcamStatus['lens']?.toString();
+          if (lens == 'front' || lens == 'back') _vcamLens = lens!;
+          _vcamTorch = vcamStatus['torch'] == true;
+          if (vcamStatus['rotation'] is num) {
+            _vcamRotation = (vcamStatus['rotation'] as num).toInt() % 360;
+          }
+          final nextErr = (vcamStatus['last_error'] ?? '').toString();
+          if (nextErr == 'Rejected on Phone' && _vcamLastError != 'Rejected on Phone') {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                _showBanner('Camera Request Rejected on Phone');
+              }
+            });
+          }
+          _vcamLastError = nextErr;
+        }
+        if (phoneState['screen_cast_active'] is bool) {
+          final srvCast = phoneState['screen_cast_active'] as bool;
+          if (!srvCast && _screenCastActive) {
+            _screenCastActive = false;
+            _screenFrameBytes = null;
+          }
+        }
+
+        final callMap = status['active_call'];
+        if (callMap is Map) {
+          final nextState =
+              (callMap['state'] ?? 'idle').toString().trim().toLowerCase();
+          _callState = (nextState == 'ringing' || nextState == 'active')
+              ? nextState
+              : 'idle';
+          _callName = (callMap['name'] ?? '').toString();
+          _callNumber = (callMap['number'] ?? '').toString();
+          _callAudioOnPc = callMap['audio_on_pc'] == true;
+          _callMuted = callMap['muted'] == true;
+          _callOutputDevice = (callMap['output_device'] ?? '').toString();
+          _callInputDevice = (callMap['input_device'] ?? '').toString();
+          _callStartedTs = (callMap['started_ts'] is num)
+              ? (callMap['started_ts'] as num).toInt()
+              : 0;
+          _inCall = _callState == 'active';
+          if (_inCall) {
+            if (_callNumber.isNotEmpty) _activeCallNumber = _callNumber;
+            if (_callName.isNotEmpty) _activeCallName = _callName;
+          } else if (_callState == 'idle') {
+            _activeCallNumber = '';
+            _activeCallName = '';
+          }
+        }
+
+        _phoneWallpaperBytes = nextWallpaper;
+        _notifications = parsedNotifs;
+      });
+      _syncCallDurationTimer();
+    } finally {
+      _polling = false;
+    }
+  }
+
+  Future<void> _pollCallsData() async {
+    if (_pollingCalls) return;
+    _pollingCalls = true;
+    try {
+      final resp = await _sendIpc(
+        {'action': 'get_calls_data'},
+        timeout: const Duration(seconds: 4),
+      );
+      if (!mounted || resp is! Map || resp['ok'] != true) return;
+
+      final rawContacts = (resp['contacts'] as List?) ?? const [];
+      final rawLogs = (resp['call_log'] as List?) ?? const [];
+
+      final parsedContacts = rawContacts
+          .whereType()
+          .map((e) => PhoneContactEntry.fromMap(e))
+          .toList();
+      final parsedLogs = rawLogs
+          .whereType()
+          .map((e) => CallLogEntry.fromMap(e))
+          .toList();
+
+      setState(() {
+        _contacts = parsedContacts;
+        _callLog = parsedLogs;
+        if (resp['bt_call_audio_ready'] is bool) {
+          _btCallAudioReady = resp['bt_call_audio_ready'] as bool;
+        }
+      });
+    } finally {
+      _pollingCalls = false;
+    }
+  }
+
+  Future<void> _requestFreshCallsSync() async {
+    _showBanner('Syncing contacts & recent calls from phone...');
+    await _sendIpc({'action': 'refresh_calls_data'});
+    await Future<void>.delayed(const Duration(seconds: 2));
+    await _pollCallsData();
+  }
+
+  void _showBanner(String message) {
+    if (!mounted) return;
+    final cs = Theme.of(context).colorScheme;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            message,
+            style: TextStyle(color: cs.onInverseSurface, fontSize: 12.5),
+          ),
+          backgroundColor: cs.inverseSurface,
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+          width: 420,
+          duration: const Duration(seconds: 3),
+        ),
+      );
+  }
+
+  Future<dynamic> _sendPhoneControl(
+    String command, {
+    JsonMap? extra,
+    int timeoutSec = 5,
+  }) async {
+    final payload = <String, dynamic>{
+      'action': 'phone_control',
+      'command': command,
+    };
+    if (extra != null) {
+      payload.addAll(extra);
+    }
+    return _sendIpc(payload, timeout: Duration(seconds: timeoutSec));
+  }
+
+  Future<void> _toggleDnd() async {
+    final next = !_dndEnabled;
+    final resp = await _sendPhoneControl('set_dnd', extra: {'enabled': next});
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      setState(() => _dndEnabled = next);
+      _showBanner(next ? 'Do Not Disturb enabled' : 'Do Not Disturb disabled');
+    } else {
+      final msg =
+          (resp is Map ? resp['message'] : null) ?? 'Could not change DND';
+      _showBanner(msg.toString());
+    }
+  }
+
+  Future<void> _toggleMute() async {
+    final next = !_isMuted;
+    final resp = await _sendPhoneControl('set_mute', extra: {'muted': next});
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      setState(() => _isMuted = next);
+      _showBanner(next ? 'Phone muted' : 'Phone unmuted');
+    } else {
+      final msg =
+          (resp is Map ? resp['message'] : null) ?? 'Could not change mute';
+      _showBanner(msg.toString());
+    }
+  }
+
+  Future<void> _toggleRingPhone() async {
+    final next = !_isRinging;
+    final resp = await _sendPhoneControl('ring_phone', extra: {'ring': next});
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      setState(() => _isRinging = next);
+      _showBanner(
+        next
+            ? 'Ringing phone at maximum volume (bypasses Silent & DND)'
+            : 'Stopped ringing phone',
+      );
+    } else {
+      final msg =
+          (resp is Map ? resp['message'] : null) ?? 'Could not ring phone';
+      _showBanner(msg.toString());
+    }
+  }
+
+  Future<void> _toggleAudioRoute() async {
+    final next = !_audioOnLaptop;
+    _showBanner(
+      next
+          ? 'Routing media audio to This PC...'
+          : 'Returning audio to Phone...',
+    );
+    final resp = await _sendPhoneControl(
+      'transfer_audio',
+      extra: {'to_pc': next},
+      timeoutSec: 10,
+    );
+    if (!mounted) return;
+    final activeNow = resp is Map && resp['audio_on_pc'] == true;
+    setState(() => _audioOnLaptop = activeNow);
+    final msg = (resp is Map ? resp['message'] : null) ??
+        (activeNow ? 'Audio active on This PC' : 'Audio back on Phone');
+    _showBanner(msg.toString());
+  }
+
+  Future<void> _clearAllNotifications() async {
+    await _sendIpc({'action': 'clear_notifications'});
+    if (!mounted) return;
+    for (final c in _replyControllers.values) {
+      c.dispose();
+    }
+    _replyControllers.clear();
+    _sendingReplyIds.clear();
+    _replyStatusHints.clear();
+    setState(() => _notifications = const []);
+    _showBanner('All notifications cleared');
+  }
+
+  TextEditingController _replyControllerFor(String entryKey) {
+    return _replyControllers.putIfAbsent(
+      entryKey,
+      () => TextEditingController(),
+    );
+  }
+
+  Future<void> _sendNotificationReply(PhoneNotificationEntry item) async {
+    if (!item.canReply || _sendingReplyIds.contains(item.id)) return;
+    final entryKey = item.id.isNotEmpty ? item.id : item.notifKey;
+    final controller = _replyControllerFor(entryKey);
+    final replyText = controller.text.trim();
+    if (replyText.isEmpty) {
+      _showBanner('Type a reply message first');
+      return;
+    }
+
+    setState(() {
+      _sendingReplyIds.add(item.id);
+      _replyStatusHints.remove(item.id);
+    });
+
+    final resp = await _sendIpc({
+      'action': 'reply_notification',
+      'notif_key': item.notifKey,
+      'reply_text': replyText,
+    }, timeout: const Duration(seconds: 8));
+
+    if (!mounted) return;
+    final ok = resp is Map && resp['ok'] == true;
+    final msg = (resp is Map ? resp['message'] : null)?.toString() ??
+        (ok ? 'Reply sent!' : 'Could not send reply');
+
+    setState(() {
+      _sendingReplyIds.remove(item.id);
+      if (ok) {
+        controller.clear();
+        _replyStatusHints[item.id] = 'Reply sent to ${item.appName}';
+      } else {
+        _replyStatusHints[item.id] = msg;
+      }
+    });
+    _showBanner(ok ? 'Reply sent to ${item.appName}' : msg);
+  }
+
+  Future<void> _placeCallTo(String rawNumber, {String displayName = ''}) async {
+    final number = rawNumber.trim();
+    if (number.isEmpty) {
+      _showBanner('Type or select a phone number first');
+      return;
+    }
+    _dialController.text = number;
+    final resp = await _sendPhoneControl(
+      'place_call',
+      extra: {'number': number},
+    );
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      setState(() {
+        _inCall = true;
+        _activeCallNumber = number;
+        _activeCallName = displayName.trim();
+      });
+      final label = displayName.isNotEmpty ? displayName : number;
+      _showBanner(
+        _btCallAudioReady
+            ? 'Calling $label via Laptop Bluetooth Hands-Free...'
+            : 'Calling $label on phone...',
+      );
+    } else {
+      final msg = (resp is Map ? resp['message'] : null) ?? 'Call failed';
+      _showBanner(msg.toString());
+    }
+  }
+
+  Future<void> _endBluetoothCall() async {
+    await _sendCallAction('end_call');
+    if (!mounted) return;
+    setState(() {
+      _inCall = false;
+      _callState = 'idle';
+      _activeCallNumber = '';
+      _activeCallName = '';
+    });
+    _syncCallDurationTimer();
+    _showBanner('Call ended');
+    Future<void>.delayed(const Duration(seconds: 3), () => _pollCallsData());
+  }
+
+  void _syncCallDurationTimer() {
+    if (_callState == 'active') {
+      _callDurationTimer ??= Timer.periodic(
+        const Duration(seconds: 1),
+        (_) {
+          if (mounted && _callState == 'active') {
+            setState(() {});
+          }
+        },
+      );
+    } else {
+      _callDurationTimer?.cancel();
+      _callDurationTimer = null;
+    }
+  }
+
+  Future<void> _sendCallAction(String command) async {
+    if (_callActionBusy) return;
+    setState(() => _callActionBusy = true);
+    try {
+      final resp = await _sendIpc(
+        {'action': 'call_action', 'command': command},
+        timeout: const Duration(seconds: 5),
+      );
+      if (!mounted) return;
+      if (resp is Map) {
+        final msg = (resp['message'] ?? '').toString().trim();
+        if (msg.isNotEmpty) {
+          _showBanner(msg);
+        }
+        final updated = resp['active_call'];
+        if (updated is Map) {
+          setState(() {
+            _callAudioOnPc = updated['audio_on_pc'] == true;
+            _callOutputDevice = (updated['output_device'] ?? '').toString();
+            _callInputDevice = (updated['input_device'] ?? '').toString();
+          });
+        }
+        if (command == 'toggle_mute' && resp['muted'] is bool) {
+          setState(() => _callMuted = resp['muted'] == true);
+        } else if (command == 'decline' || command == 'end_call') {
+          setState(() {
+            _callState = 'idle';
+            _inCall = false;
+          });
+          _syncCallDurationTimer();
+        }
+      }
+      unawaited(_pollServer());
+    } finally {
+      if (mounted) {
+        setState(() => _callActionBusy = false);
+      }
+    }
+  }
+
+  String _formatCallDuration() {
+    if (_callStartedTs <= 0) return '00:00';
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final diff = (nowSec - _callStartedTs).clamp(0, 86400);
+    final hrs = diff ~/ 3600;
+    final mins = (diff % 3600) ~/ 60;
+    final secs = diff % 60;
+    final mm = mins.toString().padLeft(2, '0');
+    final ss = secs.toString().padLeft(2, '0');
+    if (hrs > 0) {
+      return '${hrs.toString().padLeft(2, '0')}:$mm:$ss';
+    }
+    return '$mm:$ss';
+  }
+
+  void _insertDigit(String digit) {
+    final text = _dialController.text;
+    final sel = _dialController.selection;
+    final start = sel.isValid ? sel.start : text.length;
+    final end = sel.isValid ? sel.end : text.length;
+    final nextText = text.replaceRange(start, end, digit);
+    _dialController.value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: start + digit.length),
+    );
+    _dialFocusNode.requestFocus();
+  }
+
+  void _backspaceDigit() {
+    final text = _dialController.text;
+    if (text.isEmpty) return;
+    final sel = _dialController.selection;
+    final start = sel.isValid ? sel.start : text.length;
+    final end = sel.isValid ? sel.end : text.length;
+    if (start != end) {
+      final nextText = text.replaceRange(start, end, '');
+      _dialController.value = TextEditingValue(
+        text: nextText,
+        selection: TextSelection.collapsed(offset: start),
+      );
+    } else if (start > 0) {
+      final nextText = text.replaceRange(start - 1, start, '');
+      _dialController.value = TextEditingValue(
+        text: nextText,
+        selection: TextSelection.collapsed(offset: start - 1),
+      );
+    }
+    _dialFocusNode.requestFocus();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return Scaffold(
+      body: Column(
+        children: [
+          _buildTopCommandBar(cs, isDark),
+          _buildActiveCallBar(cs, isDark),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(
+                    width: 344,
+                    child: _buildCompanionSidebar(cs, isDark),
+                  ),
+                  const SizedBox(width: 20),
+                  Expanded(
+                    child: _buildWorkspaceContainer(cs, isDark),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ==================== TOP BAR ====================
+
+  Widget _buildActiveCallBar(ColorScheme cs, bool isDark) {
+    // STRICT VISIBILITY RULE: completely hidden unless ringing or active
+    if (_callState != 'ringing' && _callState != 'active') {
+      return const SizedBox.shrink();
+    }
+
+    final isRinging = _callState == 'ringing';
+    final callerTitle = _callName.isNotEmpty
+        ? _callName
+        : (_callNumber.isNotEmpty
+            ? _callNumber
+            : (isRinging ? 'Incoming Call' : 'Active Call'));
+    final callerSub =
+        (_callNumber.isNotEmpty && _callNumber != callerTitle) ? _callNumber : '';
+
+    String routeBadgeLabel;
+    IconData routeBadgeIcon;
+    Color routeBadgeColor;
+    if (!_callAudioOnPc) {
+      routeBadgeLabel = 'Phone Earpiece';
+      routeBadgeIcon = Icons.phone_android_rounded;
+      routeBadgeColor = const Color(0xFF60A5FA);
+    } else if (_callOutputDevice.toLowerCase().contains('bt headset')) {
+      routeBadgeLabel = 'Bluetooth Headset • ${_callOutputDevice.replaceFirst('BT Headset: ', '')}';
+      routeBadgeIcon = Icons.bluetooth_audio_rounded;
+      routeBadgeColor = const Color(0xFF00D2B8);
+    } else if (_callOutputDevice.toLowerCase().contains('headset')) {
+      routeBadgeLabel = _callOutputDevice;
+      routeBadgeIcon = Icons.headset_mic_rounded;
+      routeBadgeColor = const Color(0xFF00D2B8);
+    } else {
+      routeBadgeLabel = 'Laptop Mic & Speaker';
+      routeBadgeIcon = Icons.computer_rounded;
+      routeBadgeColor = const Color(0xFF22C55E);
+    }
+
+    final accentColor =
+        isRinging ? const Color(0xFF00D2B8) : const Color(0xFF22C55E);
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: accentColor.withValues(alpha: 0.55),
+          width: 1.3,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: accentColor.withValues(alpha: isDark ? 0.14 : 0.08),
+            blurRadius: 16,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: accentColor.withValues(alpha: 0.16),
+              shape: BoxShape.circle,
+              border: Border.all(color: accentColor.withValues(alpha: 0.5)),
+            ),
+            child: Icon(
+              isRinging ? Icons.ring_volume_rounded : Icons.call_rounded,
+              color: accentColor,
+              size: 19,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: accentColor.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        isRinging ? 'INCOMING CALL' : 'ACTIVE CALL',
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 0.6,
+                          color: accentColor,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        callerTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ),
+                    if (!isRinging) ...[
+                      const SizedBox(width: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          _formatCallDuration(),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: cs.onSurface,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Row(
+                  children: [
+                    if (callerSub.isNotEmpty) ...[
+                      Text(
+                        callerSub,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      if (!isRinging) const SizedBox(width: 10),
+                    ],
+                    if (!isRinging)
+                      Tooltip(
+                        message: _callInputDevice.isNotEmpty
+                            ? 'Output: $routeBadgeLabel\nMic: $_callInputDevice'
+                            : routeBadgeLabel,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: routeBadgeColor.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: routeBadgeColor.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(routeBadgeIcon, size: 12.5, color: routeBadgeColor),
+                              const SizedBox(width: 5),
+                              Text(
+                                routeBadgeLabel,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: routeBadgeColor,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          if (isRinging) ...[
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF16A34A),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(11),
+                ),
+              ),
+              onPressed: _callActionBusy ? null : () => _sendCallAction('answer_on_pc'),
+              icon: const Icon(Icons.call_rounded, size: 16),
+              label: const Text(
+                'Answer (Laptop)',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(11),
+                ),
+              ),
+              onPressed: _callActionBusy ? null : () => _sendCallAction('decline'),
+              icon: const Icon(Icons.call_end_rounded, size: 16),
+              label: const Text(
+                'Decline',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: cs.onSurfaceVariant,
+                side: BorderSide(color: cs.outlineVariant),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(11),
+                ),
+              ),
+              onPressed: _callActionBusy ? null : () => _sendCallAction('ignore'),
+              child: const Text(
+                'Ignore',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ] else ...[
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: _callAudioOnPc
+                    ? const Color(0xFF60A5FA)
+                    : const Color(0xFF00D2B8),
+                side: BorderSide(
+                  color: (_callAudioOnPc
+                          ? const Color(0xFF60A5FA)
+                          : const Color(0xFF00D2B8))
+                      .withValues(alpha: 0.55),
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(11),
+                ),
+              ),
+              onPressed: _callActionBusy
+                  ? null
+                  : () => _sendCallAction(
+                        _callAudioOnPc ? 'transfer_to_phone' : 'switch_to_pc',
+                      ),
+              icon: Icon(
+                _callAudioOnPc
+                    ? Icons.phone_forwarded_rounded
+                    : Icons.headset_rounded,
+                size: 16,
+              ),
+              label: Text(
+                _callAudioOnPc ? 'Transfer to Phone' : 'Switch to Laptop',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                backgroundColor: _callMuted
+                    ? const Color(0xFFF59E0B).withValues(alpha: 0.16)
+                    : null,
+                foregroundColor:
+                    _callMuted ? const Color(0xFFF59E0B) : cs.onSurface,
+                side: BorderSide(
+                  color: _callMuted
+                      ? const Color(0xFFF59E0B)
+                      : cs.outlineVariant,
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(11),
+                ),
+              ),
+              onPressed: _callActionBusy ? null : () => _sendCallAction('toggle_mute'),
+              icon: Icon(
+                _callMuted ? Icons.mic_off_rounded : Icons.mic_rounded,
+                size: 16,
+              ),
+              label: Text(
+                _callMuted ? 'Unmute Mic' : 'Mute Mic',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(11),
+                ),
+              ),
+              onPressed: _callActionBusy ? null : () => _sendCallAction('end_call'),
+              icon: const Icon(Icons.call_end_rounded, size: 16),
+              label: const Text(
+                'End Call',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // ==================== TOP BAR ====================
+
+  Widget _buildTopCommandBar(ColorScheme cs, bool isDark) {
+    final statusColor = _phoneConnected
+        ? (_connectionMode == 'global'
+            ? const Color(0xFF8B5CF6)
+            : const Color(0xFF22C55E))
+        : (_serverOnline ? const Color(0xFFF59E0B) : const Color(0xFFEF4444));
+
+    final statusLabel = _phoneConnected
+        ? (_connectionMode == 'global' ? 'Global Cloud' : 'Local Wi-Fi')
+        : (_serverOnline ? 'Standby' : 'Engine Offline');
+
+    return Container(
+      height: 60,
+      padding: const EdgeInsets.symmetric(horizontal: 22),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        border: Border(
+          bottom: BorderSide(
+            color: cs.outlineVariant.withValues(alpha: isDark ? 0.5 : 0.7),
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(9),
+            child: Image.asset(
+              'assets/logo.png',
+              width: 34,
+              height: 34,
+              fit: BoxFit.contain,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'All Connect',
+                style: TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.2,
+                  color: cs.onSurface,
+                ),
+              ),
+              Text(
+                _pcName,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          const Spacer(),
+          _buildNavigationPill(cs, isDark),
+          const Spacer(),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+            decoration: BoxDecoration(
+              color: statusColor.withValues(alpha: isDark ? 0.14 : 0.1),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: statusColor.withValues(alpha: 0.35),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: statusColor,
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: statusColor.withValues(alpha: 0.6),
+                        blurRadius: 6,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 7),
+                Text(
+                  statusLabel,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: statusColor,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Material(
+            color: _selectedTab == 6
+                ? cs.primary.withValues(alpha: 0.14)
+                : cs.surfaceContainer,
+            borderRadius: BorderRadius.circular(11),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(11),
+              onTap: () => setState(() => _selectedTab = 6),
+              child: Container(
+                width: 36,
+                height: 36,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(
+                    color: _selectedTab == 6
+                        ? cs.primary.withValues(alpha: 0.5)
+                        : cs.outlineVariant.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Icon(
+                  _selectedTab == 6
+                      ? Icons.settings_rounded
+                      : Icons.settings_outlined,
+                  size: 18,
+                  color: _selectedTab == 6 ? cs.primary : cs.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNavigationPill(ColorScheme cs, bool isDark) {
+    const items = [
+      (0, Icons.notifications_none_rounded, Icons.notifications_rounded, 'Notifications'),
+      (1, Icons.call_outlined, Icons.call_rounded, 'Calls'),
+      (2, Icons.smartphone_outlined, Icons.smartphone_rounded, 'Phone Screen'),
+      (3, Icons.folder_outlined, Icons.folder_rounded, 'Phone Files'),
+      (4, Icons.sms_outlined, Icons.sms_rounded, 'Messages'),
+      (5, Icons.apps_outlined, Icons.apps_rounded, 'Apps'),
+    ];
+
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainer,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.65),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: items.map((item) {
+          final selected = _selectedTab == item.$1;
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () {
+                setState(() => _selectedTab = item.$1);
+                if (item.$1 == 1) {
+                  _pollCallsData();
+                  Future<void>.delayed(const Duration(milliseconds: 120), () {
+                    if (mounted) _dialFocusNode.requestFocus();
+                  });
+                } else if (item.$1 == 2) {
+                  unawaited(_ensureScreenViewerSocket());
+                } else if (item.$1 == 3) {
+                  unawaited(_loadPhoneDirectory(_phoneFsPath));
+                } else if (item.$1 == 4) {
+                  unawaited(_loadSmsThreads());
+                } else if (item.$1 == 5) {
+                  unawaited(_loadPhoneApps());
+                }
+              },
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+                decoration: BoxDecoration(
+                  color: selected
+                      ? cs.surfaceContainerLowest
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                  boxShadow: selected
+                      ? [
+                          BoxShadow(
+                            color: Colors.black
+                                .withValues(alpha: isDark ? 0.25 : 0.07),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
+                          ),
+                        ]
+                      : null,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      selected ? item.$3 : item.$2,
+                      size: 16,
+                      color: selected ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      item.$4,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight:
+                            selected ? FontWeight.w700 : FontWeight.w600,
+                        color: selected ? cs.onSurface : cs.onSurfaceVariant,
+                      ),
+                    ),
+                    if (item.$1 == 0 && _notifications.isNotEmpty) ...[
+                      const SizedBox(width: 7),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.primary,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '${_notifications.length}',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            color: isDark ? const Color(0xFF061311) : Colors.white,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (item.$1 == 2 && _screenCastActive) ...[
+                      const SizedBox(width: 7),
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: const BoxDecoration(
+                          color: Color(0xFF22C55E),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
+  // ==================== LEFT COMPANION SIDEBAR ====================
+
+  Widget _buildCompanionSidebar(ColorScheme cs, bool isDark) {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(
+          color: cs.outlineVariant.withValues(alpha: isDark ? 0.55 : 0.75),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.26 : 0.04),
+            blurRadius: 22,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainer,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: cs.outlineVariant.withValues(alpha: 0.5),
+                  ),
+                ),
+                child: Icon(
+                  Icons.phone_android_rounded,
+                  size: 19,
+                  color: _phoneConnected ? cs.primary : cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _phoneName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _phoneConnected
+                          ? 'Encrypted Link Active'
+                          : 'Waiting for your phone...',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 12),
+
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(13),
+              border: Border.all(
+                color: cs.outlineVariant.withValues(alpha: 0.45),
+              ),
+            ),
+            child: Row(
+              children: [
+                _buildTelemetryIcon(
+                  icon: _bluetoothConnected
+                      ? Icons.bluetooth_connected_rounded
+                      : Icons.bluetooth_disabled_rounded,
+                  active: _bluetoothConnected,
+                  activeColor: const Color(0xFF3B82F6),
+                  tooltip: _bluetoothConnected ? 'Bluetooth ON' : 'Bluetooth OFF',
+                  cs: cs,
+                ),
+                const SizedBox(width: 10),
+                _buildTelemetryIcon(
+                  icon: _wifiConnected
+                      ? Icons.wifi_rounded
+                      : Icons.wifi_off_rounded,
+                  active: _wifiConnected,
+                  activeColor: cs.primary,
+                  tooltip: _wifiConnected ? 'Wi-Fi Connected' : 'Wi-Fi Off',
+                  cs: cs,
+                ),
+                const SizedBox(width: 12),
+                _buildSignalBars(cs),
+                if (_networkLabel.isNotEmpty) ...[
+                  const SizedBox(width: 5),
+                  Text(
+                    _networkLabel,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ],
+                const Spacer(),
+                _buildBatteryPill(cs),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 16),
+
+          Expanded(
+            child: Center(
+              child: AspectRatio(
+                aspectRatio: 9 / 17.8,
+                child: Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(30),
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: isDark
+                          ? const [
+                              Color(0xFF475569),
+                              Color(0xFF1E293B),
+                              Color(0xFF334155),
+                            ]
+                          : const [
+                              Color(0xFF94A3B8),
+                              Color(0xFFCBD5E1),
+                              Color(0xFF64748B),
+                            ],
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: cs.primary.withValues(alpha: isDark ? 0.14 : 0.08),
+                        blurRadius: 28,
+                        spreadRadius: -4,
+                        offset: const Offset(0, 12),
+                      ),
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.16),
+                        blurRadius: 18,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(27),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (_screenFrameBytes != null)
+                          Image.memory(
+                            _screenFrameBytes!,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          )
+                        else if (_phoneWallpaperBytes != null)
+                          Image.memory(
+                            _phoneWallpaperBytes!,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          )
+                        else
+                          const DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  Color(0xFF0A192F),
+                                  Color(0xFF0D3B4C),
+                                  Color(0xFF14535E),
+                                  Color(0xFF1E1B4B),
+                                ],
+                              ),
+                            ),
+                          ),
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                Colors.black.withValues(alpha: 0.42),
+                                Colors.transparent,
+                                Colors.black.withValues(alpha: 0.65),
+                              ],
+                            ),
+                          ),
+                        ),
+                        Align(
+                          alignment: Alignment.topCenter,
+                          child: Container(
+                            margin: const EdgeInsets.only(top: 10),
+                            width: 11,
+                            height: 11,
+                            decoration: BoxDecoration(
+                              color: Colors.black,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.18),
+                                width: 1,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(14, 28, 14, 14),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              if (_screenFrameBytes == null)
+                                Column(
+                                  children: [
+                                    Text(
+                                      _formattedClock(),
+                                      style: const TextStyle(
+                                        fontSize: 32,
+                                        fontWeight: FontWeight.w200,
+                                        color: Colors.white,
+                                        letterSpacing: 1.2,
+                                        height: 1.0,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      _formattedDate(),
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.white.withValues(alpha: 0.8),
+                                        letterSpacing: 0.4,
+                                      ),
+                                    ),
+                                    if (_dndEnabled || _isMuted || _isRinging) ...[
+                                      const SizedBox(height: 8),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 9,
+                                          vertical: 3.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withValues(alpha: 0.55),
+                                          borderRadius: BorderRadius.circular(20),
+                                          border: Border.all(
+                                            color: Colors.white.withValues(alpha: 0.18),
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              _isRinging
+                                                  ? Icons.notifications_active_rounded
+                                                  : (_dndEnabled
+                                                      ? Icons.do_not_disturb_on_rounded
+                                                      : Icons.volume_off_rounded),
+                                              size: 11,
+                                              color: _isRinging
+                                                  ? const Color(0xFFF59E0B)
+                                                  : (_dndEnabled
+                                                      ? const Color(0xFFA78BFA)
+                                                      : const Color(0xFFF87171)),
+                                            ),
+                                            const SizedBox(width: 5),
+                                            Text(
+                                              _isRinging
+                                                  ? 'Ringing'
+                                                  : (_dndEnabled ? 'DND On' : 'Muted'),
+                                              style: const TextStyle(
+                                                fontSize: 10,
+                                                fontWeight: FontWeight.w600,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                )
+                              else
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 9,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.6),
+                                    borderRadius: BorderRadius.circular(20),
+                                  ),
+                                  child: const Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.fiber_manual_record_rounded,
+                                        size: 9,
+                                        color: Color(0xFF22C55E),
+                                      ),
+                                      SizedBox(width: 4),
+                                      Text(
+                                        'LIVE',
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: Colors.white,
+                                          letterSpacing: 0.8,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              InkWell(
+                                borderRadius: BorderRadius.circular(20),
+                                onTap: () {
+                                  setState(() => _selectedTab = 2);
+                                  if (_phoneConnected && !_screenCastActive) {
+                                    unawaited(_startScreenMirror());
+                                  }
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.58),
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(alpha: 0.24),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.cast_connected_rounded,
+                                        size: 13,
+                                        color: Colors.white,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        _screenCastActive
+                                            ? 'Control Screen'
+                                            : 'Mirror Screen',
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 16),
+
+          Row(
+            children: [
+              Expanded(
+                child: _buildControlDeckTile(
+                  cs: cs,
+                  isDark: isDark,
+                  icon: _dndEnabled
+                      ? Icons.do_not_disturb_on_rounded
+                      : Icons.do_not_disturb_off_outlined,
+                  title: 'Do Not Disturb',
+                  subtitle: _dndEnabled ? 'Active' : 'Off',
+                  active: _dndEnabled,
+                  accent: const Color(0xFF8B5CF6),
+                  onTap: _toggleDnd,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _buildControlDeckTile(
+                  cs: cs,
+                  isDark: isDark,
+                  icon: _isMuted
+                      ? Icons.volume_off_rounded
+                      : Icons.volume_up_rounded,
+                  title: _isMuted ? 'Unmute' : 'Mute',
+                  subtitle: _isMuted ? 'Silent' : 'Sound On',
+                  active: _isMuted,
+                  accent: const Color(0xFFEF4444),
+                  onTap: _toggleMute,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: _buildControlDeckTile(
+                  cs: cs,
+                  isDark: isDark,
+                  icon: _isRinging
+                      ? Icons.notifications_active_rounded
+                      : Icons.ring_volume_outlined,
+                  title: _isRinging ? 'Stop Ring' : 'Ring Phone',
+                  subtitle: _isRinging ? 'Full Volume' : 'Find Device',
+                  active: _isRinging,
+                  accent: const Color(0xFFF59E0B),
+                  onTap: _toggleRingPhone,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _buildControlDeckTile(
+                  cs: cs,
+                  isDark: isDark,
+                  icon: _audioOnLaptop
+                      ? Icons.laptop_windows_rounded
+                      : Icons.speaker_phone_rounded,
+                  title: 'Audio Route',
+                  subtitle: _audioOnLaptop ? 'On Laptop' : 'On Phone',
+                  active: _audioOnLaptop,
+                  accent: cs.primary,
+                  onTap: _toggleAudioRoute,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: _buildControlDeckTile(
+                  cs: cs,
+                  isDark: isDark,
+                  icon: Icons.keyboard_alt_rounded,
+                  title: 'Universal Input',
+                  subtitle: _universalInputActive
+                      ? 'Active (Phone)'
+                      : 'Ctrl+Alt+P',
+                  active: _universalInputActive,
+                  accent: const Color(0xFF06B6D4),
+                  onTap: _toggleUniversalInput,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _buildControlDeckTile(
+                  cs: cs,
+                  isDark: isDark,
+                  icon: Icons.document_scanner_rounded,
+                  title: 'Scan / Snap',
+                  subtitle: 'Ctrl+Alt+C',
+                  active: false,
+                  accent: const Color(0xFF10B981),
+                  onTap: _showDocScanChooser,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _buildVcamCompanionCard(cs, isDark),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVcamCompanionCard(ColorScheme cs, bool isDark) {
+    final live = _vcamStreamActive && _phoneConnected && _phoneCameraToggleEnabled;
+    final rejected = _vcamLastError == 'Rejected on Phone';
+    final badgeColor = !_vcamDllRegistered
+        ? const Color(0xFFF59E0B)
+        : (rejected
+            ? const Color(0xFFEF4444)
+            : (live
+                ? const Color(0xFF10B981)
+                : (_vcamReady ? const Color(0xFF0EA5E9) : cs.onSurfaceVariant)));
+    final subtitleText = !_phoneCameraToggleEnabled
+        ? 'Disabled on Phone App'
+        : (!_vcamDllRegistered
+            ? 'Run install_vcam_admin.bat as Admin once'
+            : (rejected
+                ? 'Rejected on Phone'
+                : (live
+                    ? 'LIVE (${_vcamLens.toUpperCase()}) • $_vcamRotation°'
+                    : (_vcamReady
+                        ? 'Ready in Camera, Meet & Zoom'
+                        : 'Initializing Windows VCam...'))));
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      decoration: BoxDecoration(
+        color: isDark ? Colors.white.withValues(alpha: 0.04) : Colors.white,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(
+          color: live
+              ? const Color(0xFF10B981).withValues(alpha: 0.45)
+              : cs.outlineVariant.withValues(alpha: 0.35),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.videocam_rounded, size: 16, color: badgeColor),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Phone Webcam',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    Text(
+                      subtitleText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                        color: badgeColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (live)
+                InkWell(
+                  onTap: _stopVcam,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFEF4444).withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Text(
+                      'Stop',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFFEF4444),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _buildVcamChip(
+                  cs: cs,
+                  icon: Icons.cameraswitch_rounded,
+                  label: _vcamLens == 'front' ? 'Front' : 'Back',
+                  active: false,
+                  onTap: _phoneCameraToggleEnabled
+                      ? () => _updateVcamControl(
+                            lens: _vcamLens == 'back' ? 'front' : 'back',
+                            torch: false,
+                          )
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _buildVcamChip(
+                  cs: cs,
+                  icon: _vcamTorch ? Icons.flash_on_rounded : Icons.flash_off_rounded,
+                  label: 'Flash',
+                  active: _vcamTorch,
+                  onTap: (_phoneCameraToggleEnabled && _vcamLens == 'back')
+                      ? () => _updateVcamControl(torch: !_vcamTorch)
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _buildVcamChip(
+                  cs: cs,
+                  icon: Icons.rotate_right_rounded,
+                  label: '$_vcamRotation°',
+                  active: _vcamRotation != 0,
+                  onTap: _phoneCameraToggleEnabled
+                      ? () => _updateVcamControl(rotation: (_vcamRotation + 90) % 360)
+                      : null,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVcamChip({
+    required ColorScheme cs,
+    required IconData icon,
+    required String label,
+    required bool active,
+    VoidCallback? onTap,
+  }) {
+    final disabled = onTap == null;
+    final fg = disabled
+        ? cs.onSurfaceVariant.withValues(alpha: 0.45)
+        : (active ? const Color(0xFF0EA5E9) : cs.onSurface);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 6),
+        decoration: BoxDecoration(
+          color: active
+              ? const Color(0xFF0EA5E9).withValues(alpha: 0.14)
+              : cs.surfaceContainerHighest.withValues(alpha: 0.5),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 13, color: fg),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: fg,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTelemetryIcon({
+    required IconData icon,
+    required bool active,
+    required Color activeColor,
+    required String tooltip,
+    required ColorScheme cs,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: Icon(
+        icon,
+        size: 16,
+        color: active ? activeColor : cs.onSurfaceVariant.withValues(alpha: 0.45),
+      ),
+    );
+  }
+
+  Widget _buildSignalBars(ColorScheme cs) {
+    return Tooltip(
+      message: 'Signal: $_networkBars/4 $_networkLabel',
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: List.generate(4, (index) {
+          final filled = index < _networkBars;
+          return Container(
+            width: 3,
+            height: 5.0 + (index * 2.7),
+            margin: const EdgeInsets.only(right: 1.8),
+            decoration: BoxDecoration(
+              color: filled
+                  ? cs.onSurface
+                  : cs.onSurfaceVariant.withValues(alpha: 0.25),
+              borderRadius: BorderRadius.circular(1.5),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+
+  Widget _buildBatteryPill(ColorScheme cs) {
+    final low = _batteryPercent > 0 && _batteryPercent <= 20;
+    final batColor = low
+        ? const Color(0xFFEF4444)
+        : (_isCharging ? const Color(0xFF22C55E) : cs.onSurface);
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(
+          _isCharging
+              ? Icons.battery_charging_full_rounded
+              : (low ? Icons.battery_alert_rounded : Icons.battery_std_rounded),
+          size: 16,
+          color: batColor,
+        ),
+        const SizedBox(width: 2),
+        Text(
+          '$_batteryPercent%',
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w800,
+            color: batColor,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildControlDeckTile({
+    required ColorScheme cs,
+    required bool isDark,
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required bool active,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: active
+          ? accent.withValues(alpha: isDark ? 0.18 : 0.12)
+          : cs.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: active
+                  ? accent.withValues(alpha: 0.6)
+                  : cs.outlineVariant.withValues(alpha: 0.45),
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  color: active
+                      ? accent.withValues(alpha: 0.22)
+                      : cs.surfaceContainer,
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: Icon(
+                  icon,
+                  size: 16,
+                  color: active ? accent : cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: active ? accent : cs.onSurface,
+                      ),
+                    ),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _formattedClock() {
+    final hh = _now.hour.toString().padLeft(2, '0');
+    final mm = _now.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
+  String _formattedDate() {
+    const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    final d = days[(_now.weekday - 1).clamp(0, 6)];
+    final m = months[(_now.month - 1).clamp(0, 11)];
+    return '$d, $m ${_now.day}';
+  }
+
+  // ==================== RIGHT WORKSPACE ====================
+
+  Widget _buildWorkspaceContainer(ColorScheme cs, bool isDark) {
+    return Container(
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(
+          color: cs.outlineVariant.withValues(alpha: isDark ? 0.55 : 0.75),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.26 : 0.04),
+            blurRadius: 22,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: switch (_selectedTab) {
+        0 => _buildNotificationsWorkspace(cs, isDark),
+        1 => _buildCallsWorkspace(cs, isDark),
+        2 => _buildPhoneScreenWorkspace(cs, isDark),
+        3 => _buildPhoneFilesWorkspace(cs, isDark),
+        4 => _buildMessagesWorkspace(cs, isDark),
+        5 => _buildAppsWorkspace(cs, isDark),
+        _ => _buildSettingsWorkspace(cs, isDark),
+      },
+    );
+  }
+
+  // -------------------- TAB 0: NOTIFICATIONS --------------------
+
+  List<PhoneNotificationEntry> _filteredNotifications() {
+    if (_notifFilter == 'all') return _notifications;
+    return _notifications.where((item) {
+      final app = item.appName.toLowerCase();
+      switch (_notifFilter) {
+        case 'otp':
+          return item.otp.isNotEmpty;
+        case 'whatsapp':
+          return app.contains('whatsapp');
+        case 'instagram':
+          return app.contains('instagram');
+        case 'messages':
+          return app.contains('message') || app.contains('sms');
+        default:
+          return true;
+      }
+    }).toList();
+  }
+
+  Color _appBadgeColor(String appName, bool hasOtp, ColorScheme cs) {
+    if (hasOtp) return const Color(0xFFF59E0B);
+    final low = appName.toLowerCase();
+    if (low.contains('whatsapp')) return const Color(0xFF22C55E);
+    if (low.contains('instagram')) return const Color(0xFFEC4899);
+    if (low.contains('message') || low.contains('sms')) {
+      return const Color(0xFF3B82F6);
+    }
+    return cs.primary;
+  }
+
+  IconData _appBadgeIcon(String appName, bool hasOtp) {
+    if (hasOtp) return Icons.password_rounded;
+    final low = appName.toLowerCase();
+    if (low.contains('whatsapp')) return Icons.chat_rounded;
+    if (low.contains('instagram')) return Icons.camera_alt_rounded;
+    if (low.contains('message') || low.contains('sms')) {
+      return Icons.sms_rounded;
+    }
+    return Icons.notifications_rounded;
+  }
+
+  Widget _buildNotificationsWorkspace(ColorScheme cs, bool isDark) {
+    final visible = _filteredNotifications();
+    const filters = [
+      ('all', 'All'),
+      ('otp', 'OTP Codes'),
+      ('whatsapp', 'WhatsApp'),
+      ('instagram', 'Instagram'),
+      ('messages', 'Messages'),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Notifications',
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                    color: cs.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Live alerts from WhatsApp, Instagram, Messages & auto-copied OTPs',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+            const Spacer(),
+            if (_notifications.isNotEmpty)
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: _clearAllNotifications,
+                icon: const Icon(Icons.clear_all_rounded, size: 17),
+                label: const Text('Clear all'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: filters.map((f) {
+            final active = _notifFilter == f.$1;
+            return InkWell(
+              borderRadius: BorderRadius.circular(20),
+              onTap: () => setState(() => _notifFilter = f.$1),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 140),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
+                decoration: BoxDecoration(
+                  color: active
+                      ? cs.primary.withValues(alpha: isDark ? 0.18 : 0.12)
+                      : cs.surfaceContainer,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: active
+                        ? cs.primary.withValues(alpha: 0.55)
+                        : cs.outlineVariant.withValues(alpha: 0.4),
+                  ),
+                ),
+                child: Text(
+                  f.$2,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+                    color: active ? cs.primary : cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 16),
+        Expanded(
+          child: visible.isEmpty
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 66,
+                        height: 66,
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainer,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.notifications_none_rounded,
+                          size: 32,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Text(
+                        'All caught up',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Incoming messages and OTPs will appear here instantly.',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : ListView.separated(
+                  itemCount: visible.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  itemBuilder: (context, index) {
+                    final item = visible[index];
+                    final hasOtp = item.otp.isNotEmpty;
+                    final badgeColor = _appBadgeColor(item.appName, hasOtp, cs);
+                    final timeStr = item.ts > 0 ? _formatEpoch(item.ts) : '';
+
+                    return Container(
+                      padding: const EdgeInsets.all(15),
+                      decoration: BoxDecoration(
+                        color: cs.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(15),
+                        border: Border.all(
+                          color: hasOtp
+                              ? const Color(0xFFF59E0B).withValues(alpha: 0.55)
+                              : cs.outlineVariant.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: badgeColor.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(11),
+                            ),
+                            child: Icon(
+                              _appBadgeIcon(item.appName, hasOtp),
+                              size: 18,
+                              color: badgeColor,
+                            ),
+                          ),
+                          const SizedBox(width: 13),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Text(
+                                      hasOtp
+                                          ? '${item.appName} • OTP Detected'
+                                          : item.appName,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: badgeColor,
+                                      ),
+                                    ),
+                                    const Spacer(),
+                                    Text(
+                                      timeStr,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (item.title.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    item.title,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                ],
+                                if (item.text.isNotEmpty) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    item.text,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                                if (hasOtp) ...[
+                                  const SizedBox(height: 10),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 7,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFF59E0B)
+                                          .withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Text(
+                                          'OTP: ${item.otp}',
+                                          style: const TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w800,
+                                            letterSpacing: 1.0,
+                                            color: Color(0xFFF59E0B),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Text(
+                                          'Auto-copied',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                        ),
+                                        const Spacer(),
+                                        FilledButton.tonalIcon(
+                                          onPressed: () {
+                                            Clipboard.setData(
+                                              ClipboardData(text: item.otp),
+                                            );
+                                            _showBanner(
+                                              'Copied OTP ${item.otp} to clipboard',
+                                            );
+                                          },
+                                          icon: const Icon(
+                                            Icons.copy_rounded,
+                                            size: 14,
+                                          ),
+                                          label: const Text('Copy'),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                                if (item.canReply) ...[
+                                  const SizedBox(height: 10),
+                                  Builder(
+                                    builder: (context) {
+                                      final entryKey = item.id.isNotEmpty
+                                          ? item.id
+                                          : item.notifKey;
+                                      final replyController =
+                                          _replyControllerFor(entryKey);
+                                      final isSending =
+                                          _sendingReplyIds.contains(item.id);
+                                      final hintMsg =
+                                          _replyStatusHints[item.id];
+                                      return Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Expanded(
+                                                child: TextField(
+                                                  controller: replyController,
+                                                  enabled: _phoneConnected &&
+                                                      !isSending,
+                                                  style: TextStyle(
+                                                    fontSize: 12.5,
+                                                    color: cs.onSurface,
+                                                  ),
+                                                  decoration: InputDecoration(
+                                                    isDense: true,
+                                                    filled: true,
+                                                    fillColor: cs
+                                                        .surfaceContainerLowest,
+                                                    hintText: _phoneConnected
+                                                        ? 'Reply to ${item.title.isNotEmpty ? item.title : item.appName}...'
+                                                        : 'Phone offline — reconnect to reply',
+                                                    hintStyle: TextStyle(
+                                                      fontSize: 12,
+                                                      color: cs.onSurfaceVariant
+                                                          .withValues(
+                                                              alpha: 0.7),
+                                                    ),
+                                                    contentPadding:
+                                                        const EdgeInsets
+                                                            .symmetric(
+                                                      horizontal: 12,
+                                                      vertical: 9,
+                                                    ),
+                                                    border: OutlineInputBorder(
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              10),
+                                                      borderSide: BorderSide(
+                                                        color: cs.outlineVariant
+                                                            .withValues(
+                                                                alpha: 0.5),
+                                                      ),
+                                                    ),
+                                                    enabledBorder:
+                                                        OutlineInputBorder(
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              10),
+                                                      borderSide: BorderSide(
+                                                        color: cs.outlineVariant
+                                                            .withValues(
+                                                                alpha: 0.45),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  onSubmitted: (_) =>
+                                                      _sendNotificationReply(
+                                                          item),
+                                                ),
+                                              ),
+                                              const SizedBox(width: 8),
+                                              FilledButton.tonalIcon(
+                                                onPressed: (_phoneConnected &&
+                                                        !isSending)
+                                                    ? () =>
+                                                        _sendNotificationReply(
+                                                            item)
+                                                    : null,
+                                                icon: isSending
+                                                    ? const SizedBox(
+                                                        width: 13,
+                                                        height: 13,
+                                                        child:
+                                                            CircularProgressIndicator(
+                                                          strokeWidth: 2,
+                                                        ),
+                                                      )
+                                                    : const Icon(
+                                                        Icons.send_rounded,
+                                                        size: 15,
+                                                      ),
+                                                label: const Text('Reply'),
+                                              ),
+                                            ],
+                                          ),
+                                          if (hintMsg != null &&
+                                              hintMsg.isNotEmpty) ...[
+                                            const SizedBox(height: 5),
+                                            Text(
+                                              hintMsg,
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                                color: cs.primary,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      );
+                                    },
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  // -------------------- TAB 1: CALLS --------------------
+
+  Widget _buildCallsWorkspace(ColorScheme cs, bool isDark) {
+    final filteredLogs = _callLog.where((entry) {
+      if (_searchQuery.isEmpty) return true;
+      return entry.name.toLowerCase().contains(_searchQuery) ||
+          entry.number.toLowerCase().contains(_searchQuery);
+    }).toList();
+
+    final filteredContacts = _contacts.where((entry) {
+      if (_searchQuery.isEmpty) return true;
+      return entry.name.toLowerCase().contains(_searchQuery) ||
+          entry.number.toLowerCase().contains(_searchQuery);
+    }).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Calls',
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                    color: cs.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Use your laptop keyboard to dial, search contacts, or call back recents',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+            const Spacer(),
+            Tooltip(
+              message: _btCallAudioReady
+                  ? 'Call audio & microphone are routed through Bluetooth Hands-Free'
+                  : 'For laptop mic & speaker during calls, enable "Phone calls" for this PC in phone Bluetooth settings',
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                decoration: BoxDecoration(
+                  color: (_btCallAudioReady
+                          ? const Color(0xFF22C55E)
+                          : const Color(0xFFF59E0B))
+                      .withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: (_btCallAudioReady
+                            ? const Color(0xFF22C55E)
+                            : const Color(0xFFF59E0B))
+                        .withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _btCallAudioReady
+                          ? Icons.headset_mic_rounded
+                          : Icons.bluetooth_audio_rounded,
+                      size: 14,
+                      color: _btCallAudioReady
+                          ? const Color(0xFF22C55E)
+                          : const Color(0xFFF59E0B),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      _btCallAudioReady
+                          ? 'BT Call Mic Ready'
+                          : 'BT Phone Audio: Check Settings',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: _btCallAudioReady
+                            ? const Color(0xFF22C55E)
+                            : const Color(0xFFF59E0B),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton.filledTonal(
+              tooltip: 'Sync Contacts & Call History',
+              onPressed: _requestFreshCallsSync,
+              icon: const Icon(Icons.sync_rounded, size: 18),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Expanded(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                flex: 6,
+                child: Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Column(
+                    children: [
+                      Row(
+                        children: [
+                          _buildSubTabButton(
+                            cs: cs,
+                            label: 'Recent (${_callLog.length})',
+                            selected: _callsSubTab == 0,
+                            onTap: () => setState(() => _callsSubTab = 0),
+                          ),
+                          const SizedBox(width: 6),
+                          _buildSubTabButton(
+                            cs: cs,
+                            label: 'Contacts (${_contacts.length})',
+                            selected: _callsSubTab == 1,
+                            onTap: () => setState(() => _callsSubTab = 1),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _searchController,
+                        style: const TextStyle(fontSize: 13),
+                        decoration: InputDecoration(
+                          hintText: _callsSubTab == 0
+                              ? 'Search recent calls...'
+                              : 'Search contacts by name or number...',
+                          prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                          suffixIcon: _searchQuery.isNotEmpty
+                              ? IconButton(
+                                  icon: const Icon(Icons.close_rounded, size: 16),
+                                  onPressed: _searchController.clear,
+                                )
+                              : null,
+                          isDense: true,
+                          filled: true,
+                          fillColor: cs.surfaceContainer,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: _callsSubTab == 0
+                            ? _buildRecentCallsList(filteredLogs, cs)
+                            : _buildContactsList(filteredContacts, cs),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                flex: 5,
+                child: Container(
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: _buildDialerPanel(cs, isDark),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSubTabButton({
+    required ColorScheme cs,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected
+                ? cs.primary.withValues(alpha: 0.15)
+                : cs.surfaceContainer,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected
+                  ? cs.primary.withValues(alpha: 0.5)
+                  : Colors.transparent,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+              color: selected ? cs.primary : cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRecentCallsList(List<CallLogEntry> logs, ColorScheme cs) {
+    if (logs.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.history_rounded, size: 32, color: cs.onSurfaceVariant),
+            const SizedBox(height: 8),
+            Text(
+              _callLog.isEmpty
+                  ? 'No call history synced yet'
+                  : 'No matching recent calls',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Allow Call Log permission on phone & tap Sync above.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return ListView.separated(
+      itemCount: logs.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 6),
+      itemBuilder: (context, index) {
+        final item = logs[index];
+        final displayName = item.name.isNotEmpty ? item.name : item.number;
+        final isMissed = item.type == 'missed' || item.type == 'rejected';
+        final isIncoming = item.type == 'incoming';
+        final iconColor = isMissed
+            ? const Color(0xFFEF4444)
+            : (isIncoming ? const Color(0xFF22C55E) : const Color(0xFF3B82F6));
+        final callIcon = isMissed
+            ? Icons.call_missed_rounded
+            : (isIncoming
+                ? Icons.call_received_rounded
+                : Icons.call_made_rounded);
+
+        return Material(
+          color: cs.surfaceContainerLowest,
+          borderRadius: BorderRadius.circular(12),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () {
+              _dialController.text = item.number;
+              _dialFocusNode.requestFocus();
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              child: Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: iconColor.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(callIcon, size: 17, color: iconColor),
+                  ),
+                  const SizedBox(width: 11),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: isMissed
+                                ? const Color(0xFFEF4444)
+                                : cs.onSurface,
+                          ),
+                        ),
+                        const SizedBox(height: 1),
+                        Text(
+                          '${item.number}  •  ${_formatCallMeta(item.ts, item.duration)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Call $displayName',
+                    onPressed: () => _placeCallTo(
+                      item.number,
+                      displayName: item.name,
+                    ),
+                    icon: const Icon(
+                      Icons.call_rounded,
+                      size: 18,
+                      color: Color(0xFF22C55E),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildContactsList(List<PhoneContactEntry> contacts, ColorScheme cs) {
+    if (contacts.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.contacts_outlined, size: 32, color: cs.onSurfaceVariant),
+            const SizedBox(height: 8),
+            Text(
+              _contacts.isEmpty
+                  ? 'No contacts synced yet'
+                  : 'No matching contacts',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Allow Contacts permission on phone & tap Sync above.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+      );
+    }
+
+    const avatarColors = [
+      Color(0xFF00BFA6),
+      Color(0xFF3B82F6),
+      Color(0xFF8B5CF6),
+      Color(0xFFEC4899),
+      Color(0xFFF59E0B),
+    ];
+
+    return ListView.separated(
+      itemCount: contacts.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 6),
+      itemBuilder: (context, index) {
+        final contact = contacts[index];
+        final initial = contact.name.isNotEmpty
+            ? contact.name.trim()[0].toUpperCase()
+            : '#';
+        final avatarCol =
+            avatarColors[contact.name.hashCode.abs() % avatarColors.length];
+
+        return Material(
+          color: cs.surfaceContainerLowest,
+          borderRadius: BorderRadius.circular(12),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () {
+              _dialController.text = contact.number;
+              _dialFocusNode.requestFocus();
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              child: Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: avatarCol.withValues(alpha: 0.16),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Text(
+                      initial,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: avatarCol,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 11),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          contact.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        Text(
+                          contact.number,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Call ${contact.name}',
+                    onPressed: () => _placeCallTo(
+                      contact.number,
+                      displayName: contact.name,
+                    ),
+                    icon: const Icon(
+                      Icons.call_rounded,
+                      size: 18,
+                      color: Color(0xFF22C55E),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDialerPanel(ColorScheme cs, bool isDark) {
+    const keypad = [
+      [('1', ''), ('2', 'ABC'), ('3', 'DEF')],
+      [('4', 'GHI'), ('5', 'JKL'), ('6', 'MNO')],
+      [('7', 'PQRS'), ('8', 'TUV'), ('9', 'WXYZ')],
+      [('*', ''), ('0', '+'), ('#', '')],
+    ];
+
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        TextField(
+          controller: _dialController,
+          focusNode: _dialFocusNode,
+          autofocus: true,
+          keyboardType: TextInputType.phone,
+          textInputAction: TextInputAction.done,
+          textAlign: TextAlign.center,
+          inputFormatters: [
+            FilteringTextInputFormatter.allow(RegExp(r'[0-9*#+\-\s()]')),
+          ],
+          onSubmitted: (val) => _placeCallTo(val),
+          style: TextStyle(
+            fontSize: 22,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.6,
+            color: cs.onSurface,
+          ),
+          decoration: InputDecoration(
+            hintText: 'Type number & press Enter',
+            hintStyle: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w500,
+              letterSpacing: 0,
+              color: cs.onSurfaceVariant,
+            ),
+            filled: true,
+            fillColor: cs.surfaceContainer,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide(
+                color: cs.outlineVariant.withValues(alpha: 0.5),
+              ),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide(
+                color: cs.outlineVariant.withValues(alpha: 0.4),
+              ),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide(color: cs.primary, width: 1.5),
+            ),
+            suffixIcon: IconButton(
+              tooltip: 'Backspace',
+              icon: const Icon(Icons.backspace_outlined, size: 18),
+              onPressed: _backspaceDigit,
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        ...keypad.map(
+          (row) => Padding(
+            padding: const EdgeInsets.only(bottom: 9),
+            child: Row(
+              children: row.map((keyData) {
+                return Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4.5),
+                    child: Material(
+                      color: cs.surfaceContainerLowest,
+                      borderRadius: BorderRadius.circular(13),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(13),
+                        onTap: () => _insertDigit(keyData.$1),
+                        onLongPress: keyData.$1 == '0'
+                            ? () => _insertDigit('+')
+                            : null,
+                        child: Container(
+                          height: 50,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(13),
+                            border: Border.all(
+                              color: cs.outlineVariant
+                                  .withValues(alpha: isDark ? 0.5 : 0.7),
+                            ),
+                          ),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(
+                                keyData.$1,
+                                style: TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                  color: cs.onSurface,
+                                  height: 1.05,
+                                ),
+                              ),
+                              if (keyData.$2.isNotEmpty)
+                                Text(
+                                  keyData.$2,
+                                  style: TextStyle(
+                                    fontSize: 8.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 1.0,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          height: 48,
+          child: _inCall
+              ? FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFEF4444),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  onPressed: _endBluetoothCall,
+                  icon: const Icon(Icons.call_end_rounded),
+                  label: Text(
+                    'End Call (${_activeCallName.isNotEmpty ? _activeCallName : _activeCallNumber})',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                )
+              : FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF16A34A),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  onPressed: () => _placeCallTo(_dialController.text),
+                  icon: const Icon(Icons.call_rounded),
+                  label: const Text(
+                    'Call',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  String _formatEpoch(int epochSec) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(epochSec * 1000);
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
+  String _formatCallMeta(int epochSec, int durationSec) {
+    final time = epochSec > 0 ? _formatEpoch(epochSec) : '';
+    if (durationSec <= 0) return time;
+    final mins = durationSec ~/ 60;
+    final secs = durationSec % 60;
+    final durStr = mins > 0 ? '${mins}m ${secs}s' : '${secs}s';
+    return time.isNotEmpty ? '$time • $durStr' : durStr;
+  }
+
+  // -------------------- TAB 2: LIVE INTERACTIVE PHONE SCREEN --------------------
+
+  Widget _buildPhoneScreenWorkspace(ColorScheme cs, bool isDark) {
+    final aspect = (_screenWidth > 0 && _screenHeight > 0)
+        ? (_screenWidth / _screenHeight).clamp(0.38, 2.2)
+        : (9.0 / 19.5);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      'Phone Screen',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.3,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    if (_screenCastActive) ...[
+                      const SizedBox(width: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF22C55E).withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: const Color(0xFF22C55E).withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.fiber_manual_record_rounded,
+                              size: 9,
+                              color: Color(0xFF22C55E),
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              'LIVE • ${_screenWidth}x$_screenHeight',
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w800,
+                                color: Color(0xFF22C55E),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Click, drag/swipe, scroll with mouse wheel, or type directly into your phone',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+            const Spacer(),
+            if (_screenCastActive)
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFFEF4444),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                ),
+                onPressed: _stopScreenMirror,
+                icon: const Icon(Icons.stop_screen_share_rounded, size: 18),
+                label: const Text(
+                  'Stop Mirror',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              )
+            else
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                ),
+                onPressed: _startScreenMirror,
+                icon: const Icon(Icons.cast_connected_rounded, size: 18),
+                label: const Text(
+                  'Start Screen Mirror',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Expanded(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Interactive Live Display Stage
+              Expanded(
+                flex: 7,
+                child: Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: _screenCastActive && _screenFrameBytes != null
+                      ? Center(
+                          child: AspectRatio(
+                            aspectRatio: aspect,
+                            child: Container(
+                              padding: const EdgeInsets.all(3),
+                              decoration: BoxDecoration(
+                                color: Colors.black,
+                                borderRadius: BorderRadius.circular(24),
+                                border: Border.all(
+                                  color: cs.outlineVariant,
+                                  width: 2,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black
+                                        .withValues(alpha: isDark ? 0.5 : 0.18),
+                                    blurRadius: 24,
+                                    offset: const Offset(0, 10),
+                                  ),
+                                ],
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(21),
+                                child: LayoutBuilder(
+                                  builder: (context, constraints) {
+                                    final stageSize = Size(
+                                      constraints.maxWidth,
+                                      constraints.maxHeight,
+                                    );
+                                    return MouseRegion(
+                                      cursor: SystemMouseCursors.click,
+                                      child: Listener(
+                                        behavior: HitTestBehavior.opaque,
+                                        onPointerDown: (ev) {
+                                          _pointerDownPos = ev.localPosition;
+                                          _pointerDownTime = DateTime.now();
+                                        },
+                                        onPointerUp: (ev) {
+                                          _handleScreenPointerUp(
+                                            ev.localPosition,
+                                            stageSize,
+                                          );
+                                        },
+                                        onPointerSignal: (ev) {
+                                          if (ev is PointerScrollEvent) {
+                                            _handleScreenWheel(ev);
+                                          }
+                                        },
+                                        child: Image.memory(
+                                          _screenFrameBytes!,
+                                          fit: BoxFit.fill,
+                                          gaplessPlayback: true,
+                                          filterQuality: FilterQuality.medium,
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
+                          ),
+                        )
+                      : Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 72,
+                                height: 72,
+                                decoration: BoxDecoration(
+                                  color: cs.primary.withValues(alpha: 0.12),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  Icons.phonelink_rounded,
+                                  size: 36,
+                                  color: cs.primary,
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              Text(
+                                _screenCastActive
+                                    ? 'Waiting for first video frame...'
+                                    : 'Phone Screen Mirror Ready',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                  color: cs.onSurface,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                _screenStatusHint.isNotEmpty
+                                    ? _screenStatusHint
+                                    : 'Click "Start Screen Mirror" and tap "Start now" on your phone.\nKeep "All Connect Remote Control" ON in phone Accessibility for touch.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                ),
+              ),
+
+              const SizedBox(width: 16),
+
+              // Right Side Controls: Navigation + Laptop Keyboard Input
+              SizedBox(
+                width: 245,
+                child: Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'NAVIGATION',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1.1,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildNavKeyTile(
+                              cs: cs,
+                              icon: Icons.arrow_back_ios_new_rounded,
+                              label: 'Back',
+                              enabled: _screenCastActive,
+                              onTap: () => _sendNavKey('back'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _buildNavKeyTile(
+                              cs: cs,
+                              icon: Icons.home_rounded,
+                              label: 'Home',
+                              enabled: _screenCastActive,
+                              onTap: () => _sendNavKey('home'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _buildNavKeyTile(
+                              cs: cs,
+                              icon: Icons.apps_rounded,
+                              label: 'Recents',
+                              enabled: _screenCastActive,
+                              onTap: () => _sendNavKey('recents'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildNavKeyTile(
+                              cs: cs,
+                              icon: Icons.notifications_active_outlined,
+                              label: 'Shade',
+                              enabled: _screenCastActive,
+                              onTap: () => _sendNavKey('notifications'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _buildNavKeyTile(
+                              cs: cs,
+                              icon: Icons.lock_outline_rounded,
+                              label: 'Lock',
+                              enabled: _screenCastActive,
+                              onTap: () => _sendNavKey('lock'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                      Text(
+                        'TYPE ON PHONE',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1.1,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _remoteTextController,
+                        enabled: _screenCastActive,
+                        style: const TextStyle(fontSize: 12.5),
+                        onSubmitted: (_) => _sendRemoteText(),
+                        decoration: InputDecoration(
+                          hintText: 'Tap phone input, type & Enter',
+                          hintStyle: TextStyle(
+                            fontSize: 11.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          filled: true,
+                          fillColor: cs.surfaceContainer,
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 11,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(11),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.tonalIcon(
+                              onPressed:
+                                  _screenCastActive ? _sendRemoteText : null,
+                              icon: const Icon(Icons.send_rounded, size: 15),
+                              label: const Text('Send Text'),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          IconButton.filledTonal(
+                            tooltip: 'Backspace on Phone',
+                            onPressed: _screenCastActive
+                                ? () => _sendRemoteText('__BACKSPACE__')
+                                : null,
+                            icon: const Icon(
+                              Icons.backspace_outlined,
+                              size: 16,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const Spacer(),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Quick Gestures',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            Text(
+                              '• Left Click = Tap\n• Click & Drag = Swipe\n• Mouse Wheel = Scroll',
+                              style: TextStyle(
+                                fontSize: 11,
+                                height: 1.45,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildNavKeyTile({
+    required ColorScheme cs,
+    required IconData icon,
+    required String label,
+    required bool enabled,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: cs.surfaceContainerLowest,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: enabled ? onTap : null,
+        child: Opacity(
+          opacity: enabled ? 1.0 : 0.45,
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: cs.outlineVariant.withValues(alpha: 0.45),
+              ),
+            ),
+            child: Column(
+              children: [
+                Icon(icon, size: 17, color: cs.onSurface),
+                const SizedBox(height: 4),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // -------------------- TAB 3: PHONE FILES (WIRELESS STORAGE EXPLORER) --------------------
+
+  Future<void> _loadPhoneDirectory([String path = '']) async {
+    if (_phoneFsLoading) return;
+    setState(() {
+      _phoneFsLoading = true;
+      _phoneFsError = '';
+    });
+
+    final resp = await _sendIpc(
+      {'action': 'phone_fs_list', 'path': path},
+      timeout: const Duration(seconds: 12),
+    );
+    if (!mounted) return;
+
+    if (resp is Map && resp['ok'] == true) {
+      final rawShortcuts = resp['shortcuts'];
+      final shortcuts = <JsonMap>[];
+      if (rawShortcuts is List) {
+        for (final s in rawShortcuts) {
+          if (s is Map) shortcuts.add(Map<String, dynamic>.from(s));
+        }
+      }
+      final rawEntries = resp['entries'];
+      final entries = <JsonMap>[];
+      if (rawEntries is List) {
+        for (final e in rawEntries) {
+          if (e is Map) entries.add(Map<String, dynamic>.from(e));
+        }
+      }
+      setState(() {
+        _phoneFsShortcuts = shortcuts;
+        _phoneFsEntries = entries;
+        _phoneFsPath = (resp['current_path'] ?? path).toString();
+        _phoneFsParent = (resp['parent_path'] ?? '').toString();
+        _phoneFsLoading = false;
+      });
+      unawaited(_loadThumbnailsForVisibleImages(entries));
+    } else {
+      final rawShortcuts = resp is Map ? resp['shortcuts'] : null;
+      final shortcuts = <JsonMap>[];
+      if (rawShortcuts is List) {
+        for (final s in rawShortcuts) {
+          if (s is Map) shortcuts.add(Map<String, dynamic>.from(s));
+        }
+      }
+      setState(() {
+        if (shortcuts.isNotEmpty) _phoneFsShortcuts = shortcuts;
+        _phoneFsError = (resp is Map ? resp['message'] : null)?.toString() ??
+            'Could not access phone storage';
+        _phoneFsLoading = false;
+      });
+    }
+  }
+
+  Future<void> _loadThumbnailsForVisibleImages(List<JsonMap> entries) async {
+    int fetched = 0;
+    for (final entry in entries) {
+      if (!mounted || fetched >= 24) break;
+      final isMedia = entry['is_image'] == true || entry['is_video'] == true;
+      final path = (entry['path'] ?? '').toString();
+      if (!isMedia || path.isEmpty || _phoneFsThumbs.containsKey(path)) {
+        continue;
+      }
+      fetched++;
+      final resp = await _sendIpc(
+        {'action': 'phone_fs_thumb', 'path': path},
+        timeout: const Duration(seconds: 8),
+      );
+      if (!mounted) return;
+      if (resp is Map && resp['ok'] == true) {
+        final b64 = resp['image_b64']?.toString() ?? '';
+        if (b64.isNotEmpty) {
+          try {
+            setState(() {
+              _phoneFsThumbs[path] = base64Decode(b64);
+            });
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
+  Future<void> _pullPhoneFileToPc(String path, String name) async {
+    _showBanner('Copying $name to Downloads\\All Connect...');
+    final resp = await _sendIpc(
+      {
+        'action': 'phone_fs_pull',
+        'paths': [path],
+      },
+      timeout: const Duration(seconds: 10),
+    );
+    if (!mounted) return;
+    final msg = (resp is Map ? resp['message'] : null)?.toString() ??
+        'Transfer started';
+    _showBanner(msg);
+  }
+
+  Future<void> _pushPcFilesToPhoneFolder() async {
+    if (_phoneFsPath.isEmpty) {
+      _showBanner('Open a phone folder first');
+      return;
+    }
+    final resp = await _sendIpc(
+      {
+        'action': 'phone_fs_push',
+        'pick_files': true,
+        'target_dir': _phoneFsPath,
+      },
+      timeout: const Duration(seconds: 60),
+    );
+    if (!mounted) return;
+    final msg = (resp is Map ? resp['message'] : null)?.toString() ??
+        'Upload finished';
+    _showBanner(msg);
+    if (resp is Map && resp['ok'] == true) {
+      Future<void>.delayed(
+        const Duration(seconds: 2),
+        () {
+          if (mounted && _selectedTab == 3) {
+            unawaited(_loadPhoneDirectory(_phoneFsPath));
+          }
+        },
+      );
+    }
+  }
+
+  Future<void> _deletePhoneFile(String path, String name) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete File on Phone?'),
+        content: Text('Permanently delete "$name" from your phone storage?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final resp = await _sendIpc(
+      {
+        'action': 'phone_fs_delete',
+        'paths': [path],
+      },
+      timeout: const Duration(seconds: 10),
+    );
+    if (!mounted) return;
+    final msg = (resp is Map ? resp['message'] : null)?.toString() ??
+        'Delete completed';
+    _showBanner(msg);
+    if (resp is Map && resp['ok'] == true) {
+      await _loadPhoneDirectory(_phoneFsPath);
+    }
+  }
+
+  String _formatFileSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  Widget _buildPhoneFilesWorkspace(ColorScheme cs, bool isDark) {
+    final visible = _phoneFsEntries.where((e) {
+      if (_phoneFsSearch.isEmpty) return true;
+      return (e['name'] ?? '')
+          .toString()
+          .toLowerCase()
+          .contains(_phoneFsSearch);
+    }).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Phone Storage Explorer',
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                    color: cs.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Browse phone folders, preview photos, copy to PC or upload wirelessly',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+            const Spacer(),
+            if (_phoneFsParent.isNotEmpty)
+              OutlinedButton.icon(
+                onPressed: _phoneConnected && !_phoneFsLoading
+                    ? () => _loadPhoneDirectory(_phoneFsParent)
+                    : null,
+                icon: const Icon(Icons.arrow_upward_rounded, size: 16),
+                label: const Text('Up'),
+              ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              onPressed: _phoneConnected && _phoneFsPath.isNotEmpty
+                  ? _pushPcFilesToPhoneFolder
+                  : null,
+              icon: const Icon(Icons.upload_file_rounded, size: 16),
+              label: const Text('Upload Here'),
+            ),
+            const SizedBox(width: 8),
+            IconButton.filledTonal(
+              tooltip: 'Refresh',
+              onPressed: _phoneConnected && !_phoneFsLoading
+                  ? () => _loadPhoneDirectory(_phoneFsPath)
+                  : null,
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (_phoneFsShortcuts.isNotEmpty)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: _phoneFsShortcuts.map((s) {
+                final label = (s['name'] ?? '').toString();
+                final sPath = (s['path'] ?? '').toString();
+                final active = _phoneFsPath == sPath;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(20),
+                    onTap: _phoneConnected
+                        ? () => _loadPhoneDirectory(sPath)
+                        : null,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: active
+                            ? cs.primary.withValues(alpha: isDark ? 0.2 : 0.14)
+                            : cs.surfaceContainer,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: active
+                              ? cs.primary.withValues(alpha: 0.6)
+                              : cs.outlineVariant.withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+                          color: active ? cs.primary : cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _phoneFsPath.isNotEmpty
+                      ? _phoneFsPath
+                      : 'Tap Refresh or a folder shortcut to browse phone storage',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            SizedBox(
+              width: 240,
+              child: TextField(
+                controller: _phoneFsSearchCtrl,
+                onChanged: (v) =>
+                    setState(() => _phoneFsSearch = v.trim().toLowerCase()),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: 'Search folder...',
+                  prefixIcon: const Icon(Icons.search_rounded, size: 17),
+                  filled: true,
+                  fillColor: cs.surfaceContainer,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Expanded(
+          child: !_phoneConnected
+              ? Center(
+                  child: Text(
+                    'Connect your phone to browse wireless storage.',
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                )
+              : _phoneFsLoading
+                  ? const Center(child: CircularProgressIndicator())
+                  : _phoneFsError.isNotEmpty
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                _phoneFsError,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: cs.onSurfaceVariant),
+                              ),
+                              const SizedBox(height: 12),
+                              FilledButton.tonal(
+                                onPressed: () =>
+                                    _loadPhoneDirectory(_phoneFsPath),
+                                child: const Text('Retry'),
+                              ),
+                            ],
+                          ),
+                        )
+                      : visible.isEmpty
+                          ? Center(
+                              child: Text(
+                                'Folder is empty',
+                                style: TextStyle(color: cs.onSurfaceVariant),
+                              ),
+                            )
+                          : ListView.separated(
+                              itemCount: visible.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 8),
+                              itemBuilder: (context, idx) {
+                                final item = visible[idx];
+                                final name = (item['name'] ?? '').toString();
+                                final path = (item['path'] ?? '').toString();
+                                final isDir = item['is_dir'] == true;
+                                final isImg = item['is_image'] == true;
+                                final isVid = item['is_video'] == true;
+                                final size =
+                                    (item['size'] as num?)?.toInt() ?? 0;
+                                final thumb = _phoneFsThumbs[path];
+
+                                return Container(
+                                  decoration: BoxDecoration(
+                                    color: cs.surfaceContainerLow,
+                                    borderRadius: BorderRadius.circular(13),
+                                    border: Border.all(
+                                      color: cs.outlineVariant
+                                          .withValues(alpha: 0.4),
+                                    ),
+                                  ),
+                                  child: ListTile(
+                                    leading: thumb != null
+                                        ? ClipRRect(
+                                            borderRadius:
+                                                BorderRadius.circular(8),
+                                            child: Image.memory(
+                                              thumb,
+                                              width: 42,
+                                              height: 42,
+                                              fit: BoxFit.cover,
+                                            ),
+                                          )
+                                        : Container(
+                                            width: 42,
+                                            height: 42,
+                                            decoration: BoxDecoration(
+                                              color: (isDir
+                                                      ? const Color(0xFFF59E0B)
+                                                      : cs.primary)
+                                                  .withValues(alpha: 0.14),
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                            ),
+                                            child: Icon(
+                                              isDir
+                                                  ? Icons.folder_rounded
+                                                  : (isImg
+                                                      ? Icons.image_rounded
+                                                      : (isVid
+                                                          ? Icons.movie_rounded
+                                                          : Icons
+                                                              .insert_drive_file_rounded)),
+                                              color: isDir
+                                                  ? const Color(0xFFF59E0B)
+                                                  : cs.primary,
+                                            ),
+                                          ),
+                                    title: Text(
+                                      name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: cs.onSurface,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      isDir
+                                          ? 'Folder'
+                                          : _formatFileSize(size),
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                    trailing: isDir
+                                        ? Icon(
+                                            Icons.chevron_right_rounded,
+                                            color: cs.onSurfaceVariant,
+                                          )
+                                        : Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              FilledButton.tonalIcon(
+                                                onPressed: () =>
+                                                    _pullPhoneFileToPc(
+                                                        path, name),
+                                                icon: const Icon(
+                                                  Icons.download_rounded,
+                                                  size: 15,
+                                                ),
+                                                label: const Text('Copy to PC'),
+                                              ),
+                                              const SizedBox(width: 6),
+                                              IconButton(
+                                                tooltip: 'Delete on Phone',
+                                                onPressed: () =>
+                                                    _deletePhoneFile(
+                                                        path, name),
+                                                icon: const Icon(
+                                                  Icons.delete_outline_rounded,
+                                                  size: 18,
+                                                  color: Colors.redAccent,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                    onTap: isDir
+                                        ? () => _loadPhoneDirectory(path)
+                                        : () => _pullPhoneFileToPc(path, name),
+                                  ),
+                                );
+                              },
+                            ),
+        ),
+      ],
+    );
+  }
+
+  // -------------------- PHASE 2 & 3 HELPERS + TABS --------------------
+
+  Future<void> _updateVcamControl({
+    String? lens,
+    bool? torch,
+    int? rotation,
+  }) async {
+    final req = <String, dynamic>{'action': 'set_vcam_control'};
+    if (lens != null) req['lens'] = lens;
+    if (torch != null) req['torch'] = torch;
+    if (rotation != null) req['rotation'] = rotation;
+    final resp = await _sendIpc(req);
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      setState(() {
+        final nextLens = resp['lens']?.toString();
+        if (nextLens == 'front' || nextLens == 'back') _vcamLens = nextLens!;
+        if (resp['torch'] is bool) _vcamTorch = resp['torch'] as bool;
+        if (resp['rotation'] is num) {
+          _vcamRotation = (resp['rotation'] as num).toInt() % 360;
+        }
+      });
+    } else if (resp is Map && resp['message'] != null) {
+      _showBanner(resp['message'].toString());
+    }
+  }
+
+  Future<void> _stopVcam() async {
+    await _sendIpc({'action': 'stop_vcam'});
+    if (!mounted) return;
+    setState(() {
+      _vcamStreamActive = false;
+      _vcamTorch = false;
+    });
+  }
+
+  Future<void> _toggleUniversalInput() async {
+    if (!_phoneConnected) {
+      _showBanner('Connect your phone first');
+      return;
+    }
+    final next = !_universalInputActive;
+    final resp = await _sendIpc({
+      'action': 'set_universal_input',
+      'active': next,
+    });
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      setState(() => _universalInputActive = resp['active'] == true);
+      _showBanner(
+        _universalInputActive
+            ? 'Universal Control ACTIVE — PC mouse/keyboard controls Phone (Ctrl+Alt+Esc to exit)'
+            : 'Universal Control returned to Windows',
+      );
+    } else {
+      _showBanner(
+        (resp is Map ? resp['message']?.toString() : null) ??
+            'Failed to toggle Universal Control',
+      );
+    }
+  }
+
+  Future<void> _showDocScanChooser() async {
+    if (!_phoneConnected) {
+      _showBanner('Connect your phone first');
+      return;
+    }
+    final mode = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Quick Scan & Snap from Phone'),
+        content: const Text(
+          'Opens camera on your phone and saves directly to All Connect Downloads + Clipboard.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(ctx).pop('snap_photo'),
+            icon: const Icon(Icons.photo_camera_rounded, size: 17),
+            label: const Text('Snap Photo'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(ctx).pop('scan_pdf'),
+            icon: const Icon(Icons.picture_as_pdf_rounded, size: 17),
+            label: const Text('Scan PDF'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.of(ctx).pop('scan_image'),
+            icon: const Icon(Icons.document_scanner_rounded, size: 17),
+            label: const Text('Scan Img'),
+          ),
+        ],
+      ),
+    );
+    if (mode == null || mode.isEmpty) return;
+    final resp = await _sendIpc({'action': 'trigger_doc_scan', 'mode': mode});
+    if (!mounted) return;
+    _showBanner(
+      (resp is Map ? resp['message']?.toString() : null) ??
+          'Opening camera on phone...',
+    );
+  }
+
+  Future<void> _loadSmsThreads({String query = ''}) async {
+    if (!_phoneConnected) {
+      setState(() => _smsError = 'Connect your phone to load SMS messages');
+      return;
+    }
+    setState(() {
+      _smsLoading = true;
+      _smsError = '';
+    });
+    final resp = await _sendIpc({
+      'action': 'get_sms_threads',
+      'query': query.isNotEmpty ? query : _smsSearchCtrl.text.trim(),
+    });
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      final raw = (resp['threads'] as List?) ?? const [];
+      final threads = raw
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      setState(() {
+        _smsLoading = false;
+        _smsThreads = threads;
+        _smsError = '';
+      });
+      if (_selectedSmsThreadId.isEmpty && threads.isNotEmpty) {
+        final first = threads.first;
+        unawaited(
+          _openSmsThread(
+            (first['thread_id'] ?? '').toString(),
+            (first['address'] ?? '').toString(),
+            (first['name'] ?? first['address'] ?? '').toString(),
+          ),
+        );
+      }
+    } else {
+      setState(() {
+        _smsLoading = false;
+        _smsError = (resp is Map ? resp['message']?.toString() : null) ??
+            'Could not load SMS threads';
+      });
+    }
+  }
+
+  Future<void> _openSmsThread(
+    String threadId,
+    String address,
+    String name,
+  ) async {
+    setState(() {
+      _selectedSmsThreadId = threadId;
+      _selectedSmsAddress = address;
+      _selectedSmsName = name;
+      _smsThreadLoading = true;
+    });
+    final resp = await _sendIpc({
+      'action': 'get_sms_messages',
+      'thread_id': threadId,
+      'address': address,
+    });
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      final raw = (resp['messages'] as List?) ?? const [];
+      setState(() {
+        _smsThreadLoading = false;
+        _smsMessages = raw
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      });
+    } else {
+      setState(() => _smsThreadLoading = false);
+    }
+  }
+
+  Future<void> _sendSmsToActiveThread() async {
+    final addr = _selectedSmsAddress.trim();
+    final body = _smsReplyCtrl.text.trim();
+    if (addr.isEmpty || body.isEmpty || _smsSending) return;
+    setState(() => _smsSending = true);
+    final resp = await _sendIpc({
+      'action': 'send_sms',
+      'address': addr,
+      'body': body,
+      'thread_id': _selectedSmsThreadId,
+    });
+    if (!mounted) return;
+    setState(() => _smsSending = false);
+    if (resp is Map && resp['ok'] == true) {
+      _smsReplyCtrl.clear();
+      _showBanner('SMS sent to $_selectedSmsName');
+      setState(() {
+        _smsMessages = [
+          ..._smsMessages,
+          {
+            'id': DateTime.now().millisecondsSinceEpoch.toString(),
+            'address': addr,
+            'body': body,
+            'ts': DateTime.now().millisecondsSinceEpoch,
+            'dir': 'sent',
+          },
+        ];
+      });
+      unawaited(_loadSmsThreads());
+    } else {
+      _showBanner(
+        (resp is Map ? resp['message']?.toString() : null) ??
+            'Failed to send SMS',
+      );
+    }
+  }
+
+  Future<void> _showNewSmsDialog() async {
+    final numCtrl = TextEditingController();
+    final msgCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('New SMS Message'),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: numCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Phone Number',
+                  hintText: '+91...',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: msgCtrl,
+                maxLines: 3,
+                decoration: const InputDecoration(
+                  labelText: 'Message',
+                  hintText: 'Type SMS text...',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Send'),
+          ),
+        ],
+      ),
+    );
+    final addr = numCtrl.text.trim();
+    final body = msgCtrl.text.trim();
+    numCtrl.dispose();
+    msgCtrl.dispose();
+    if (ok != true || addr.isEmpty || body.isEmpty) return;
+
+    final resp = await _sendIpc({
+      'action': 'send_sms',
+      'address': addr,
+      'body': body,
+      'thread_id': '',
+    });
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      _showBanner('SMS sent to $addr');
+      unawaited(_loadSmsThreads());
+    } else {
+      _showBanner(
+        (resp is Map ? resp['message']?.toString() : null) ??
+            'Failed to send SMS',
+      );
+    }
+  }
+
+  Future<void> _loadPhoneApps({bool refresh = false}) async {
+    if (!_phoneConnected) {
+      setState(() => _appsError = 'Connect your phone to view apps');
+      return;
+    }
+    setState(() {
+      _appsLoading = true;
+      _appsError = '';
+    });
+    final favFut = _sendIpc({'action': 'get_favorite_apps'});
+    final resp = await _sendIpc({
+      'action': 'get_phone_apps',
+      'refresh': refresh,
+    });
+    final favResp = await favFut;
+    if (!mounted) return;
+    if (favResp is Map && favResp['ok'] == true && favResp['favorites'] is List) {
+      _favoriteAppPackages = (favResp['favorites'] as List)
+          .map((e) => e.toString())
+          .where((e) => e.isNotEmpty)
+          .toSet();
+    }
+    if (resp is Map && resp['ok'] == true) {
+      final raw = (resp['apps'] as List?) ?? const [];
+      final list = raw
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      for (final item in list) {
+        final pkg = (item['package'] ?? '').toString();
+        final iconB64 = (item['icon_b64'] ?? '').toString();
+        if (pkg.isNotEmpty && iconB64.isNotEmpty) {
+          try {
+            _phoneAppIcons[pkg] = base64Decode(iconB64);
+          } catch (_) {}
+        }
+      }
+      setState(() {
+        _appsLoading = false;
+        _phoneApps = list;
+        _appsError = '';
+      });
+    } else {
+      setState(() {
+        _appsLoading = false;
+        _appsError = (resp is Map ? resp['message']?.toString() : null) ??
+            'Could not load installed phone apps';
+      });
+    }
+  }
+
+  Future<void> _toggleFavoriteApp(String pkg, String name) async {
+    if (pkg.isEmpty) return;
+    final next = Set<String>.from(_favoriteAppPackages);
+    final added = !next.contains(pkg);
+    if (added) {
+      next.add(pkg);
+    } else {
+      next.remove(pkg);
+    }
+    setState(() => _favoriteAppPackages = next);
+    await _sendIpc({
+      'action': 'set_favorite_apps',
+      'favorites': next.toList(),
+    });
+    if (mounted) {
+      _showBanner(
+        added ? 'Pinned $name to Favorite Apps' : 'Removed $name from Favorites',
+      );
+    }
+  }
+
+  Future<void> _launchPhoneApp(String pkg, String name) async {
+    if (!_phoneConnected || pkg.isEmpty) return;
+    _showBanner('Opening $name on phone...');
+    final resp = await _sendIpc({
+      'action': 'launch_phone_app',
+      'package': pkg,
+      'auto_mirror': false,
+    });
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      _showBanner('Opened $name on phone');
+    } else {
+      _showBanner(
+        (resp is Map ? resp['message']?.toString() : null) ??
+            'Could not open $name',
+      );
+    }
+  }
+
+  String _formatSmsTime(dynamic rawTs) {
+    final ms = rawTs is num ? rawTs.toInt() : 0;
+    if (ms <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
+  // -------------------- TAB 4: FULL SMS INBOX --------------------
+
+  Widget _buildMessagesWorkspace(ColorScheme cs, bool isDark) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Text(
+              'Messages (SMS Inbox)',
+              style: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -0.3,
+                color: cs.onSurface,
+              ),
+            ),
+            const Spacer(),
+            OutlinedButton.icon(
+              onPressed: _phoneConnected ? _showNewSmsDialog : null,
+              icon: const Icon(Icons.edit_rounded, size: 16),
+              label: const Text('New SMS'),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: 'Refresh SMS',
+              onPressed: _smsLoading ? null : () => _loadSmsThreads(),
+              icon: const Icon(Icons.refresh_rounded),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (_smsError.isNotEmpty && _smsThreads.isEmpty)
+          Expanded(
+            child: Center(
+              child: Text(
+                _smsError,
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+            ),
+          )
+        else
+          Expanded(
+            child: Row(
+              children: [
+                // Left thread list
+                SizedBox(
+                  width: 280,
+                  child: Column(
+                    children: [
+                      TextField(
+                        controller: _smsSearchCtrl,
+                        onSubmitted: (v) => _loadSmsThreads(query: v),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText: 'Search contacts or SMS...',
+                          prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                          suffixIcon: _smsSearchCtrl.text.isNotEmpty
+                              ? IconButton(
+                                  icon: const Icon(Icons.close_rounded, size: 16),
+                                  onPressed: () {
+                                    _smsSearchCtrl.clear();
+                                    _loadSmsThreads(query: '');
+                                  },
+                                )
+                              : null,
+                          filled: true,
+                          fillColor: cs.surfaceContainerLow,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: _smsLoading && _smsThreads.isEmpty
+                            ? const Center(child: CircularProgressIndicator())
+                            : ListView.separated(
+                                itemCount: _smsThreads.length,
+                                separatorBuilder: (_, _) =>
+                                    const SizedBox(height: 4),
+                                itemBuilder: (_, i) {
+                                  final t = _smsThreads[i];
+                                  final tid = (t['thread_id'] ?? '').toString();
+                                  final addr = (t['address'] ?? '').toString();
+                                  final name = (t['name'] ?? addr).toString();
+                                  final snippet = (t['snippet'] ?? '').toString();
+                                  final unread = (t['unread'] as num?)?.toInt() ?? 0;
+                                  final selected = tid == _selectedSmsThreadId;
+                                  return Material(
+                                    color: selected
+                                        ? cs.primary.withValues(alpha: 0.14)
+                                        : cs.surfaceContainerLow,
+                                    borderRadius: BorderRadius.circular(12),
+                                    child: ListTile(
+                                      dense: true,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                      onTap: () =>
+                                          _openSmsThread(tid, addr, name),
+                                      title: Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              name,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontWeight: FontWeight.w700,
+                                                color: selected
+                                                    ? cs.primary
+                                                    : cs.onSurface,
+                                              ),
+                                            ),
+                                          ),
+                                          if (unread > 0)
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 6,
+                                                vertical: 1,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: cs.primary,
+                                                borderRadius:
+                                                    BorderRadius.circular(10),
+                                              ),
+                                              child: Text(
+                                                '$unread',
+                                                style: TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: cs.onPrimary,
+                                                ),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                      subtitle: Text(
+                                        snippet,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 14),
+                // Right active conversation
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: cs.outlineVariant.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: _selectedSmsAddress.isEmpty
+                        ? Center(
+                            child: Text(
+                              'Select a conversation',
+                              style: TextStyle(color: cs.onSurfaceVariant),
+                            ),
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  CircleAvatar(
+                                    radius: 16,
+                                    backgroundColor:
+                                        cs.primary.withValues(alpha: 0.16),
+                                    child: Text(
+                                      _selectedSmsName.isNotEmpty
+                                          ? _selectedSmsName[0].toUpperCase()
+                                          : '?',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w800,
+                                        color: cs.primary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          _selectedSmsName,
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w800,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                        Text(
+                                          _selectedSmsAddress,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const Divider(height: 18),
+                              Expanded(
+                                child: _smsThreadLoading
+                                    ? const Center(
+                                        child: CircularProgressIndicator(),
+                                      )
+                                    : ListView.builder(
+                                        itemCount: _smsMessages.length,
+                                        itemBuilder: (_, i) {
+                                          final m = _smsMessages[i];
+                                          final isSent = m['dir'] == 'sent';
+                                          final body =
+                                              (m['body'] ?? '').toString();
+                                          final time = _formatSmsTime(m['ts']);
+                                          return Align(
+                                            alignment: isSent
+                                                ? Alignment.centerRight
+                                                : Alignment.centerLeft,
+                                            child: Container(
+                                              margin: const EdgeInsets.only(
+                                                bottom: 8,
+                                              ),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 12,
+                                                vertical: 8,
+                                              ),
+                                              constraints: const BoxConstraints(
+                                                maxWidth: 420,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: isSent
+                                                    ? cs.primary.withValues(
+                                                        alpha: 0.18,
+                                                      )
+                                                    : cs.surfaceContainer,
+                                                borderRadius:
+                                                    BorderRadius.circular(12),
+                                              ),
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.end,
+                                                children: [
+                                                  SelectableText(
+                                                    body,
+                                                    style: TextStyle(
+                                                      fontSize: 13,
+                                                      color: cs.onSurface,
+                                                    ),
+                                                  ),
+                                                  if (time.isNotEmpty) ...[
+                                                    const SizedBox(height: 3),
+                                                    Text(
+                                                      time,
+                                                      style: TextStyle(
+                                                        fontSize: 10,
+                                                        color:
+                                                            cs.onSurfaceVariant,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ],
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                      ),
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _smsReplyCtrl,
+                                      onSubmitted: (_) =>
+                                          _sendSmsToActiveThread(),
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        hintText: 'Reply via phone SIM...',
+                                        filled: true,
+                                        fillColor: cs.surfaceContainer,
+                                        border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(12),
+                                          borderSide: BorderSide.none,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  FilledButton.icon(
+                                    onPressed: _smsSending
+                                        ? null
+                                        : _sendSmsToActiveThread,
+                                    icon: const Icon(
+                                      Icons.send_rounded,
+                                      size: 16,
+                                    ),
+                                    label: Text(_smsSending ? 'Sending' : 'Send'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  // -------------------- TAB 5: PHONE APP LAUNCHER --------------------
+
+  Widget _buildAppsWorkspace(ColorScheme cs, bool isDark) {
+    final q = _appsSearch.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? _phoneApps
+        : _phoneApps.where((a) {
+            final n = (a['name'] ?? '').toString().toLowerCase();
+            final p = (a['package'] ?? '').toString().toLowerCase();
+            return n.contains(q) || p.contains(q);
+          }).toList();
+
+    final favApps = _phoneApps.where((a) {
+      final pkg = (a['package'] ?? '').toString();
+      if (!_favoriteAppPackages.contains(pkg)) return false;
+      if (q.isEmpty) return true;
+      final n = (a['name'] ?? '').toString().toLowerCase();
+      return n.contains(q) || pkg.toLowerCase().contains(q);
+    }).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Phone App Launcher',
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                    color: cs.onSurface,
+                  ),
+                ),
+                Text(
+                  'Star favorite apps to pin at top • Click to launch & stream live',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+            const Spacer(),
+            SizedBox(
+              width: 220,
+              child: TextField(
+                controller: _appsSearchCtrl,
+                onChanged: (v) => setState(() => _appsSearch = v),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: 'Search phone apps...',
+                  prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                  filled: true,
+                  fillColor: cs.surfaceContainerLow,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: 'Reload Apps',
+              onPressed: _appsLoading
+                  ? null
+                  : () => _loadPhoneApps(refresh: true),
+              icon: const Icon(Icons.refresh_rounded),
+            ),
+          ],
+        ),
+        if (favApps.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            decoration: BoxDecoration(
+              color: cs.primary.withValues(alpha: isDark ? 0.1 : 0.06),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: cs.primary.withValues(alpha: 0.3),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.star_rounded,
+                      size: 16,
+                      color: Color(0xFFF59E0B),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'FAVORITE APPS',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.0,
+                        color: cs.primary,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: favApps.map((app) {
+                      final name = (app['name'] ?? '').toString();
+                      final pkg = (app['package'] ?? '').toString();
+                      final iconBytes = _phoneAppIcons[pkg];
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: Material(
+                          color: cs.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(12),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () => _launchPhoneApp(pkg, name),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: cs.outlineVariant.withValues(alpha: 0.4),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(7),
+                                    child: iconBytes != null
+                                        ? Image.memory(
+                                            iconBytes,
+                                            width: 26,
+                                            height: 26,
+                                            fit: BoxFit.contain,
+                                          )
+                                        : Icon(
+                                            Icons.android_rounded,
+                                            size: 24,
+                                            color: cs.primary,
+                                          ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    name,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(10),
+                                    onTap: () => _toggleFavoriteApp(pkg, name),
+                                    child: const Icon(
+                                      Icons.star_rounded,
+                                      size: 16,
+                                      color: Color(0xFFF59E0B),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
+        Expanded(
+          child: _appsError.isNotEmpty && _phoneApps.isEmpty
+              ? Center(
+                  child: Text(
+                    _appsError,
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                )
+              : _appsLoading && _phoneApps.isEmpty
+                  ? const Center(child: CircularProgressIndicator())
+                  : GridView.builder(
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 144,
+                        mainAxisSpacing: 12,
+                        crossAxisSpacing: 12,
+                        childAspectRatio: 0.92,
+                      ),
+                      itemCount: filtered.length,
+                      itemBuilder: (_, i) {
+                        final app = filtered[i];
+                        final name = (app['name'] ?? '').toString();
+                        final pkg = (app['package'] ?? '').toString();
+                        final iconBytes = _phoneAppIcons[pkg];
+                        final isFav = _favoriteAppPackages.contains(pkg);
+                        return Material(
+                          color: cs.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(16),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(16),
+                            onTap: () => _launchPhoneApp(pkg, name),
+                            child: Stack(
+                              children: [
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.all(10),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: isFav
+                                          ? const Color(0xFFF59E0B)
+                                              .withValues(alpha: 0.55)
+                                          : cs.outlineVariant
+                                              .withValues(alpha: 0.4),
+                                    ),
+                                  ),
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(12),
+                                        child: iconBytes != null
+                                            ? Image.memory(
+                                                iconBytes,
+                                                width: 44,
+                                                height: 44,
+                                                fit: BoxFit.contain,
+                                              )
+                                            : Icon(
+                                                Icons.android_rounded,
+                                                size: 40,
+                                                color: cs.primary,
+                                              ),
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        name,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: cs.onSurface,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Positioned(
+                                  top: 4,
+                                  right: 4,
+                                  child: IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 26,
+                                      minHeight: 26,
+                                    ),
+                                    tooltip: isFav
+                                        ? 'Remove from Favorites'
+                                        : 'Pin to Favorites',
+                                    onPressed: () =>
+                                        _toggleFavoriteApp(pkg, name),
+                                    icon: Icon(
+                                      isFav
+                                          ? Icons.star_rounded
+                                          : Icons.star_outline_rounded,
+                                      size: 16,
+                                      color: isFav
+                                          ? const Color(0xFFF59E0B)
+                                          : cs.onSurfaceVariant
+                                              .withValues(alpha: 0.55),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+        ),
+      ],
+    );
+  }
+
+  // -------------------- TAB 6: SETTINGS --------------------
+
+  Widget _buildSettingsWorkspace(ColorScheme cs, bool isDark) {
+    return ListView(
+      children: [
+        Text(
+          'Settings',
+          style: TextStyle(
+            fontSize: 20,
+            fontWeight: FontWeight.w800,
+            letterSpacing: -0.3,
+            color: cs.onSurface,
+          ),
+        ),
+        const SizedBox(height: 3),
+        Text(
+          'Personalize appearance and check your linked phone details',
+          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+        ),
+        const SizedBox(height: 22),
+        Text(
+          'APPEARANCE',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.1,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: _buildThemePreviewCard(
+                cs: cs,
+                mode: ThemeMode.system,
+                title: 'System',
+                subtitle: 'Matches Windows',
+                icon: Icons.brightness_auto_rounded,
+                previewBg: const Color(0xFF1E293B),
+                previewAccent: const Color(0xFFF8FAFC),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _buildThemePreviewCard(
+                cs: cs,
+                mode: ThemeMode.light,
+                title: 'Light',
+                subtitle: 'Clean Porcelain',
+                icon: Icons.light_mode_rounded,
+                previewBg: const Color(0xFFF1F5F9),
+                previewAccent: const Color(0xFF00897B),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _buildThemePreviewCard(
+                cs: cs,
+                mode: ThemeMode.dark,
+                title: 'Dark',
+                subtitle: 'Carbon Obsidian',
+                icon: Icons.dark_mode_rounded,
+                previewBg: const Color(0xFF090C12),
+                previewAccent: const Color(0xFF00D2B8),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 24),
+        Text(
+          'LINKED DEVICE',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.1,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: cs.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: cs.outlineVariant.withValues(alpha: 0.45),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _buildInfoRow(cs, 'Paired Phone', _phoneName),
+              const Divider(height: 20),
+              _buildInfoRow(cs, 'PC Host', '$_pcName ($_localIp)'),
+              const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'Bluetooth Call Audio (HFP)',
+                _btCallAudioReady ? 'Connected (Laptop Mic Active)' : 'Not linked',
+              ),
+              const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'Universal Keyboard & Mouse',
+                _universalInputToggleEnabled
+                    ? (_universalInputActive
+                        ? 'Active (Controlling Phone)'
+                        : 'Ready — Press Ctrl+Alt+P (Exit: Ctrl+Alt+Esc)')
+                    : 'Disabled on Mobile App',
+              ),
+              const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'Proximity Auto-Lock (Phone-as-Key)',
+                _proximityAutoLockEnabled ? 'Enabled (6s grace)' : 'Off',
+              ),
+              const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'SMS Inbox Sync',
+                _smsSyncToggleEnabled ? 'Enabled' : 'Disabled on Mobile App',
+              ),
+              const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'Phone Webcam (Virtual Camera)',
+                !_phoneCameraToggleEnabled
+                    ? 'Disabled on Mobile App'
+                    : (!_vcamDllRegistered
+                        ? 'DLL Not Registered (run install_vcam_admin.bat as Admin)'
+                        : (_vcamStreamActive
+                            ? 'Live Streaming ($_vcamLens)'
+                            : (_vcamReady
+                                ? 'Active as "All Connect Phone Camera"'
+                                : 'Standby'))),
+              ),
+              const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'VLC 4K Cinema Stream',
+                !_vlcCinemaToggleEnabled
+                    ? 'Disabled on Mobile App'
+                    : (_vlcNeedsRestart
+                        ? 'Restart VLC once to enable HTTP bridge'
+                        : (_vlcCinemaActive
+                            ? 'Streaming: ${_vlcCinemaTitle.isNotEmpty ? _vlcCinemaTitle : "VLC Media"}'
+                            : 'Ready (Local Wi-Fi • Port 8768)')),
+              ),
+              const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'Biometric Boot/Lock Unlock',
+                !_remoteUnlockToggleEnabled
+                    ? 'Disabled on Mobile App'
+                    : (_remoteUnlockVaultReady
+                        ? 'Active (Session 0 Service • Port 8769)'
+                        : 'Run install_unlock_admin.bat & setup_unlock_admin.py as Admin'),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Feature permissions are managed solely from your All Connect Android app. For laptop microphone & speaker during cellular calls, ensure "Phone calls" is enabled for this PC in your phone Bluetooth settings.',
+                style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 24),
+        Text(
+          'UPDATES',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.1,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 10),
+        ListenableBuilder(
+          listenable: _updateService,
+          builder: (context, _) {
+            final u = _updateService;
+            final rel = u.latestRelease;
+            final stage = u.stage;
+            final isChecking = stage == WindowsUpdateStage.checking;
+            final isDownloading = stage == WindowsUpdateStage.downloading;
+            final pct = (u.progress * 100).round();
+
+            return Container(
+              padding: const EdgeInsets.all(18),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: u.hasUpdateAvailable
+                      ? cs.primary.withValues(alpha: 0.5)
+                      : cs.outlineVariant.withValues(alpha: 0.45),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        stage == WindowsUpdateStage.upToDate
+                            ? Icons.verified_rounded
+                            : Icons.system_update_alt_rounded,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              rel != null
+                                  ? 'Update v${rel.version} Available'
+                                  : 'All Connect Windows • v${WindowsUpdateService.currentVersion}',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurface,
+                              ),
+                            ),
+                            Text(
+                              u.statusMessage,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: isChecking || isDownloading
+                            ? null
+                            : () => u.checkForUpdates(),
+                        icon: isChecking
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.refresh_rounded, size: 16),
+                        label: Text(
+                          isChecking ? 'Checking...' : 'Check for Updates',
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (rel != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      rel.changelog,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                        height: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    if (isDownloading) ...[
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: LinearProgressIndicator(
+                          value: u.totalBytes > 0 ? u.progress : null,
+                          minHeight: 8,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            '$pct% • ${WindowsUpdateService.formatMb(u.downloadedBytes)} / ${WindowsUpdateService.formatMb(u.totalBytes)}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                          Text(
+                            WindowsUpdateService.formatSpeed(u.speedBytesPerSec),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: cs.primary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      OutlinedButton.icon(
+                        onPressed: u.cancelDownload,
+                        icon: const Icon(Icons.close_rounded, size: 16),
+                        label: const Text('Cancel Download'),
+                      ),
+                    ] else if (stage == WindowsUpdateStage.downloaded) ...[
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF22C55E),
+                          foregroundColor: const Color(0xFF061311),
+                        ),
+                        onPressed: () async {
+                          final err = await u.installAndRestart();
+                          if (err != null && mounted) {
+                            _showBanner(err);
+                          }
+                        },
+                        icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                        label: const Text(
+                          'Install & Restart',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ] else ...[
+                      FilledButton.icon(
+                        onPressed: u.downloadUpdate,
+                        icon: const Icon(Icons.download_rounded, size: 18),
+                        label: Text(
+                          stage == WindowsUpdateStage.error
+                              ? 'Retry Download'
+                              : 'Download Update (${rel.assetSizeBytes > 0 ? WindowsUpdateService.formatMb(rel.assetSizeBytes) : ".exe"})',
+                        ),
+                      ),
+                    ],
+                  ],
+                ],
+              ),
+            );
+          },
+        ),
+        const SizedBox(height: 24),
+        Text(
+          'ABOUT',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.1,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Material(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(16),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(16),
+            onTap: () => showWindowsAboutDialog(context),
+            child: Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: cs.outlineVariant.withValues(alpha: 0.45),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.info_outline_rounded, color: cs.primary),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'About All Connect',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        Text(
+                          'Features, system services, privacy architecture & developer info',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 24),
+        const Center(child: WindowsSocialLinksRow()),
+        const SizedBox(height: 10),
+        Center(
+          child: Text(
+            'All Connect • Version ${WindowsUpdateService.currentVersion}',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+      ],
+    );
+  }
+
+  Widget _buildThemePreviewCard({
+    required ColorScheme cs,
+    required ThemeMode mode,
+    required String title,
+    required String subtitle,
+    required IconData icon,
+    required Color previewBg,
+    required Color previewAccent,
+  }) {
+    final selected = widget.themeMode == mode;
+    return Material(
+      color: cs.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => widget.onThemeChanged(mode),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: selected
+                  ? cs.primary
+                  : cs.outlineVariant.withValues(alpha: 0.45),
+              width: selected ? 2 : 1,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                height: 58,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: previewBg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: Colors.grey.withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 18,
+                      decoration: BoxDecoration(
+                        color: previewAccent.withValues(alpha: 0.22),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            height: 6,
+                            width: 48,
+                            decoration: BoxDecoration(
+                              color: previewAccent,
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Container(
+                            height: 5,
+                            width: double.infinity,
+                            decoration: BoxDecoration(
+                              color: Colors.grey.withValues(alpha: 0.35),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Icon(
+                    icon,
+                    size: 16,
+                    color: selected ? cs.primary : cs.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  const Spacer(),
+                  if (selected)
+                    Icon(Icons.check_circle_rounded, size: 17, color: cs.primary),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                subtitle,
+                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInfoRow(ColorScheme cs, String label, String value) {
+    return Row(
+      children: [
+        Text(
+          label,
+          style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+        ),
+        const Spacer(),
+        Text(
+          value,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
+            color: cs.onSurface,
+          ),
+        ),
+      ],
+    );
+  }
+}

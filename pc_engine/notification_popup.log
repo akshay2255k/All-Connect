@@ -1,0 +1,57 @@
+Traceback (most recent call last):
+  File "C:\Users\aksha\Documents\projects\Works\All-Connect\pc_engine\notification_popup.py", line 435, in <module>
+    _run_ui_worker()
+    ~~~~~~~~~~~~~~^^
+  File "C:\Users\aksha\Documents\projects\Works\All-Connect\pc_engine\notification_popup.py", line 324, in _run_ui_worker
+    body_lbl = tk.Label(
+        card,
+    ...<6 lines>...
+        wraplength=win_w - 34,
+    )
+  File "C:\Users\aksha\AppData\Local\Programs\Python\Python313\Lib\tkinter\__init__.py", line 3378, in __init__
+    Widget.__init__(self, master, 'label', cnf, kw)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\aksha\AppData\Local\Programs\Python\Python313\Lib\tkinter\__init__.py", line 2791, in __init__
+    self.tk.call(
+    ~~~~~~~~~~~~^
+        (widgetName, self._w) + extra + self._options(cnf))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_tkinter.TclError: expected integer but got "8.5"
+Traceback (most recent call last):
+  File "C:\Users\aksha\Documents\projects\Works\All-Connect\pc_engine\notification_popup.py", line 435, in <module>
+    _run_ui_worker()
+    ~~~~~~~~~~~~~~^^
+  File "C:\Users\aksha\Documents\projects\Works\All-Connect\pc_engine\notification_popup.py", line 324, in _run_ui_worker
+    body_lbl = tk.Label(
+        card,
+    ...<6 lines>...
+        wraplength=win_w - 34,
+    )
+  File "C:\Users\aksha\AppData\Local\Programs\Python\Python313\Lib\tkinter\__init__.py", line 3378, in __init__
+    Widget.__init__(self, master, 'label', cnf, kw)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\aksha\AppData\Local\Programs\Python\Python313\Lib\tkinter\__init__.py", line 2791, in __init__
+    self.tk.call(
+    ~~~~~~~~~~~~^
+        (widgetName, self._w) + extra + self._options(cnf))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_tkinter.TclError: expected integer but got "8.5"
+Traceback (most recent call last):
+  File "C:\Users\aksha\Documents\projects\Works\All-Connect\pc_engine\notification_popup.py", line 435, in <module>
+    _run_ui_worker()
+    ~~~~~~~~~~~~~~^^
+  File "C:\Users\aksha\Documents\projects\Works\All-Connect\pc_engine\notification_popup.py", line 324, in _run_ui_worker
+    body_lbl = tk.Label(
+        card,
+    ...<6 lines>...
+        wraplength=win_w - 34,
+    )
+  File "C:\Users\aksha\AppData\Local\Programs\Python\Python313\Lib\tkinter\__init__.py", line 3378, in __init__
+    Widget.__init__(self, master, 'label', cnf, kw)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\aksha\AppData\Local\Programs\Python\Python313\Lib\tkinter\__init__.py", line 2791, in __init__
+    self.tk.call(
+    ~~~~~~~~~~~~^
+        (widgetName, self._w) + extra + self._options(cnf))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_tkinter.TclError: expected integer but got "8.5"

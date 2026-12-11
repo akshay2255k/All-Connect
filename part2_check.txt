@@ -1,0 +1,157 @@
+﻿=== ALL CONNECT PART 2 STATUS REPORT (2026-12-11 13:15:59) ===
+
+--- 1. KEY FILES CHECK ---
+[OK] pc_engine\bt_audio.py | Size: 26599 bytes | Modified: 12/09/2026 22:51:47
+[OK] pc_engine\notification_popup.py | Size: 41679 bytes | Modified: 12/09/2026 22:52:15
+[OK] pc_engine\server.py | Size: 140887 bytes | Modified: 12/10/2026 00:04:41
+[OK] mobile_app\lib\services\connection_service.dart | Size: 109743 bytes | Modified: 12/10/2026 19:10:17
+[OK] windows_app\lib\main.dart | Size: 237296 bytes | Modified: 12/09/2026 22:56:28
+
+--- 2. ANDROID KOTLIN FILES ---
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\AllConnectApplication.kt | Size: 717 | Modified: 12/08/2026 18:24:39
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\AppPowerState.kt | Size: 2154 | Modified: 12/08/2026 12:32:28
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\BiometricUnlockManager.kt | Size: 7392 | Modified: 12/09/2026 16:44:18
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\BootReceiver.kt | Size: 1177 | Modified: 12/10/2026 19:10:17
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\CameraApprovalReceiver.kt | Size: 1274 | Modified: 12/09/2026 14:42:59
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\CameraRequestNotifier.kt | Size: 9074 | Modified: 12/09/2026 14:42:59
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\ClipboardAccessibilityService.kt | Size: 4694 | Modified: 12/09/2026 14:42:37
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\ClipboardReaderActivity.kt | Size: 2861 | Modified: 11/29/2026 15:14:36
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\DocCaptureActivity.kt | Size: 13897 | Modified: 12/09/2026 14:44:42
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\GlobalWsTransfer.kt | Size: 31633 | Modified: 12/08/2026 14:06:35
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\KeepAliveService.kt | Size: 36944 | Modified: 12/10/2026 19:10:17
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\MainActivity.kt | Size: 13158 | Modified: 12/09/2026 16:44:18
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt | Size: 54627 | Modified: 12/10/2026 19:10:17
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneAppsHelper.kt | Size: 7607 | Modified: 12/09/2026 14:42:37
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt | Size: 14323 | Modified: 12/09/2026 22:53:04
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCameraService.kt | Size: 22697 | Modified: 12/09/2026 14:44:42
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt | Size: 39663 | Modified: 12/09/2026 22:53:05
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneNotificationListenerService.kt | Size: 22039 | Modified: 12/09/2026 14:42:37
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneSmsHelper.kt | Size: 10845 | Modified: 12/08/2026 14:23:51
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneStorageHelper.kt | Size: 8142 | Modified: 12/08/2026 14:06:35
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\ScreenCastService.kt | Size: 10568 | Modified: 11/30/2026 23:11:37
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\ScreenControlAccessibilityService.kt | Size: 18883 | Modified: 12/08/2026 15:29:50
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\ShareReceiverActivity.kt | Size: 5494 | Modified: 12/08/2026 11:57:22
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\TurboTransferEngine.kt | Size: 63462 | Modified: 12/08/2026 15:29:50
+
+--- 3. PYTHON AUDIO PACKAGES IN VENV ---
+venv pip not found
+
+--- 4. PART 2 CODE MATCHES ---
+
+[pc_engine]
+pc_engine\bt_audio.py:130: class CallAudioBridge:
+pc_engine\bt_audio.py:680: # Wait briefly for BT SCO/HFP endpoint to come up after acceptRingingCall
+pc_engine\notification_popup.py:114: def _send_call_action_ipc(call_action: str, ipc_port: int = DEFAULT_IPC_PORT) -> None:
+pc_engine\notification_popup.py:117: "action": "call_action",
+pc_engine\notification_popup.py:118: "command": call_action,
+pc_engine\notification_popup.py:936: self.answer_btn.clicked.connect(lambda: self._trigger("answer_on_pc"))
+pc_engine\notification_popup.py:975: target=_send_call_action_ipc,
+pc_engine\server.py:26: from bt_audio import BluetoothAudioBridge, CallAudioBridge
+pc_engine\server.py:156: self.call_audio = CallAudioBridge()
+pc_engine\server.py:229: self.active_call: dict = self._default_active_call()
+pc_engine\server.py:231: def _default_active_call(self) -> dict:
+pc_engine\server.py:1217: call_copy = dict(self.active_call)
+pc_engine\server.py:1235: "active_call": call_copy,
+pc_engine\server.py:1240: elif action == "call_action":
+pc_engine\server.py:1243: self.active_call["ignored"] = True
+pc_engine\server.py:1248: elif cmd == "answer_on_pc":
+pc_engine\server.py:1250: self.active_call["ignored"] = False
+pc_engine\server.py:1251: self.active_call["audio_on_pc"] = True
+pc_engine\server.py:1253: {"action": "call_control", "cmd": "answer_on_pc"}
+pc_engine\server.py:1259: self.active_call["output_device"] = (
+pc_engine\server.py:1262: self.active_call["input_device"] = (
+pc_engine\server.py:1269: "active_call": dict(self.active_call),
+pc_engine\server.py:1274: self.active_call = self._default_active_call()
+pc_engine\server.py:1277: {"action": "call_control", "cmd": cmd}
+pc_engine\server.py:1283: elif cmd == "transfer_to_phone":
+pc_engine\server.py:1285: self.active_call["audio_on_pc"] = False
+pc_engine\server.py:1286: self.active_call["output_device"] = "Phone Earpiece"
+pc_engine\server.py:1287: self.active_call["input_device"] = "Phone Mic"
+pc_engine\server.py:1290: {"action": "call_control", "cmd": "transfer_to_phone"}
+pc_engine\server.py:1295: "active_call": dict(self.active_call),
+pc_engine\server.py:1297: elif cmd == "switch_to_pc":
+pc_engine\server.py:1299: {"action": "call_control", "cmd": "switch_to_pc"}
+pc_engine\server.py:1305: self.active_call["audio_on_pc"] = True
+pc_engine\server.py:1306: self.active_call["output_device"] = (
+pc_engine\server.py:1309: self.active_call["input_device"] = (
+pc_engine\server.py:1316: "active_call": dict(self.active_call),
+pc_engine\server.py:1319: next_muted = not bool(self.active_call.get("muted", False))
+pc_engine\server.py:1320: self.active_call["muted"] = next_muted
+pc_engine\server.py:1322: {"action": "call_control", "cmd": "set_mute", "muted": next_muted}
+pc_engine\server.py:1919: if action == "call_state_update":
+pc_engine\server.py:1930: prev_state = self.active_call.get("state")
+pc_engine\server.py:1933: and self.active_call.get("number", "") == raw_number
+pc_engine\server.py:1935: ignored = bool(self.active_call.get("ignored", False)) if same_ring else False
+pc_engine\server.py:1936: self.active_call = {
+pc_engine\server.py:1956: prev_state = self.active_call.get("state")
+pc_engine\server.py:1958: int(self.active_call.get("started_ts") or 0)
+pc_engine\server.py:1965: if use_name in ("Incoming Call", "Active Call", "") and self.active_call.get("name"):
+pc_engine\server.py:1966: use_name = str(self.active_call["name"])
+pc_engine\server.py:1967: use_number = raw_number or str(self.active_call.get("number", ""))
+pc_engine\server.py:1983: self.active_call = {
+pc_engine\server.py:1999: self.active_call = self._default_active_call()
+pc_engine\server.py:3060: self.active_call = self._default_active_call()
+
+[mobile_app_dart]
+mobile_app\lib\services\connection_service.dart:635: 'action': 'call_state_update',
+mobile_app\lib\services\connection_service.dart:654: if (cmd == 'answer_on_pc') {
+mobile_app\lib\services\connection_service.dart:655: res = await _nativeChannel.invokeMethod<dynamic>('answerCallOnPc');
+mobile_app\lib\services\connection_service.dart:658: } else if (cmd == 'transfer_to_phone') {
+mobile_app\lib\services\connection_service.dart:660: 'setCallAudioRoute',
+mobile_app\lib\services\connection_service.dart:663: } else if (cmd == 'switch_to_pc') {
+mobile_app\lib\services\connection_service.dart:665: 'setCallAudioRoute',
+mobile_app\lib\services\connection_service.dart:670: 'setCallMute',
+mobile_app\lib\services\connection_service.dart:1304: } else if (call.method == 'onCallStateChanged') {
+mobile_app\lib\services\connection_service.dart:3026: } else if (action == 'call_control') {
+
+[mobile_app_kotlin]
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\KeepAliveService.kt:386: PhoneCallMonitor.start(this)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\KeepAliveService.kt:895: PhoneCallMonitor.stop(this)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:183: PhoneCallMonitor.stop(appCtx)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:362: PhoneCallMonitor.start(context.applicationContext)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:424: PhoneCallMonitor.onCallStateChanged = { callState ->
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:427: methodChannel?.invokeMethod("onCallStateChanged", callState)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:432: PhoneCallMonitor.start(appCtx)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:434: PhoneCallMonitor.stop(appCtx)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:489: PhoneCallMonitor.start(appCtx)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:757: "answerCallOnPc" -> {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:758: result.success(PhoneCallMonitor.onAnswerOnPcTriggered(appCtx))
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:763: "setCallAudioRoute" -> {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:765: result.success(PhoneCallMonitor.setAudioOnPc(appCtx, toPc))
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:767: "setCallMute" -> {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:769: result.success(PhoneCallMonitor.setCallMute(appCtx, muted))
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:772: result.success(PhoneCallMonitor.getCurrentCallState(appCtx))
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\NativeBridge.kt:939: PhoneCallMonitor.start(appCtx)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:22: object PhoneCallMonitor {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:25: var onCallStateChanged: ((Map<String, Any>) -> Unit)? = null
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:172: override fun onCallStateChanged(state: Int) {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:184: override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:209: val accepted = PhoneCompanionController.acceptRingingCall(appCtx)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:217: PhoneCompanionController.setCallAudioRoute(appCtx, true)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:221: PhoneCompanionController.setCallAudioRoute(appCtx, true)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:228: PhoneCompanionController.setCallAudioRoute(appCtx, true)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:238: val res = PhoneCompanionController.setCallAudioRoute(appCtx, toPc)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:252: fun setCallMute(context: Context, mute: Boolean): Map<String, Any> {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:254: val res = PhoneCompanionController.setCallMute(appCtx, mute)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:341: PhoneCompanionController.setCallAudioRoute(appCtx, true)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:345: PhoneCompanionController.setCallAudioRoute(appCtx, true)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:349: PhoneCompanionController.setCallAudioRoute(appCtx, false)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:350: PhoneCompanionController.setCallMute(appCtx, false)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCallMonitor.kt:388: onCallStateChanged?.invoke(map)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt:512: PhoneCallMonitor.markLaptopDialRequested()
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt:516: "answer_on_pc" -> PhoneCallMonitor.onAnswerOnPcTriggered(context)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt:519: "set_call_audio_route" -> PhoneCallMonitor.setAudioOnPc(context, args["to_pc"] == true)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt:520: "set_call_mute" -> PhoneCallMonitor.setCallMute(context, args["muted"] == true)
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt:526: fun acceptRingingCall(context: Context): Map<String, Any> {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt:540: tm.acceptRingingCall()
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt:547: fun setCallAudioRoute(context: Context, toPc: Boolean): Map<String, Any> {
+mobile_app\android\app\src\main\kotlin\com\appu\allconnect\mobile_app\PhoneCompanionController.kt:551: fun setCallMute(context: Context, muted: Boolean): Map<String, Any> {
+
+[windows_app_dart]
+windows_app\lib\main.dart:257: // Dynamic Call Bar State (strictly synced with active_call)
+windows_app\lib\main.dart:756: final callMap = status['active_call'];
+windows_app\lib\main.dart:1058: {'action': 'call_action', 'command': command},
+windows_app\lib\main.dart:1067: final updated = resp['active_call'];
+windows_app\lib\main.dart:1379: onPressed: _callActionBusy ? null : () => _sendCallAction('answer_on_pc'),
+windows_app\lib\main.dart:1439: _callAudioOnPc ? 'transfer_to_phone' : 'switch_to_pc',
+windows_app\lib\main.dart:1448: _callAudioOnPc ? 'Transfer to Phone' : 'Switch to Laptop',

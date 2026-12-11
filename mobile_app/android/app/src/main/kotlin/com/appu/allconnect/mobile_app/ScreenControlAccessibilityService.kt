@@ -1,0 +1,484 @@
+package com.appu.allconnect.mobile_app
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+
+class ScreenControlAccessibilityService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: ScreenControlAccessibilityService? = null
+
+        fun isEnabled(context: Context): Boolean {
+            return try {
+                val enabled = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                val shortName = "${context.packageName}/.ScreenControlAccessibilityService"
+                val fullName =
+                    "${context.packageName}/${ScreenControlAccessibilityService::class.java.name}"
+                enabled.split(':').any {
+                    it.equals(shortName, ignoreCase = true) ||
+                        it.equals(fullName, ignoreCase = true)
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun handleRemoteInput(args: Map<String, Any?>): Boolean {
+            val svc = instance ?: return false
+            if (!AppPowerState.isBgPrefEnabled(svc, "bg_remote_touch")) return false
+            val cmd = (args["cmd"] as? String) ?: return false
+
+            return when (cmd) {
+                "tap" -> {
+                    val nx = (args["x"] as? Number)?.toFloat() ?: return false
+                    val ny = (args["y"] as? Number)?.toFloat() ?: return false
+                    svc.performTap(nx, ny)
+                }
+                "swipe" -> {
+                    val nx1 = (args["x1"] as? Number)?.toFloat() ?: return false
+                    val ny1 = (args["y1"] as? Number)?.toFloat() ?: return false
+                    val nx2 = (args["x2"] as? Number)?.toFloat() ?: return false
+                    val ny2 = (args["y2"] as? Number)?.toFloat() ?: return false
+                    val ms = (args["ms"] as? Number)?.toLong() ?: 220L
+                    svc.performSwipe(nx1, ny1, nx2, ny2, ms)
+                }
+                "nav" -> {
+                    val key = (args["key"] as? String) ?: return false
+                    svc.performNav(key)
+                }
+                "text" -> {
+                    val txt = (args["text"] as? String) ?: return false
+                    svc.performTextInput(txt)
+                }
+                else -> false
+            }
+        }
+
+        fun handleUniversalInput(args: Map<String, Any?>): Boolean {
+            val svc = instance ?: return false
+            if (!AppPowerState.isBgPrefEnabled(svc, "bg_remote_touch")) return false
+            val cmd = (args["cmd"] as? String) ?: return false
+
+            return when (cmd) {
+                "universal_move" -> {
+                    val dx = (args["dx"] as? Number)?.toFloat() ?: 0f
+                    val dy = (args["dy"] as? Number)?.toFloat() ?: 0f
+                    svc.moveVirtualCursor(dx, dy)
+                }
+                "universal_click" -> {
+                    val button = (args["button"] as? String) ?: "left"
+                    if (button == "back") {
+                        svc.performNav("back")
+                    } else {
+                        svc.clickAtVirtualCursor()
+                    }
+                }
+                "universal_scroll" -> {
+                    val delta = (args["delta"] as? Number)?.toInt() ?: 0
+                    svc.scrollAtVirtualCursor(delta)
+                }
+                "universal_text" -> {
+                    val txt = (args["text"] as? String) ?: return false
+                    svc.performDirectTypeNoClipboard(txt)
+                }
+                "universal_key" -> {
+                    val key = (args["key"] as? String) ?: return false
+                    when (key.lowercase()) {
+                        "backspace" -> svc.performDirectTypeNoClipboard("__BACKSPACE__")
+                        "back" -> svc.performNav("back")
+                        "enter" -> {
+                            val focused = svc.findEditableFocusNode()
+                            if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                            } else {
+                                svc.performDirectTypeNoClipboard("\n")
+                            }
+                        }
+                        "left" -> svc.performSwipe(0.75f, 0.5f, 0.25f, 0.5f, 160L)
+                        "right" -> svc.performSwipe(0.25f, 0.5f, 0.75f, 0.5f, 160L)
+                        "up" -> svc.performSwipe(0.5f, 0.7f, 0.5f, 0.35f, 160L)
+                        "down" -> svc.performSwipe(0.5f, 0.35f, 0.5f, 0.7f, 160L)
+                        else -> false
+                    }
+                }
+                else -> false
+            }
+        }
+    }
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var cursorView: View? = null
+    private var cursorLp: WindowManager.LayoutParams? = null
+    private var cursorX: Float = -1f
+    private var cursorY: Float = -1f
+    private val hideCursorRunnable = Runnable { removeCursorOverlay() }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // UPI / Banking app തുറക്കുമ്പോൾ Screen Mirroring സുരക്ഷിതമായി പോസ് ചെയ്യുന്നു
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && ScreenCastService.isCasting) {
+            val pkg = event.packageName?.toString()?.lowercase() ?: return
+            val isUpiOrBank = pkg == "com.google.android.apps.nbu.paisa.user" ||
+                pkg == "com.phonepe.app" ||
+                pkg == "net.one97.paytm" ||
+                pkg == "in.org.npci.upiapp" ||
+                pkg == "com.dreamplug.androidapp" ||
+                pkg == "com.csam.icici.bank.imobile" ||
+                pkg == "com.sbi.lotusintouch" ||
+                pkg == "com.axis.mobile" ||
+                pkg == "com.snapwork.hdfc"
+            if (isUpiOrBank) {
+                try {
+                    startService(
+                        android.content.Intent(this, ScreenCastService::class.java).apply {
+                            action = ScreenCastService.ACTION_STOP
+                        }
+                    )
+                    NativeBridge.methodChannel?.invokeMethod(
+                        "onScreenCastStatus",
+                        mapOf(
+                            "active" to false,
+                            "w" to 0,
+                            "h" to 0,
+                            "message" to "Screen mirroring paused for UPI/Banking privacy"
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    override fun onInterrupt() {
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(hideCursorRunnable)
+        removeCursorOverlay()
+        if (instance === this) {
+            instance = null
+        }
+        super.onDestroy()
+    }
+
+    private fun ensureCursorInitialized() {
+        val (w, h) = getScreenSize()
+        if (cursorX < 0f || cursorY < 0f) {
+            cursorX = w * 0.5f
+            cursorY = h * 0.5f
+        }
+    }
+
+    private fun showOrUpdateCursorOverlay() {
+        ensureCursorInitialized()
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val density = resources.displayMetrics.density
+        val sizePx = (20f * density).toInt().coerceAtLeast(24)
+
+        uiHandler.removeCallbacks(hideCursorRunnable)
+        uiHandler.postDelayed(hideCursorRunnable, 4500L)
+
+        uiHandler.post {
+            try {
+                if (cursorView == null) {
+                    val dot = View(this).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(Color.parseColor("#FF00E5FF"))
+                            setStroke((2.5f * density).toInt(), Color.WHITE)
+                        }
+                    }
+                    val lp = WindowManager.LayoutParams(
+                        sizePx,
+                        sizePx,
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                        x = (cursorX - sizePx / 2f).toInt()
+                        y = (cursorY - sizePx / 2f).toInt()
+                    }
+                    wm.addView(dot, lp)
+                    cursorView = dot
+                    cursorLp = lp
+                } else {
+                    val lp = cursorLp ?: return@post
+                    lp.x = (cursorX - sizePx / 2f).toInt()
+                    lp.y = (cursorY - sizePx / 2f).toInt()
+                    wm.updateViewLayout(cursorView, lp)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun removeCursorOverlay() {
+        val view = cursorView ?: return
+        cursorView = null
+        cursorLp = null
+        uiHandler.post {
+            try {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                wm.removeViewImmediate(view)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun moveVirtualCursor(dx: Float, dy: Float): Boolean {
+        val (w, h) = getScreenSize()
+        ensureCursorInitialized()
+        cursorX = (cursorX + dx * 1.35f).coerceIn(2f, w - 2f)
+        cursorY = (cursorY + dy * 1.35f).coerceIn(2f, h - 2f)
+        showOrUpdateCursorOverlay()
+        return true
+    }
+
+    fun clickAtVirtualCursor(): Boolean {
+        val (w, h) = getScreenSize()
+        ensureCursorInitialized()
+        showOrUpdateCursorOverlay()
+        return performTap(cursorX / w.coerceAtLeast(1f), cursorY / h.coerceAtLeast(1f))
+    }
+
+    fun scrollAtVirtualCursor(delta: Int): Boolean {
+        val (w, h) = getScreenSize()
+        ensureCursorInitialized()
+        showOrUpdateCursorOverlay()
+        val nx = (cursorX / w.coerceAtLeast(1f)).coerceIn(0.1f, 0.9f)
+        val ny = (cursorY / h.coerceAtLeast(1f)).coerceIn(0.2f, 0.8f)
+        val step = if (delta > 0) 0.16f else -0.16f
+        return performSwipe(nx, ny, nx, (ny + step).coerceIn(0.05f, 0.95f), 140L)
+    }
+
+    private fun getScreenSize(): Pair<Float, Float> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            Pair(bounds.width().toFloat(), bounds.height().toFloat())
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            Pair(dm.widthPixels.toFloat(), dm.heightPixels.toFloat())
+        }
+    }
+
+    fun performTap(normX: Float, normY: Float): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val (w, h) = getScreenSize()
+        val x = (normX.coerceIn(0f, 1f) * w).coerceIn(1f, w - 1f)
+        val y = (normY.coerceIn(0f, 1f) * h).coerceIn(1f, h - 1f)
+
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(x + 0.5f, y + 0.5f)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 45L))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun performSwipe(
+        normX1: Float,
+        normY1: Float,
+        normX2: Float,
+        normY2: Float,
+        durationMs: Long
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val (w, h) = getScreenSize()
+        val x1 = (normX1.coerceIn(0f, 1f) * w).coerceIn(1f, w - 1f)
+        val y1 = (normY1.coerceIn(0f, 1f) * h).coerceIn(1f, h - 1f)
+        val x2 = (normX2.coerceIn(0f, 1f) * w).coerceIn(1f, w - 1f)
+        val y2 = (normY2.coerceIn(0f, 1f) * h).coerceIn(1f, h - 1f)
+        val safeMs = durationMs.coerceIn(70L, 1200L)
+
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, safeMs))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun performNav(key: String): Boolean {
+        return when (key.lowercase()) {
+            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            "lock" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                } else {
+                    false
+                }
+            }
+            else -> false
+        }
+    }
+
+    fun performTextInput(text: String): Boolean {
+        if (text.isEmpty()) return false
+        return try {
+            val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+
+            if (text == "__BACKSPACE__") {
+                val existing = focused.text?.toString() ?: ""
+                if (existing.isNotEmpty()) {
+                    val args = Bundle().apply {
+                        putCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            existing.dropLast(1)
+                        )
+                    }
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                }
+                return true
+            }
+
+            // ക്ലിപ്ബോർഡ് പേസ്റ്റ് വഴി ഏത് ചാറ്റിലും (WhatsApp/Instagram) ക്ലീൻ ആയി ടൈപ്പ് ചെയ്യുന്നു
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AllConnectInput", text))
+            val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            if (pasted) return true
+
+            val current = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focused.isShowingHintText) {
+                ""
+            } else {
+                focused.text?.toString() ?: ""
+            }
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    current + text
+                )
+            }
+            focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun findEditableFocusNode(): AccessibilityNodeInfo? {
+        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { return it }
+        val root = rootInActiveWindow ?: return null
+        fun dfs(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (node.isEditable && (node.isFocused || node.isAccessibilityFocused)) return node
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                dfs(c)?.let { return it }
+            }
+            return null
+        }
+        return dfs(root)
+    }
+
+    fun performDirectTypeNoClipboard(text: String): Boolean {
+        if (text.isEmpty()) return false
+        return try {
+            val focused = findEditableFocusNode() ?: return false
+            val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focused.isShowingHintText
+            val current = if (isHint) "" else (focused.text?.toString() ?: "")
+            val selStart = focused.textSelectionStart
+            val selEnd = focused.textSelectionEnd
+
+            if (text == "__BACKSPACE__") {
+                if (current.isEmpty()) return true
+                val (newText, newCaret) = if (selStart >= 0 && selEnd >= selStart && selEnd <= current.length) {
+                    if (selStart != selEnd) {
+                        Pair(current.removeRange(selStart, selEnd), selStart)
+                    } else if (selStart > 0) {
+                        Pair(current.removeRange(selStart - 1, selStart), selStart - 1)
+                    } else {
+                        Pair(current, 0)
+                    }
+                } else {
+                    Pair(current.dropLast(1), (current.length - 1).coerceAtLeast(0))
+                }
+                val ok = focused.performAction(
+                    AccessibilityNodeInfo.ACTION_SET_TEXT,
+                    Bundle().apply {
+                        putCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            newText
+                        )
+                    }
+                )
+                if (ok) {
+                    focused.performAction(
+                        AccessibilityNodeInfo.ACTION_SET_SELECTION,
+                        Bundle().apply {
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCaret)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCaret)
+                        }
+                    )
+                }
+                return ok
+            }
+
+            val (updated, caretPos) = if (selStart >= 0 && selEnd >= selStart && selEnd <= current.length) {
+                val next = current.substring(0, selStart) + text + current.substring(selEnd)
+                Pair(next, selStart + text.length)
+            } else {
+                val next = current + text
+                Pair(next, next.length)
+            }
+
+            val ok = focused.performAction(
+                AccessibilityNodeInfo.ACTION_SET_TEXT,
+                Bundle().apply {
+                    putCharSequence(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        updated
+                    )
+                }
+            )
+            if (ok) {
+                focused.performAction(
+                    AccessibilityNodeInfo.ACTION_SET_SELECTION,
+                    Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caretPos)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caretPos)
+                    }
+                )
+            }
+            ok
+        } catch (_: Exception) {
+            false
+        }
+    }
+}

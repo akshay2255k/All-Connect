@@ -1,0 +1,73 @@
+package com.appu.allconnect.mobile_app
+
+import android.content.Context
+
+object AppPowerState {
+    private const val PREFS_NAME = "all_connect_master_power"
+    private const val KEY_ENABLED = "master_enabled"
+
+    val BG_PREF_KEYS = listOf(
+        "bg_wallpaper_sync",
+        "bg_persistent_notif",
+        "bg_battery_unrestricted",
+        "bg_overlay_copy",
+        "bg_auto_copy",
+        "bg_remote_touch",
+        "bg_notif_otp",
+        "bg_dnd_control"
+    )
+
+    fun isEnabled(context: Context): Boolean {
+        return try {
+            val prefs = context.applicationContext.getSharedPreferences(
+                PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs.getBoolean(KEY_ENABLED, true)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+        try {
+            val prefs = context.applicationContext.getSharedPreferences(
+                PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs.edit().putBoolean(KEY_ENABLED, enabled).commit()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun isBgPrefEnabled(context: Context, key: String): Boolean {
+        return try {
+            val prefs = context.applicationContext.getSharedPreferences(
+                PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs.getBoolean(key, true)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun setBgPrefEnabled(context: Context, key: String, enabled: Boolean) {
+        try {
+            val prefs = context.applicationContext.getSharedPreferences(
+                PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs.edit().putBoolean(key, enabled).commit()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun getAllBgPrefs(context: Context): Map<String, Boolean> {
+        val result = HashMap<String, Boolean>()
+        for (k in BG_PREF_KEYS) {
+            result[k] = isBgPrefEnabled(context, k)
+        }
+        return result
+    }
+}

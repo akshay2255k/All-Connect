@@ -1,0 +1,1226 @@
+from collections import deque
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+BASE_DIR = Path(__file__).resolve().parent
+POPUP_LOG_PATH = BASE_DIR / "notification_popup.log"
+DEFAULT_IPC_PORT = 8767
+
+_OTP_KEYWORD_RE = re.compile(
+    r"\b(otp|one[\s-]?time[\s-]?pass(?:word|code)?|verification[\s-]?code|"
+    r"verify|passcode|security[\s-]?code|login[\s-]?code|auth[\s-]?code|"
+    r"confirmation[\s-]?code|secret[\s-]?code|code|pin)\b",
+    re.IGNORECASE,
+)
+
+_IGNORE_PREFIX_RE = re.compile(
+    r"(?:rs\.?|inr|₹|\$|usd|a/c|acct|account|card\s*(?:no\.?|ending)?|xx+)\s*$",
+    re.IGNORECASE,
+)
+
+_STRONG_OTP_PREFIX_RE = re.compile(
+    r"(?:otp|code|pin|passcode|is|use|enter|:)\s*$",
+    re.IGNORECASE,
+)
+
+_CODE_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:G-)?(\d{3}[\s-]\d{3}|\d{4,8})(?![A-Za-z0-9])"
+)
+
+
+def extract_otp_code(title: str, text: str) -> str:
+    """നോട്ടിഫിക്കേഷനിൽ നിന്ന് യഥാർത്ഥ OTP മാത്രം വേർതിരിച്ചെടുക്കുന്നു."""
+    combined = f"{title} {text}".strip()
+    if not combined:
+        return ""
+
+    keyword_positions = [m.start() for m in _OTP_KEYWORD_RE.finditer(combined)]
+    if not keyword_positions:
+        return ""
+
+    best_code = ""
+    best_score = float("inf")
+
+    for match in _CODE_CANDIDATE_RE.finditer(combined):
+        raw_digits = match.group(1)
+        clean_digits = re.sub(r"[\s-]+", "", raw_digits)
+        start_idx = match.start()
+        prefix = combined[max(0, start_idx - 20) : start_idx]
+
+        if _IGNORE_PREFIX_RE.search(prefix):
+            continue
+
+        if len(clean_digits) == 4 and 1990 <= int(clean_digits) <= 2035:
+            near_prefix = combined[max(0, start_idx - 12) : start_idx]
+            if not _STRONG_OTP_PREFIX_RE.search(near_prefix):
+                continue
+
+        min_dist = min(abs(start_idx - kp) for kp in keyword_positions)
+        length_bonus = -15 if len(clean_digits) in (4, 6) else 0
+        score = min_dist + length_bonus
+
+        if score < best_score:
+            best_score = score
+            best_code = clean_digits
+
+    return best_code
+
+
+def _find_python_exe() -> Path:
+    current = Path(sys.executable).resolve()
+    if current.name.lower() == "pythonw.exe":
+        py_console = current.with_name("python.exe")
+        if py_console.is_file():
+            return py_console
+    return current
+
+
+def _send_reply_ipc(notif_key: str, reply_text: str, ipc_port: int = DEFAULT_IPC_PORT) -> tuple[bool, str]:
+    """പോപ്പ്-അപ്പിൽ ടൈപ്പ് ചെയ്ത മറുപടി ലോക്കൽ IPC വഴി server.py-ലേക്ക് അയക്കുന്നു."""
+    payload = {
+        "action": "reply_notification",
+        "notif_key": notif_key,
+        "reply_text": reply_text,
+    }
+    try:
+        with socket.create_connection(("127.0.0.1", ipc_port), timeout=4.0) as sock:
+            sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+            raw = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+            if raw:
+                resp = json.loads(raw.splitlines()[0])
+                if isinstance(resp, dict):
+                    return bool(resp.get("ok", False)), str(resp.get("message", ""))
+            return False, "No response from server"
+    except Exception as exc:
+        return False, f"Reply failed: {exc}"
+
+
+def _send_call_action_ipc(call_action: str, ipc_port: int = DEFAULT_IPC_PORT) -> None:
+    """കോളുമായി ബന്ധപ്പെട്ട Answer / Decline / Ignore ആക്ഷൻ IPC വഴി server.py-ലേക്ക് അയക്കുന്നു."""
+    payload = {
+        "action": "call_action",
+        "command": call_action,
+    }
+    try:
+        with socket.create_connection(("127.0.0.1", ipc_port), timeout=4.0) as sock:
+            sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+
+
+def _send_simple_ipc(action_name: str, ipc_port: int = DEFAULT_IPC_PORT) -> None:
+    try:
+        with socket.create_connection(("127.0.0.1", ipc_port), timeout=4.0) as sock:
+            sock.sendall((json.dumps({"action": action_name}) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+
+
+class NotificationPopupManager:
+    """ഡെഡിക്കേറ്റഡ് PyQt6 വർക്കർ പ്രോസസ്സ് വഴി പ്രീമിയം ഡെസ്ക്ടോപ്പ് പോപ്പ്-അപ്പ് കാണിക്കുന്നു."""
+
+    def __init__(self, max_history: int = 50, ipc_port: int = DEFAULT_IPC_PORT) -> None:
+        self._history: deque[dict] = deque(maxlen=max_history)
+        self._ipc_port = ipc_port
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._err_fh = None
+
+    def get_history(self) -> list[dict]:
+        with self._lock:
+            return list(self._history)
+
+    def clear_history(self) -> None:
+        with self._lock:
+            self._history.clear()
+
+    def _ensure_worker_locked(self) -> subprocess.Popen[str] | None:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+
+        script_path = Path(__file__).resolve()
+        target_exe = _find_python_exe()
+
+        try:
+            if self._err_fh is not None:
+                try:
+                    self._err_fh.close()
+                except Exception:
+                    pass
+            self._err_fh = open(POPUP_LOG_PATH, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            self._err_fh = None
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        kwargs: dict = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.DEVNULL,
+            "stderr": self._err_fh if self._err_fh is not None else subprocess.DEVNULL,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+            "env": env,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    str(target_exe),
+                    str(script_path),
+                    "--ui-worker",
+                    "--ipc-port",
+                    str(self._ipc_port),
+                ],
+                **kwargs,
+            )
+            return self._proc
+        except Exception as exc:
+            print(f"[NOTIF POPUP ERROR] Could not start popup worker: {exc}")
+            self._proc = None
+            return None
+
+    def show_notification(
+        self,
+        app_name: str,
+        title: str,
+        text: str,
+        otp: str = "",
+        otp_copied: bool = False,
+        package_name: str = "",
+        notif_key: str = "",
+        can_reply: bool = False,
+        ts: int | None = None,
+    ) -> dict:
+        item = {
+            "id": f"n-{int(time.time() * 1000)}",
+            "app_name": app_name.strip() or "Phone",
+            "package_name": package_name.strip(),
+            "notif_key": notif_key.strip(),
+            "can_reply": bool(can_reply and notif_key.strip()),
+            "title": title.strip(),
+            "text": text.strip(),
+            "otp": otp.strip(),
+            "otp_copied": bool(otp_copied),
+            "ts": int(ts or time.time()),
+        }
+
+        with self._lock:
+            self._history.appendleft(item)
+            for attempt in range(2):
+                proc = self._ensure_worker_locked()
+                if proc is None or proc.stdin is None:
+                    break
+                try:
+                    proc.stdin.write(json.dumps(item, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                    break
+                except Exception as exc:
+                    print(f"[NOTIF POPUP] Pipe write failed (try {attempt + 1}): {exc}")
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    self._proc = None
+
+        return item
+
+    def _send_worker_cmd(self, payload: dict) -> None:
+        with self._lock:
+            for attempt in range(2):
+                proc = self._ensure_worker_locked()
+                if proc is None or proc.stdin is None:
+                    break
+                try:
+                    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                    break
+                except Exception as exc:
+                    print(f"[NOTIF POPUP] Pipe write failed (try {attempt + 1}): {exc}")
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    self._proc = None
+
+    def show_incoming_call(
+        self, name: str, number: str, ts: int | None = None
+    ) -> None:
+        self._send_worker_cmd(
+            {
+                "event": "incoming_call_show",
+                "name": (name or "").strip(),
+                "number": (number or "").strip(),
+                "ts": int(ts or time.time()),
+            }
+        )
+
+    def dismiss_incoming_call(self) -> None:
+        with self._lock:
+            proc = self._proc
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(json.dumps({"event": "incoming_call_hide"}) + "\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+
+    def show_proximity_lock_warning(self, seconds: int = 5, reason: str = "") -> None:
+        self._send_worker_cmd(
+            {
+                "event": "proximity_lock_warn_show",
+                "seconds": max(1, int(seconds)),
+                "reason": (reason or "Phone moving away").strip(),
+            }
+        )
+
+    def dismiss_proximity_lock_warning(self) -> None:
+        with self._lock:
+            proc = self._proc
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(json.dumps({"event": "proximity_lock_warn_hide"}) + "\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            err_fh = self._err_fh
+            self._err_fh = None
+
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(json.dumps({"event": "shutdown"}) + "\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        if err_fh is not None:
+            try:
+                err_fh.close()
+            except Exception:
+                pass
+
+
+def _pick_app_theme(app_name: str, package_name: str, has_otp: bool) -> tuple[str, str, str]:
+    """(accent_hex, badge_bg_rgba, glyph_letter) തിരിച്ചുതരുന്നു."""
+    if has_otp:
+        return "#F59E0B", "rgba(245, 158, 11, 0.16)", "🔑"
+    low = f"{app_name} {package_name}".lower()
+    if "whatsapp" in low:
+        return "#22C55E", "rgba(34, 197, 94, 0.16)", "W"
+    if "instagram" in low:
+        return "#EC4899", "rgba(236, 72, 153, 0.16)", "IG"
+    if "telegram" in low:
+        return "#38BDF8", "rgba(56, 189, 248, 0.16)", "TG"
+    if "message" in low or "sms" in low or "mms" in low:
+        return "#3B82F6", "rgba(59, 130, 246, 0.16)", "SMS"
+    letter = (app_name.strip()[:1] or "P").upper()
+    return "#00D2B8", "rgba(0, 210, 184, 0.16)", letter
+
+
+def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
+    from PyQt6.QtCore import (
+        QEasingCurve,
+        QPoint,
+        QPropertyAnimation,
+        Qt,
+        QTimer,
+        pyqtSignal,
+    )
+    from PyQt6.QtGui import QColor, QFont
+    from PyQt6.QtWidgets import (
+        QApplication,
+        QFrame,
+        QGraphicsDropShadowEffect,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QPushButton,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    msg_queue: queue.Queue[dict] = queue.Queue()
+
+    def stdin_reader() -> None:
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                    if isinstance(data, dict):
+                        msg_queue.put(data)
+                        if data.get("event") == "shutdown":
+                            return
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        msg_queue.put({"event": "shutdown"})
+
+    threading.Thread(target=stdin_reader, daemon=True).start()
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setFont(QFont("Segoe UI", 10))
+
+    class ReplyLineEdit(QLineEdit):
+        focusChanged = pyqtSignal(bool)
+
+        def mousePressEvent(self, event) -> None:
+            win = self.window()
+            if win is not None:
+                win.activateWindow()
+                win.raise_()
+            super().mousePressEvent(event)
+            self.setFocus()
+
+        def focusInEvent(self, event) -> None:
+            super().focusInEvent(event)
+            self.focusChanged.emit(True)
+
+        def focusOutEvent(self, event) -> None:
+            super().focusOutEvent(event)
+            self.focusChanged.emit(False)
+
+    class PremiumNotificationToast(QWidget):
+        replyFinished = pyqtSignal(bool, str)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+            self._card_width = 404
+            self._margin = 16
+            self.setFixedWidth(self._card_width + self._margin * 2)
+
+            self._current_otp = ""
+            self._current_notif_key = ""
+            self._is_hovered = False
+            self._reply_focused = False
+            self._sending_reply = False
+            self._hide_delay_ms = 6500
+
+            self._hide_timer = QTimer(self)
+            self._hide_timer.setSingleShot(True)
+            self._hide_timer.timeout.connect(self._on_auto_hide_timeout)
+
+            self._slide_anim: QPropertyAnimation | None = None
+            self._fade_anim: QPropertyAnimation | None = None
+
+            self.replyFinished.connect(self._on_reply_finished)
+            self._build_ui()
+
+        def _build_ui(self) -> None:
+            outer_layout = QVBoxLayout(self)
+            outer_layout.setContentsMargins(
+                self._margin, self._margin, self._margin, self._margin
+            )
+            outer_layout.setSpacing(0)
+
+            self.card = QFrame(self)
+            self.card.setObjectName("ToastCard")
+            shadow = QGraphicsDropShadowEffect(self.card)
+            shadow.setBlurRadius(28)
+            shadow.setXOffset(0)
+            shadow.setYOffset(8)
+            shadow.setColor(QColor(0, 0, 0, 175))
+            self.card.setGraphicsEffect(shadow)
+
+            outer_layout.addWidget(self.card)
+
+            card_layout = QVBoxLayout(self.card)
+            card_layout.setContentsMargins(16, 14, 16, 14)
+            card_layout.setSpacing(10)
+
+            # 1. Header Row: App Badge + Name + Time + Close
+            header_row = QHBoxLayout()
+            header_row.setSpacing(10)
+
+            self.badge_lbl = QLabel("W", self.card)
+            self.badge_lbl.setFixedSize(34, 34)
+            self.badge_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            header_row.addWidget(self.badge_lbl)
+
+            meta_col = QVBoxLayout()
+            meta_col.setSpacing(1)
+            meta_col.setContentsMargins(0, 0, 0, 0)
+
+            self.app_lbl = QLabel("WhatsApp", self.card)
+            self.app_lbl.setObjectName("AppLabel")
+            meta_col.addWidget(self.app_lbl)
+
+            self.sub_lbl = QLabel("All Connect • Just now", self.card)
+            self.sub_lbl.setObjectName("SubLabel")
+            meta_col.addWidget(self.sub_lbl)
+
+            header_row.addLayout(meta_col, 1)
+
+            self.close_btn = QPushButton("✕", self.card)
+            self.close_btn.setObjectName("CloseBtn")
+            self.close_btn.setFixedSize(26, 26)
+            self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.close_btn.clicked.connect(self.dismiss)
+            header_row.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+            card_layout.addLayout(header_row)
+
+            # 2. Message Content (എല്ലാ യൂണികോഡ് ഫോണ്ടും മലയാളവും ഇമോജിയും സപ്പോർട്ട്)
+            content_col = QVBoxLayout()
+            content_col.setSpacing(3)
+            content_col.setContentsMargins(2, 0, 2, 0)
+
+            self.title_lbl = QLabel("", self.card)
+            self.title_lbl.setObjectName("TitleLabel")
+            self.title_lbl.setWordWrap(True)
+            self.title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            content_col.addWidget(self.title_lbl)
+
+            self.body_lbl = QLabel("", self.card)
+            self.body_lbl.setObjectName("BodyLabel")
+            self.body_lbl.setWordWrap(True)
+            self.body_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            content_col.addWidget(self.body_lbl)
+
+            card_layout.addLayout(content_col)
+
+            # 3. OTP Bar (OTP ഉള്ളപ്പോൾ മാത്രം കാണിക്കും)
+            self.otp_frame = QFrame(self.card)
+            self.otp_frame.setObjectName("OtpFrame")
+            otp_layout = QHBoxLayout(self.otp_frame)
+            otp_layout.setContentsMargins(12, 8, 8, 8)
+            otp_layout.setSpacing(8)
+
+            self.otp_lbl = QLabel("", self.otp_frame)
+            self.otp_lbl.setObjectName("OtpLabel")
+            otp_layout.addWidget(self.otp_lbl, 1)
+
+            self.copy_btn = QPushButton("Copy OTP", self.otp_frame)
+            self.copy_btn.setObjectName("CopyBtn")
+            self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.copy_btn.clicked.connect(self._copy_otp)
+            otp_layout.addWidget(self.copy_btn)
+
+            card_layout.addWidget(self.otp_frame)
+            self.otp_frame.hide()
+
+            # 4. Direct Reply Bar (റിപ്ലൈ കൊടുക്കാൻ പറ്റുന്ന ആപ്പുകൾക്ക് മാത്രം)
+            self.reply_frame = QFrame(self.card)
+            self.reply_frame.setObjectName("ReplyFrame")
+            reply_layout = QHBoxLayout(self.reply_frame)
+            reply_layout.setContentsMargins(10, 5, 6, 5)
+            reply_layout.setSpacing(8)
+
+            self.reply_input = ReplyLineEdit(self.reply_frame)
+            self.reply_input.setObjectName("ReplyInput")
+            self.reply_input.setPlaceholderText("Write a quick reply & press Enter...")
+            self.reply_input.returnPressed.connect(self._submit_reply)
+            self.reply_input.focusChanged.connect(self._on_reply_focus_changed)
+            reply_layout.addWidget(self.reply_input, 1)
+
+            self.send_btn = QPushButton("Send", self.reply_frame)
+            self.send_btn.setObjectName("SendBtn")
+            self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.send_btn.clicked.connect(self._submit_reply)
+            reply_layout.addWidget(self.send_btn)
+
+            card_layout.addWidget(self.reply_frame)
+            self.reply_frame.hide()
+
+            self._apply_accent("#00D2B8", "rgba(0, 210, 184, 0.16)")
+
+        def _apply_accent(self, accent: str, badge_bg: str) -> None:
+            font_stack = (
+                "'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Symbol', "
+                "'Nirmala UI', 'Cambria Math', sans-serif"
+            )
+            self.setStyleSheet(
+                f"""
+                QFrame#ToastCard {{
+                    background-color: #0E1420;
+                    border: 1.5px solid {accent};
+                    border-radius: 18px;
+                }}
+                QLabel#AppLabel {{
+                    color: {accent};
+                    font-family: {font_stack};
+                    font-size: 12px;
+                    font-weight: 700;
+                }}
+                QLabel#SubLabel {{
+                    color: #64748B;
+                    font-family: {font_stack};
+                    font-size: 10.5px;
+                    font-weight: 600;
+                }}
+                QLabel#TitleLabel {{
+                    color: #F8FAFC;
+                    font-family: {font_stack};
+                    font-size: 13.5px;
+                    font-weight: 700;
+                }}
+                QLabel#BodyLabel {{
+                    color: #CBD5E1;
+                    font-family: {font_stack};
+                    font-size: 12.5px;
+                    font-weight: 400;
+                }}
+                QPushButton#CloseBtn {{
+                    background-color: rgba(148, 163, 184, 0.12);
+                    color: #94A3B8;
+                    border: none;
+                    border-radius: 13px;
+                    font-size: 11px;
+                    font-weight: 700;
+                }}
+                QPushButton#CloseBtn:hover {{
+                    background-color: rgba(239, 68, 68, 0.22);
+                    color: #F87171;
+                }}
+                QFrame#OtpFrame {{
+                    background-color: rgba(245, 158, 11, 0.10);
+                    border: 1px solid rgba(245, 158, 11, 0.35);
+                    border-radius: 12px;
+                }}
+                QLabel#OtpLabel {{
+                    color: #FBBF24;
+                    font-family: 'Consolas', 'Segoe UI', monospace;
+                    font-size: 13px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                }}
+                QPushButton#CopyBtn {{
+                    background-color: #F59E0B;
+                    color: #090D16;
+                    border: none;
+                    border-radius: 9px;
+                    padding: 5px 12px;
+                    font-family: {font_stack};
+                    font-size: 11px;
+                    font-weight: 700;
+                }}
+                QPushButton#CopyBtn:hover {{
+                    background-color: #FBBF24;
+                }}
+                QFrame#ReplyFrame {{
+                    background-color: #161F33;
+                    border: 1px solid rgba(148, 163, 184, 0.22);
+                    border-radius: 12px;
+                }}
+                QLineEdit#ReplyInput {{
+                    background: transparent;
+                    border: none;
+                    color: #F8FAFC;
+                    font-family: {font_stack};
+                    font-size: 12px;
+                    padding: 4px 2px;
+                    selection-background-color: {accent};
+                }}
+                QPushButton#SendBtn {{
+                    background-color: {accent};
+                    color: #061311;
+                    border: none;
+                    border-radius: 9px;
+                    padding: 6px 14px;
+                    font-family: {font_stack};
+                    font-size: 11.5px;
+                    font-weight: 700;
+                }}
+                QPushButton#SendBtn:hover {{
+                    opacity: 0.9;
+                }}
+                QPushButton#SendBtn:disabled {{
+                    background-color: #334155;
+                    color: #94A3B8;
+                }}
+                """
+            )
+            self.badge_lbl.setStyleSheet(
+                f"""
+                background-color: {badge_bg};
+                color: {accent};
+                border: 1px solid {accent};
+                border-radius: 11px;
+                font-family: {font_stack};
+                font-size: 11px;
+                font-weight: 800;
+                """
+            )
+
+        def enterEvent(self, event) -> None:
+            self._is_hovered = True
+            self._hide_timer.stop()
+            super().enterEvent(event)
+
+        def leaveEvent(self, event) -> None:
+            self._is_hovered = False
+            self._maybe_resume_auto_hide()
+            super().leaveEvent(event)
+
+        def _on_reply_focus_changed(self, focused: bool) -> None:
+            self._reply_focused = focused
+            if focused:
+                self._hide_timer.stop()
+            else:
+                self._maybe_resume_auto_hide()
+
+        def _maybe_resume_auto_hide(self) -> None:
+            if self._is_hovered or self._reply_focused or self._sending_reply:
+                return
+            if self.reply_input.text().strip():
+                return
+            if self.isVisible():
+                self._hide_timer.start(3500)
+
+        def _on_auto_hide_timeout(self) -> None:
+            if self._is_hovered or self._reply_focused or self._sending_reply:
+                return
+            if self.reply_input.text().strip():
+                return
+            self.dismiss()
+
+        def _copy_otp(self) -> None:
+            if not self._current_otp:
+                return
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(self._current_otp)
+            self.copy_btn.setText("Copied ✓")
+            self.copy_btn.setStyleSheet(
+                "background-color: #22C55E; color: #061311; border: none; "
+                "border-radius: 9px; padding: 5px 12px; font-size: 11px; font-weight: 700;"
+            )
+
+        def _submit_reply(self) -> None:
+            if self._sending_reply or not self._current_notif_key:
+                return
+            reply_text = self.reply_input.text().strip()
+            if not reply_text:
+                return
+
+            self._sending_reply = True
+            self._hide_timer.stop()
+            self.reply_input.setEnabled(False)
+            self.send_btn.setEnabled(False)
+            self.send_btn.setText("Sending...")
+
+            key_copy = self._current_notif_key
+
+            def worker() -> None:
+                ok, msg = _send_reply_ipc(key_copy, reply_text, ipc_port=ipc_port)
+                self.replyFinished.emit(ok, msg)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _on_reply_finished(self, ok: bool, msg: str) -> None:
+            self._sending_reply = False
+            if ok:
+                self.reply_input.clear()
+                self.send_btn.setText("Sent ✓")
+                self.send_btn.setStyleSheet(
+                    "background-color: #22C55E; color: #061311; border: none; "
+                    "border-radius: 9px; padding: 6px 14px; font-size: 11.5px; font-weight: 700;"
+                )
+                QTimer.singleShot(1100, self.dismiss)
+            else:
+                self.reply_input.setEnabled(True)
+                self.send_btn.setEnabled(True)
+                self.send_btn.setText("Retry")
+                self.sub_lbl.setText(msg or "Could not send reply")
+
+        def show_item(self, item: dict) -> None:
+            self._hide_timer.stop()
+            self._sending_reply = False
+
+            app_name = str(item.get("app_name", "Phone")).strip() or "Phone"
+            pkg = str(item.get("package_name", "")).strip()
+            title = str(item.get("title", "")).strip()
+            text = str(item.get("text", "")).strip()
+            otp = str(item.get("otp", "")).strip()
+            otp_copied = bool(item.get("otp_copied", False))
+            notif_key = str(item.get("notif_key", "")).strip()
+            can_reply = bool(item.get("can_reply", False) and notif_key)
+            ts = int(item.get("ts") or time.time())
+
+            if len(title) > 90:
+                title = title[:87] + "..."
+            if len(text) > 220:
+                text = text[:217] + "..."
+
+            self._current_otp = otp
+            self._current_notif_key = notif_key if can_reply else ""
+
+            accent, badge_bg, glyph = _pick_app_theme(app_name, pkg, bool(otp))
+            self._apply_accent(accent, badge_bg)
+            self.badge_lbl.setText(glyph)
+
+            time_str = time.strftime("%I:%M %p", time.localtime(ts)).lstrip("0")
+            self.app_lbl.setText(f"{app_name}  •  OTP" if otp else app_name)
+            self.sub_lbl.setText(f"All Connect  •  {time_str}")
+            self.title_lbl.setText(title or app_name)
+            self.body_lbl.setText(text or "New notification")
+
+            if otp:
+                self.otp_lbl.setText(
+                    f"OTP  {otp}   •   Auto-copied" if otp_copied else f"OTP  {otp}"
+                )
+                self.copy_btn.setText("Copied ✓" if otp_copied else "Copy OTP")
+                self.otp_frame.show()
+                self._hide_delay_ms = 11000
+            else:
+                self.otp_frame.hide()
+                self._hide_delay_ms = 8000 if can_reply else 6000
+
+            if can_reply:
+                self.reply_input.setEnabled(True)
+                self.reply_input.clear()
+                self.send_btn.setEnabled(True)
+                self.send_btn.setText("Send")
+                self.reply_frame.show()
+            else:
+                self.reply_frame.hide()
+
+            self.adjustSize()
+
+            screen = QApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen is not None else None
+            if avail is not None:
+                final_x = avail.right() - self.width() + self._margin - 16
+                final_y = avail.bottom() - self.height() + self._margin - 14
+            else:
+                final_x, final_y = 900, 500
+
+            start_pos = QPoint(final_x, final_y + 26)
+            end_pos = QPoint(final_x, final_y)
+
+            self.setWindowOpacity(0.0)
+            self.move(start_pos)
+            self.show()
+            self.raise_()
+
+            self._slide_anim = QPropertyAnimation(self, b"pos", self)
+            self._slide_anim.setDuration(230)
+            self._slide_anim.setStartValue(start_pos)
+            self._slide_anim.setEndValue(end_pos)
+            self._slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._slide_anim.start()
+
+            self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+            self._fade_anim.setDuration(200)
+            self._fade_anim.setStartValue(0.0)
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
+
+            self._hide_timer.start(self._hide_delay_ms)
+
+        def dismiss(self) -> None:
+            self._hide_timer.stop()
+            self._is_hovered = False
+            self._reply_focused = False
+            self.reply_input.clearFocus()
+            self.hide()
+
+    toast = PremiumNotificationToast()
+
+    class IncomingCallPopup(QWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+            self._card_width = 412
+            self._margin = 16
+            self.setFixedWidth(self._card_width + self._margin * 2)
+            self._slide_anim: QPropertyAnimation | None = None
+            self._fade_anim: QPropertyAnimation | None = None
+            self._build_ui()
+
+        def _build_ui(self) -> None:
+            font_stack = (
+                "'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Symbol', "
+                "'Nirmala UI', sans-serif"
+            )
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(
+                self._margin, self._margin, self._margin, self._margin
+            )
+            outer.setSpacing(0)
+
+            self.card = QFrame(self)
+            self.card.setObjectName("CallCard")
+            shadow = QGraphicsDropShadowEffect(self.card)
+            shadow.setBlurRadius(30)
+            shadow.setXOffset(0)
+            shadow.setYOffset(10)
+            shadow.setColor(QColor(0, 0, 0, 190))
+            self.card.setGraphicsEffect(shadow)
+            outer.addWidget(self.card)
+
+            layout = QVBoxLayout(self.card)
+            layout.setContentsMargins(16, 14, 16, 15)
+            layout.setSpacing(12)
+
+            header = QHBoxLayout()
+            header.setSpacing(10)
+
+            icon_lbl = QLabel("CALL", self.card)
+            icon_lbl.setFixedSize(38, 38)
+            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon_lbl.setStyleSheet(
+                f"background-color: rgba(0, 210, 184, 0.16); color: #00D2B8; "
+                f"border: 1px solid #00D2B8; border-radius: 12px; "
+                f"font-family: {font_stack}; font-size: 10px; font-weight: 800;"
+            )
+            header.addWidget(icon_lbl)
+
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            col.setContentsMargins(0, 0, 0, 0)
+
+            badge_lbl = QLabel("INCOMING CALL  •  ALL CONNECT", self.card)
+            badge_lbl.setStyleSheet(
+                f"color: #00D2B8; font-family: {font_stack}; "
+                "font-size: 10.5px; font-weight: 800; letter-spacing: 0.6px;"
+            )
+            col.addWidget(badge_lbl)
+
+            self.caller_lbl = QLabel("Incoming Call", self.card)
+            self.caller_lbl.setWordWrap(True)
+            self.caller_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            self.caller_lbl.setStyleSheet(
+                f"color: #F8FAFC; font-family: {font_stack}; "
+                "font-size: 15px; font-weight: 700;"
+            )
+            col.addWidget(self.caller_lbl)
+
+            self.number_lbl = QLabel("", self.card)
+            self.number_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            self.number_lbl.setStyleSheet(
+                f"color: #94A3B8; font-family: {font_stack}; "
+                "font-size: 12px; font-weight: 600;"
+            )
+            col.addWidget(self.number_lbl)
+
+            header.addLayout(col, 1)
+            layout.addLayout(header)
+
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(8)
+
+            self.answer_btn = QPushButton("Answer", self.card)
+            self.answer_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.answer_btn.setStyleSheet(
+                f"QPushButton {{ background-color: #16A34A; color: #FFFFFF; border: none; "
+                f"border-radius: 10px; padding: 9px 14px; font-family: {font_stack}; "
+                "font-size: 12.5px; font-weight: 700; }}"
+                "QPushButton:hover { background-color: #22C55E; }"
+            )
+            self.answer_btn.clicked.connect(lambda: self._trigger("answer_on_pc"))
+            btn_row.addWidget(self.answer_btn, 1)
+
+            self.decline_btn = QPushButton("Decline", self.card)
+            self.decline_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.decline_btn.setStyleSheet(
+                f"QPushButton {{ background-color: #DC2626; color: #FFFFFF; border: none; "
+                f"border-radius: 10px; padding: 9px 14px; font-family: {font_stack}; "
+                "font-size: 12.5px; font-weight: 700; }}"
+                "QPushButton:hover { background-color: #EF4444; }"
+            )
+            self.decline_btn.clicked.connect(lambda: self._trigger("decline"))
+            btn_row.addWidget(self.decline_btn, 1)
+
+            self.ignore_btn = QPushButton("Ignore", self.card)
+            self.ignore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.ignore_btn.setStyleSheet(
+                f"QPushButton {{ background-color: #1E293B; color: #CBD5E1; "
+                f"border: 1px solid rgba(148, 163, 184, 0.3); "
+                f"border-radius: 10px; padding: 9px 12px; font-family: {font_stack}; "
+                "font-size: 12px; font-weight: 600; }}"
+                "QPushButton:hover { background-color: #334155; color: #FFFFFF; }"
+            )
+            self.ignore_btn.clicked.connect(lambda: self._trigger("ignore"))
+            btn_row.addWidget(self.ignore_btn)
+
+            layout.addLayout(btn_row)
+
+            self.setStyleSheet(
+                "QFrame#CallCard {"
+                "background-color: #0E1420;"
+                "border: 1.5px solid #00D2B8;"
+                "border-radius: 18px;"
+                "}"
+            )
+
+        def _trigger(self, cmd: str) -> None:
+            self.dismiss()
+            threading.Thread(
+                target=_send_call_action_ipc,
+                args=(cmd, ipc_port),
+                daemon=True,
+            ).start()
+
+        def show_call(self, name: str, number: str) -> None:
+            clean_name = (name or "").strip()
+            clean_num = (number or "").strip()
+            display_name = clean_name or clean_num or "Incoming Call"
+            if len(display_name) > 48:
+                display_name = display_name[:45] + "..."
+            self.caller_lbl.setText(display_name)
+            if clean_num and clean_num != display_name:
+                self.number_lbl.setText(clean_num)
+                self.number_lbl.show()
+            else:
+                self.number_lbl.setText("Ringing on Phone")
+                self.number_lbl.show()
+
+            self.adjustSize()
+            screen = QApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen is not None else None
+            if avail is not None:
+                final_x = avail.right() - self.width() + self._margin - 16
+                final_y = avail.top() + 14 - self._margin
+            else:
+                final_x, final_y = 900, 24
+
+            start_pos = QPoint(final_x, final_y - 24)
+            end_pos = QPoint(final_x, final_y)
+
+            self.setWindowOpacity(0.0)
+            self.move(start_pos)
+            self.show()
+            self.raise_()
+
+            self._slide_anim = QPropertyAnimation(self, b"pos", self)
+            self._slide_anim.setDuration(220)
+            self._slide_anim.setStartValue(start_pos)
+            self._slide_anim.setEndValue(end_pos)
+            self._slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._slide_anim.start()
+
+            self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+            self._fade_anim.setDuration(190)
+            self._fade_anim.setStartValue(0.0)
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
+
+        def dismiss(self) -> None:
+            self.hide()
+
+    call_popup = IncomingCallPopup()
+
+    class ProximityLockWarningPopup(QWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self._margin = 16
+            self.setFixedWidth(392 + self._margin * 2)
+            self._remaining = 5
+            self._timer = QTimer(self)
+            self._timer.timeout.connect(self._tick)
+            self._build_ui()
+
+        def _build_ui(self) -> None:
+            font_stack = "'Segoe UI', 'Nirmala UI', sans-serif"
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(self._margin, self._margin, self._margin, self._margin)
+            card = QFrame(self)
+            card.setObjectName("ProxCard")
+            shadow = QGraphicsDropShadowEffect(card)
+            shadow.setBlurRadius(26)
+            shadow.setYOffset(8)
+            shadow.setColor(QColor(0, 0, 0, 185))
+            card.setGraphicsEffect(shadow)
+            outer.addWidget(card)
+
+            row = QHBoxLayout(card)
+            row.setContentsMargins(14, 12, 14, 12)
+            row.setSpacing(10)
+
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            self.title_lbl = QLabel("Phone moving away — Locking in 5s", card)
+            self.title_lbl.setStyleSheet(
+                f"color: #F8FAFC; font-family: {font_stack}; font-size: 13px; font-weight: 700;"
+            )
+            col.addWidget(self.title_lbl)
+            self.sub_lbl = QLabel("All Connect • Phone as Key", card)
+            self.sub_lbl.setStyleSheet(
+                f"color: #F59E0B; font-family: {font_stack}; font-size: 11px; font-weight: 600;"
+            )
+            col.addWidget(self.sub_lbl)
+            row.addLayout(col, 1)
+
+            cancel_btn = QPushButton("Cancel", card)
+            cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            cancel_btn.setStyleSheet(
+                f"QPushButton {{ background-color: #F59E0B; color: #090D16; border: none; "
+                f"border-radius: 9px; padding: 7px 14px; font-family: {font_stack}; "
+                "font-size: 12px; font-weight: 700; }}"
+                "QPushButton:hover { background-color: #FBBF24; }"
+            )
+            cancel_btn.clicked.connect(self._on_cancel)
+            row.addWidget(cancel_btn)
+
+            self.setStyleSheet(
+                "QFrame#ProxCard {"
+                "background-color: #0E1420;"
+                "border: 1.5px solid #F59E0B;"
+                "border-radius: 16px;"
+                "}"
+            )
+
+        def show_warning(self, seconds: int, reason: str) -> None:
+            self._remaining = max(1, seconds)
+            self.title_lbl.setText(f"Phone moving away — Locking in {self._remaining}s")
+            self.sub_lbl.setText(reason or "All Connect • Phone as Key")
+            self.adjustSize()
+            screen = QApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen is not None else None
+            if avail is not None:
+                x = avail.right() - self.width() + self._margin - 16
+                y = avail.top() + 18 - self._margin
+                self.move(x, y)
+            self.show()
+            self.raise_()
+            self._timer.start(1000)
+
+        def _tick(self) -> None:
+            self._remaining -= 1
+            if self._remaining <= 0:
+                self._timer.stop()
+                self.hide()
+            else:
+                self.title_lbl.setText(f"Phone moving away — Locking in {self._remaining}s")
+
+        def _on_cancel(self) -> None:
+            self._timer.stop()
+            self.hide()
+            threading.Thread(
+                target=_send_simple_ipc,
+                args=("cancel_proximity_lock", ipc_port),
+                daemon=True,
+            ).start()
+
+        def dismiss(self) -> None:
+            self._timer.stop()
+            self.hide()
+
+    prox_popup = ProximityLockWarningPopup()
+
+    def poll_queue() -> None:
+        try:
+            while True:
+                msg = msg_queue.get_nowait()
+                ev = msg.get("event")
+                if ev == "shutdown":
+                    prox_popup.dismiss()
+                    call_popup.dismiss()
+                    toast.dismiss()
+                    app.quit()
+                    return
+                if ev == "proximity_lock_warn_show":
+                    prox_popup.show_warning(
+                        int(msg.get("seconds", 5)),
+                        str(msg.get("reason", "")),
+                    )
+                    continue
+                if ev == "proximity_lock_warn_hide":
+                    prox_popup.dismiss()
+                    continue
+                if ev == "incoming_call_show":
+                    call_popup.show_call(
+                        str(msg.get("name", "")),
+                        str(msg.get("number", "")),
+                    )
+                    continue
+                if ev == "incoming_call_hide":
+                    call_popup.dismiss()
+                    continue
+                toast.show_item(msg)
+        except queue.Empty:
+            pass
+
+    poll_timer = QTimer()
+    poll_timer.timeout.connect(poll_queue)
+    poll_timer.start(60)
+
+    app.exec()
+
+
+if __name__ == "__main__":
+    port = DEFAULT_IPC_PORT
+    if "--ipc-port" in sys.argv:
+        idx = sys.argv.index("--ipc-port")
+        if idx + 1 < len(sys.argv):
+            try:
+                port = int(sys.argv[idx + 1])
+            except ValueError:
+                pass
+
+    if "--ui-worker" in sys.argv:
+        _run_ui_worker(ipc_port=port)
+    elif "--test" in sys.argv:
+        mgr = NotificationPopupManager(ipc_port=port)
+        mgr.show_notification(
+            app_name="WhatsApp",
+            package_name="com.whatsapp",
+            title="𝓐𝓴𝓼𝓱𝓪𝔂 🔥 അപ്പുകുട്ടൻ",
+            text="എടാ എവിടെയാ ഉള്ളത്? പുതിയ പ്രീമിയം പോപ്പ്-അപ്പ് & മലയാളം ഫോണ്ട് എങ്ങനെയുണ്ട്? 😄🚀",
+            notif_key="test-key-1",
+            can_reply=True,
+        )
+        print("Premium popup sent! Check bottom-right corner for 8 seconds...")
+        time.sleep(8.5)
+        mgr.stop()

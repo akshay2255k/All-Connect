@@ -1,0 +1,1129 @@
+package com.appu.allconnect.mobile_app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.NotificationManager
+import android.app.WallpaperManager
+import android.bluetooth.BluetoothClass
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.RingtoneManager
+import android.media.ToneGenerator
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.CallLog
+import android.provider.ContactsContract
+import android.provider.Settings
+import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
+import android.util.Base64
+import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
+
+object PhoneCompanionController {
+
+    private val ringLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var ringPlayer: MediaPlayer? = null
+
+    @Volatile
+    private var toneGenerator: ToneGenerator? = null
+
+    @Volatile
+    private var isRingingNow: Boolean = false
+
+    private var savedAlarmVolume: Int = -1
+    private var savedMusicVolume: Int = -1
+    private var savedRingVolume: Int = -1
+    private var lastContext: Context? = null
+
+    private val autoStopRingRunnable = Runnable {
+        stopRingInternal(lastContext)
+    }
+
+    private val toneLoopRunnable = object : Runnable {
+        override fun run() {
+            if (!isRingingNow) return
+            try {
+                toneGenerator?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 700)
+            } catch (_: Exception) {
+            }
+            if (isRingingNow) {
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+    }
+
+    fun getTelemetry(context: Context): Map<String, Any> {
+        val phoneName = getDeviceName(context)
+        val (batteryPercent, isCharging) = getBatteryInfo(context)
+        val wifiConnected = isWifiConnected(context)
+        val bluetoothConnected = isBluetoothReady(context)
+        val hfpCallAudioReady = isBluetoothHfpConnected(context)
+        val btPcInRange = isPairedPcBluetoothNearby(context)
+        val callAudioOnPc = isCallAudioOnBluetooth(context)
+        val (networkBars, networkType) = getCellularInfo(context)
+        val dndEnabled = isDndEnabled(context)
+        val isMuted = isPhoneMuted(context)
+        val (phoneBtMac, phoneBtName) = getPhoneBluetoothInfo(context)
+
+        return mapOf(
+            "phone_name" to phoneName,
+            "battery_percent" to batteryPercent,
+            "is_charging" to isCharging,
+            "wifi_connected" to wifiConnected,
+            "bluetooth_connected" to bluetoothConnected,
+            "bt_call_audio_ready" to hfpCallAudioReady,
+            "bt_pc_in_range" to btPcInRange,
+            "call_audio_on_pc" to callAudioOnPc,
+            "phone_bt_mac" to phoneBtMac,
+            "phone_bt_name" to phoneBtName,
+            "network_bars" to networkBars,
+            "network_type" to networkType,
+            "dnd_enabled" to dndEnabled,
+            "is_muted" to isMuted,
+            "is_ringing" to isRingingNow
+        )
+    }
+
+    private const val BT_PREFS = "all_connect_bt_prefs"
+    private const val KEY_PC_BT_MAC = "pc_bt_mac"
+    private const val KEY_PC_BT_NAME = "pc_bt_name"
+
+    @Volatile
+    private var lastBtReconnectAttemptMs: Long = 0L
+
+    fun savePcBluetoothInfo(context: Context, mac: String, name: String) {
+        try {
+            val prefs = context.applicationContext.getSharedPreferences(BT_PREFS, Context.MODE_PRIVATE)
+            prefs.edit()
+                .putString(KEY_PC_BT_MAC, mac.trim().uppercase())
+                .putString(KEY_PC_BT_NAME, name.trim())
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun getSavedPcBluetoothInfo(context: Context): Pair<String, String> {
+        return try {
+            val prefs = context.applicationContext.getSharedPreferences(BT_PREFS, Context.MODE_PRIVATE)
+            val mac = prefs.getString(KEY_PC_BT_MAC, "") ?: ""
+            val name = prefs.getString(KEY_PC_BT_NAME, "") ?: ""
+            Pair(mac, name)
+        } catch (_: Exception) {
+            Pair("", "")
+        }
+    }
+
+    @SuppressLint("MissingPermission", "HardwareIds")
+    fun getPhoneBluetoothInfo(context: Context): Pair<String, String> {
+        return try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bm?.adapter ?: return Pair("", "")
+            val hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) return Pair("", "")
+            val name = adapter.name ?: ""
+            val addr = try {
+                adapter.address ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+            val cleanAddr = if (addr == "02:00:00:00:00:00") "" else addr
+            Pair(cleanAddr, name)
+        } catch (_: Exception) {
+            Pair("", "")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun isPcBluetoothBonded(context: Context, macOverride: String = "", nameOverride: String = ""): Boolean {
+        return try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bm?.adapter ?: return false
+            if (!adapter.isEnabled) return false
+            val hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) return false
+            val (savedMac, savedName) = getSavedPcBluetoothInfo(context)
+            val targetMac = macOverride.ifBlank { savedMac }.trim().uppercase()
+            val targetName = nameOverride.ifBlank { savedName }.trim().lowercase()
+            adapter.bondedDevices?.any { dev ->
+                val dMac = (dev.address ?: "").uppercase()
+                val dName = (dev.name ?: "").lowercase()
+                (targetMac.isNotEmpty() && dMac == targetMac) ||
+                    (targetName.isNotEmpty() && (dName == targetName || dName.contains(targetName) || targetName.contains(dName)))
+            } == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun bondWithPcBluetooth(context: Context, macOverride: String = "", nameOverride: String = ""): Map<String, Any> {
+        return try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bm?.adapter ?: return mapOf("ok" to false, "message" to "Bluetooth unavailable")
+            if (!adapter.isEnabled) {
+                return mapOf("ok" to false, "message" to "Turn ON Bluetooth on phone first")
+            }
+            val hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) {
+                return mapOf("ok" to false, "message" to "Grant Nearby Devices / Bluetooth permission first")
+            }
+            val (savedMac, savedName) = getSavedPcBluetoothInfo(context)
+            val targetMac = macOverride.ifBlank { savedMac }.trim().uppercase()
+            val targetName = nameOverride.ifBlank { savedName }.trim()
+            if (targetMac.isNotEmpty()) {
+                savePcBluetoothInfo(context, targetMac, targetName)
+            }
+            if (isPcBluetoothBonded(context, targetMac, targetName)) {
+                reconnectPcBluetoothProfiles(context, force = true)
+                return mapOf("ok" to true, "bonded" to true, "message" to "Already paired with PC Bluetooth")
+            }
+            if (targetMac.isEmpty()) {
+                return mapOf("ok" to false, "bonded" to false, "message" to "PC Bluetooth address not received yet")
+            }
+            val dev = adapter.getRemoteDevice(targetMac)
+            val initiated = dev.createBond()
+            mapOf(
+                "ok" to initiated,
+                "bonded" to false,
+                "message" to if (initiated) "Confirm Bluetooth pairing prompt on phone & PC" else "Could not start Bluetooth pairing"
+            )
+        } catch (e: Exception) {
+            mapOf("ok" to false, "bonded" to false, "message" to "Bluetooth pair failed: ${e.message}")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun reconnectPcBluetoothProfiles(context: Context, force: Boolean = false) {
+        if (!AppPowerState.isEnabled(context)) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastBtReconnectAttemptMs < 25_000L) return
+        lastBtReconnectAttemptMs = now
+
+        try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bm?.adapter ?: return
+            if (!adapter.isEnabled) return
+            val hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) return
+
+            val (savedMac, savedName) = getSavedPcBluetoothInfo(context)
+            val targetMac = savedMac.trim().uppercase()
+            val targetName = savedName.trim().lowercase()
+            val bondedPc = adapter.bondedDevices?.firstOrNull { dev ->
+                val dMac = (dev.address ?: "").uppercase()
+                val dName = (dev.name ?: "").lowercase()
+                (targetMac.isNotEmpty() && dMac == targetMac) ||
+                    (targetName.isNotEmpty() && (dName == targetName || dName.contains(targetName))) ||
+                    dev.bluetoothClass?.majorDeviceClass == android.bluetooth.BluetoothClass.Device.Major.COMPUTER
+            } ?: return
+
+            for (profileType in intArrayOf(BluetoothProfile.HEADSET, BluetoothProfile.A2DP)) {
+                adapter.getProfileProxy(
+                    context.applicationContext,
+                    object : BluetoothProfile.ServiceListener {
+                        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                            try {
+                                val state = proxy.getConnectionState(bondedPc)
+                                if (state != BluetoothProfile.STATE_CONNECTED && state != BluetoothProfile.STATE_CONNECTING) {
+                                    val connectMethod = proxy.javaClass.getMethod(
+                                        "connect",
+                                        android.bluetooth.BluetoothDevice::class.java
+                                    )
+                                    connectMethod.invoke(proxy, bondedPc)
+                                }
+                            } catch (_: Exception) {
+                            } finally {
+                                try {
+                                    adapter.closeProfileProxy(profile, proxy)
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+
+                        override fun onServiceDisconnected(profile: Int) {}
+                    },
+                    profileType
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun getContacts(context: Context): List<Any> {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return emptyList()
+
+        val result = mutableListOf<Any>()
+        val seenNumbers = HashSet<String>()
+
+        try {
+            val projection = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER
+            )
+            val cursor = context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} COLLATE NOCASE ASC"
+            )
+            cursor?.use { c ->
+                val nameIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (c.moveToNext() && result.size < 450) {
+                    val name = if (nameIdx >= 0) c.getString(nameIdx)?.trim() ?: "" else ""
+                    val rawNum = if (numIdx >= 0) c.getString(numIdx)?.trim() ?: "" else ""
+                    if (rawNum.isEmpty()) continue
+                    val norm = rawNum.replace(Regex("[\\s\\-()]+"), "")
+                    val key = "${name.lowercase()}|$norm"
+                    if (seenNumbers.add(key)) {
+                        result.add(
+                            mapOf(
+                                "name" to (name.ifEmpty { rawNum }),
+                                "number" to rawNum
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    @SuppressLint("MissingPermission")
+    fun getCallLog(context: Context): List<Any> {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CALL_LOG
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return emptyList()
+
+        val result = mutableListOf<Any>()
+        try {
+            val projection = arrayOf(
+                CallLog.Calls.CACHED_NAME,
+                CallLog.Calls.NUMBER,
+                CallLog.Calls.TYPE,
+                CallLog.Calls.DATE,
+                CallLog.Calls.DURATION
+            )
+            val cursor = context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${CallLog.Calls.DATE} DESC"
+            )
+            cursor?.use { c ->
+                val nameIdx = c.getColumnIndex(CallLog.Calls.CACHED_NAME)
+                val numIdx = c.getColumnIndex(CallLog.Calls.NUMBER)
+                val typeIdx = c.getColumnIndex(CallLog.Calls.TYPE)
+                val dateIdx = c.getColumnIndex(CallLog.Calls.DATE)
+                val durIdx = c.getColumnIndex(CallLog.Calls.DURATION)
+
+                while (c.moveToNext() && result.size < 60) {
+                    val number = if (numIdx >= 0) c.getString(numIdx)?.trim() ?: "" else ""
+                    if (number.isEmpty()) continue
+                    val name = if (nameIdx >= 0) c.getString(nameIdx)?.trim() ?: "" else ""
+                    val typeInt = if (typeIdx >= 0) c.getInt(typeIdx) else 0
+                    val dateMs = if (dateIdx >= 0) c.getLong(dateIdx) else 0L
+                    val duration = if (durIdx >= 0) c.getLong(durIdx) else 0L
+
+                    val typeStr = when (typeInt) {
+                        CallLog.Calls.INCOMING_TYPE -> "incoming"
+                        CallLog.Calls.OUTGOING_TYPE -> "outgoing"
+                        CallLog.Calls.MISSED_TYPE -> "missed"
+                        CallLog.Calls.REJECTED_TYPE -> "rejected"
+                        else -> "other"
+                    }
+
+                    result.add(
+                        mapOf(
+                            "name" to name,
+                            "number" to number,
+                            "type" to typeStr,
+                            "ts" to (dateMs / 1000L),
+                            "duration" to duration
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    private fun getDeviceName(context: Context): String {
+        return try {
+            val custom = Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+            if (!custom.isNullOrBlank()) custom else "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        } catch (_: Exception) {
+            Build.MODEL ?: "Android Phone"
+        }
+    }
+
+    private fun getBatteryInfo(context: Context): Pair<Int, Boolean> {
+        return try {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
+            val charging =
+                status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+            Pair(pct.coerceIn(0, 100), charging)
+        } catch (_: Exception) {
+            Pair(0, false)
+        }
+    }
+
+    private fun isWifiConnected(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val active = cm.activeNetwork
+                val caps = cm.getNetworkCapabilities(active)
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                    return true
+                }
+                @Suppress("DEPRECATION")
+                for (net in cm.allNetworks) {
+                    val c = cm.getNetworkCapabilities(net)
+                    if (c?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                        c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    ) {
+                        return true
+                    }
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isBluetoothHfpConnected(context: Context): Boolean {
+        return try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bm?.adapter ?: return false
+            if (!adapter.isEnabled) return false
+
+            val canCheck = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+            if (!canCheck) return false
+
+            adapter.getProfileConnectionState(BluetoothProfile.HEADSET) ==
+                BluetoothProfile.STATE_CONNECTED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isCallAudioOnBluetooth(context: Context): Boolean {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val dev = am.communicationDevice
+                dev != null && (
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    )
+            } else {
+                @Suppress("DEPRECATION")
+                am.isBluetoothScoOn
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isBluetoothReady(context: Context): Boolean {
+        return try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bm?.adapter ?: return false
+            adapter.isEnabled
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isPairedPcBluetoothNearby(context: Context): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return true
+            }
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bm?.adapter ?: return true
+            if (!adapter.isEnabled) return true
+            val computers = adapter.bondedDevices?.filter { dev ->
+                dev.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.COMPUTER
+            } ?: emptyList()
+            if (computers.isEmpty()) return true
+            computers.any { dev ->
+                try {
+                    val m = dev.javaClass.getMethod("isConnected")
+                    (m.invoke(dev) as? Boolean) == true
+                } catch (_: Exception) {
+                    true
+                }
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getCellularInfo(context: Context): Pair<Int, String> {
+        return try {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+            var bars = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val level = tm.signalStrength?.level ?: 0
+                bars = level.coerceIn(0, 4)
+            }
+
+            var netType = ""
+            val hasPhoneState = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_PHONE_STATE
+            ) == PackageManager.PERMISSION_GRANTED
+
+            if (hasPhoneState) {
+                val dataType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    tm.dataNetworkType
+                } else {
+                    @Suppress("DEPRECATION")
+                    tm.networkType
+                }
+                netType = when (dataType) {
+                    TelephonyManager.NETWORK_TYPE_NR -> "5G"
+                    TelephonyManager.NETWORK_TYPE_LTE -> "4G"
+                    TelephonyManager.NETWORK_TYPE_UMTS,
+                    TelephonyManager.NETWORK_TYPE_HSDPA,
+                    TelephonyManager.NETWORK_TYPE_HSUPA,
+                    TelephonyManager.NETWORK_TYPE_HSPA,
+                    TelephonyManager.NETWORK_TYPE_HSPAP,
+                    TelephonyManager.NETWORK_TYPE_EVDO_0,
+                    TelephonyManager.NETWORK_TYPE_EVDO_A,
+                    TelephonyManager.NETWORK_TYPE_EVDO_B -> "3G"
+                    TelephonyManager.NETWORK_TYPE_GPRS,
+                    TelephonyManager.NETWORK_TYPE_EDGE,
+                    TelephonyManager.NETWORK_TYPE_CDMA -> "2G"
+                    else -> if (bars > 0) "4G" else ""
+                }
+            } else if (bars > 0) {
+                netType = "4G"
+            }
+
+            Pair(bars, netType)
+        } catch (_: Exception) {
+            Pair(0, "")
+        }
+    }
+
+    private fun isDndEnabled(context: Context): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isPhoneMuted(context: Context): Boolean {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            am.ringerMode != AudioManager.RINGER_MODE_NORMAL || musicVol == 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun getWallpaperBase64(context: Context): String? {
+        return try {
+            val wm = WallpaperManager.getInstance(context)
+            var srcBitmap: Bitmap? = null
+
+            // 1. Android 13/14/15 (Realme UI ഉൾപ്പെടെ) getWallpaperFile വഴി നേരിട്ട് വായിക്കുന്നു
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                for (flag in intArrayOf(WallpaperManager.FLAG_SYSTEM, WallpaperManager.FLAG_LOCK)) {
+                    try {
+                        wm.getWallpaperFile(flag)?.use { pfd ->
+                            val opts = BitmapFactory.Options().apply {
+                                inPreferredConfig = Bitmap.Config.ARGB_8888
+                            }
+                            val decoded = BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, opts)
+                            if (decoded != null && decoded.width > 1 && decoded.height > 1) {
+                                srcBitmap = decoded
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    if (srcBitmap != null) break
+                }
+            }
+
+            // 2. ഫയൽ വഴി കിട്ടിയില്ലെങ്കിൽ Drawable fallback
+            if (srcBitmap == null) {
+                val drawable = try {
+                    wm.drawable
+                } catch (_: Exception) {
+                    try {
+                        wm.fastDrawable
+                    } catch (_: Exception) {
+                        try {
+                            wm.peekDrawable()
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                }
+                if (drawable != null) {
+                    srcBitmap = if (drawable is BitmapDrawable && drawable.bitmap != null) {
+                        drawable.bitmap
+                    } else {
+                        val w = drawable.intrinsicWidth.coerceAtLeast(1).coerceAtMost(720)
+                        val h = drawable.intrinsicHeight.coerceAtLeast(1).coerceAtMost(1280)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(bmp)
+                        drawable.setBounds(0, 0, canvas.width, canvas.height)
+                        drawable.draw(canvas)
+                        bmp
+                    }
+                }
+            }
+
+            val finalSource = srcBitmap ?: return null
+
+            val maxW = 480f
+            val maxH = 960f
+            val scale = minOf(
+                maxW / finalSource.width.coerceAtLeast(1),
+                maxH / finalSource.height.coerceAtLeast(1),
+                1.0f
+            )
+            val targetW = (finalSource.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (finalSource.height * scale).toInt().coerceAtLeast(1)
+            val resized = if (scale < 0.99f) {
+                Bitmap.createScaledBitmap(finalSource, targetW, targetH, true)
+            } else {
+                finalSource
+            }
+
+            val baos = ByteArrayOutputStream()
+            resized.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+            Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun executeControl(
+        context: Context,
+        command: String,
+        args: Map<String, Any?>
+    ): Map<String, Any> {
+        return when (command) {
+            "set_dnd" -> setDnd(context, args["enabled"] == true)
+            "set_mute" -> setMute(context, args["muted"] == true)
+            "ring_phone" -> ringPhone(context, args["ring"] == true)
+            "place_call" -> {
+                PhoneCallMonitor.markLaptopDialRequested()
+                placeCall(context, (args["number"] as? String) ?: "")
+            }
+            "end_call" -> endCall(context)
+            "answer_on_pc" -> PhoneCallMonitor.onAnswerOnPcTriggered(context)
+            "decline_call" -> endCall(context)
+            "transfer_audio" -> transferCallAudio(context, args["to_pc"] == true)
+            "set_call_audio_route" -> PhoneCallMonitor.setAudioOnPc(context, args["to_pc"] == true)
+            "set_call_mute" -> PhoneCallMonitor.setCallMute(context, args["muted"] == true)
+            else -> mapOf("ok" to false, "message" to "Unknown control command: $command")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun acceptRingingCall(context: Context): Map<String, Any> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return mapOf("ok" to false, "message" to "Accepting call remotely requires Android 8+")
+        }
+        return try {
+            val hasPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ANSWER_PHONE_CALLS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) {
+                return mapOf("ok" to false, "message" to "Grant Phone permission to answer calls")
+            }
+            val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            @Suppress("DEPRECATION")
+            tm.acceptRingingCall()
+            mapOf("ok" to true, "message" to "Call answered")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "Answer call failed: ${e.message}")
+        }
+    }
+
+    fun setCallAudioRoute(context: Context, toPc: Boolean): Map<String, Any> {
+        return transferCallAudio(context, toPc)
+    }
+
+    fun setCallMute(context: Context, muted: Boolean): Map<String, Any> {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.isMicrophoneMute = muted
+            mapOf("ok" to true, "message" to if (muted) "Microphone muted" else "Microphone unmuted")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "Mute toggle failed: ${e.message}")
+        }
+    }
+
+    private fun transferCallAudio(context: Context, toPc: Boolean): Map<String, Any> {
+        return if (toPc) {
+            val routed = routeCallToBluetoothIfAvailable(context)
+            if (routed) {
+                mapOf("ok" to true, "message" to "Call audio & mic routed to PC Bluetooth")
+            } else {
+                mapOf(
+                    "ok" to false,
+                    "message" to "No PC Bluetooth Hands-Free found. Enable 'Phone calls' for PC in Bluetooth settings."
+                )
+            }
+        } else {
+            clearBluetoothCallRoute(context)
+            mapOf("ok" to true, "message" to "Call audio & mic returned to phone")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getBondedComputerNames(context: Context): List<String> {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return emptyList()
+            }
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bm?.adapter ?: return emptyList()
+            if (!adapter.isEnabled) return emptyList()
+            adapter.bondedDevices?.filter { dev ->
+                dev.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.COMPUTER
+            }?.mapNotNull { it.name?.trim()?.lowercase() }?.filter { it.isNotEmpty() } ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun routeCallToBluetoothIfAvailable(context: Context): Boolean {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val pcNames = getBondedComputerNames(context)
+                val candidates = am.availableCommunicationDevices.filter {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+                // Prefer bonded Windows PC Bluetooth SCO device if multiple BT devices are connected
+                val pcDev = if (pcNames.isNotEmpty()) {
+                    candidates.firstOrNull { dev ->
+                        val pName = (dev.productName?.toString() ?: "").lowercase()
+                        pcNames.any { pc -> pName.contains(pc) || pc.contains(pName) }
+                    }
+                } else {
+                    null
+                }
+                val btDev = pcDev ?: candidates.firstOrNull()
+                if (btDev != null) {
+                    val ok = am.setCommunicationDevice(btDev)
+                    if (ok) {
+                        return true
+                    }
+                }
+                @Suppress("DEPRECATION")
+                if (isBluetoothHfpConnected(context)) {
+                    try {
+                        am.startBluetoothSco()
+                        am.isBluetoothScoOn = true
+                        return true
+                    } catch (_: Exception) {
+                    }
+                }
+                false
+            } else {
+                @Suppress("DEPRECATION")
+                if (am.isBluetoothScoAvailableOffCall || isBluetoothHfpConnected(context)) {
+                    am.startBluetoothSco()
+                    am.isBluetoothScoOn = true
+                    return true
+                }
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun clearBluetoothCallRoute(context: Context) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val earpiece = am.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                }
+                if (earpiece != null) {
+                    am.setCommunicationDevice(earpiece)
+                } else {
+                    am.clearCommunicationDevice()
+                }
+            }
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn = false
+            @Suppress("DEPRECATION")
+            am.stopBluetoothSco()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun setDnd(context: Context, enabled: Boolean): Map<String, Any> {
+        if (!AppPowerState.isBgPrefEnabled(context, "bg_dnd_control")) {
+            return mapOf("ok" to false, "message" to "DND control is OFF in Phone Settings")
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return mapOf("ok" to false, "message" to "DND requires Android 6+")
+        }
+        return try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (!nm.isNotificationPolicyAccessGranted) {
+                try {
+                    val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                } catch (_: Exception) {
+                }
+                return mapOf("ok" to false, "message" to "Enable Do Not Disturb access for All Connect in Phone Settings")
+            }
+            nm.setInterruptionFilter(
+                if (enabled) {
+                    NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                } else {
+                    NotificationManager.INTERRUPTION_FILTER_ALL
+                }
+            )
+            mapOf("ok" to true, "message" to if (enabled) "DND ON" else "DND OFF")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "DND error: ${e.message}")
+        }
+    }
+
+    private fun setMute(context: Context, muted: Boolean): Map<String, Any> {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (muted) {
+                val currentMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (currentMusic > 0) savedMusicVolume = currentMusic
+                val currentRing = am.getStreamVolume(AudioManager.STREAM_RING)
+                if (currentRing > 0) savedRingVolume = currentRing
+
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+                try {
+                    am.setStreamVolume(AudioManager.STREAM_RING, 0, 0)
+                } catch (_: SecurityException) {
+                }
+                try {
+                    am.ringerMode = AudioManager.RINGER_MODE_SILENT
+                } catch (_: SecurityException) {
+                    try {
+                        am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                    } catch (_: SecurityException) {
+                    }
+                }
+                mapOf("ok" to true, "message" to "Phone muted")
+            } else {
+                try {
+                    am.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                } catch (_: SecurityException) {
+                }
+                val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val restoreMusic = if (savedMusicVolume > 0) savedMusicVolume else (maxMusic / 2).coerceAtLeast(1)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, restoreMusic.coerceAtMost(maxMusic), 0)
+
+                val maxRing = am.getStreamMaxVolume(AudioManager.STREAM_RING)
+                val restoreRing = if (savedRingVolume > 0) savedRingVolume else (maxRing * 2 / 3).coerceAtLeast(1)
+                try {
+                    am.setStreamVolume(AudioManager.STREAM_RING, restoreRing.coerceAtMost(maxRing), 0)
+                } catch (_: SecurityException) {
+                }
+                mapOf("ok" to true, "message" to "Phone unmuted")
+            }
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "Mute error: ${e.message}")
+        }
+    }
+
+    private fun ringPhone(context: Context, ring: Boolean): Map<String, Any> {
+        if (!ring) {
+            stopRingInternal(context)
+            return mapOf("ok" to true, "message" to "Stopped ringing")
+        }
+
+        synchronized(ringLock) {
+            stopRingInternal(context)
+            lastContext = context.applicationContext
+            try {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                savedAlarmVolume = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                val maxAlarm = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                am.setStreamVolume(AudioManager.STREAM_ALARM, maxAlarm, 0)
+
+                val candidateUris = listOfNotNull(
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                )
+
+                var startedPlayer = false
+                for (uri in candidateUris) {
+                    try {
+                        val player = MediaPlayer().apply {
+                            setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_ALARM)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                    .build()
+                            )
+                            setDataSource(context, uri)
+                            isLooping = true
+                            prepare()
+                            start()
+                        }
+                        ringPlayer = player
+                        startedPlayer = true
+                        break
+                    } catch (_: Exception) {
+                    }
+                }
+
+                isRingingNow = true
+
+                if (!startedPlayer) {
+                    try {
+                        toneGenerator = ToneGenerator(AudioManager.STREAM_ALARM, 100)
+                        mainHandler.removeCallbacks(toneLoopRunnable)
+                        mainHandler.post(toneLoopRunnable)
+                    } catch (_: Exception) {
+                    }
+                }
+
+                startVibration(context)
+
+                mainHandler.removeCallbacks(autoStopRingRunnable)
+                mainHandler.postDelayed(autoStopRingRunnable, 45_000L)
+
+                return mapOf("ok" to true, "message" to "Phone is ringing at full volume")
+            } catch (e: Exception) {
+                isRingingNow = false
+                return mapOf("ok" to false, "message" to "Ring failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun stopRingInternal(context: Context?) {
+        synchronized(ringLock) {
+            isRingingNow = false
+            mainHandler.removeCallbacks(autoStopRingRunnable)
+            mainHandler.removeCallbacks(toneLoopRunnable)
+            try {
+                ringPlayer?.let { p ->
+                    if (p.isPlaying) p.stop()
+                    p.release()
+                }
+            } catch (_: Exception) {
+            }
+            ringPlayer = null
+
+            try {
+                toneGenerator?.stopTone()
+                toneGenerator?.release()
+            } catch (_: Exception) {
+            }
+            toneGenerator = null
+
+            if (context != null) {
+                stopVibration(context)
+                if (savedAlarmVolume >= 0) {
+                    try {
+                        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        am.setStreamVolume(AudioManager.STREAM_ALARM, savedAlarmVolume, 0)
+                    } catch (_: Exception) {
+                    }
+                    savedAlarmVolume = -1
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startVibration(context: Context) {
+        try {
+            val pattern = longArrayOf(0, 600, 400, 600, 400)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator.vibrate(VibrationEffect.createWaveform(pattern, 0))
+            } else {
+                @Suppress("DEPRECATION")
+                val v = context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    v.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.vibrate(pattern, 0)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopVibration(context: Context) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator.cancel()
+            } else {
+                @Suppress("DEPRECATION")
+                val v = context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                v.cancel()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun placeCall(context: Context, number: String): Map<String, Any> {
+        val clean = number.trim()
+        if (clean.isEmpty()) {
+            return mapOf("ok" to false, "message" to "Empty phone number")
+        }
+        return try {
+            val hasCallPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CALL_PHONE
+            ) == PackageManager.PERMISSION_GRANTED
+
+            val uri = Uri.fromParts("tel", clean, null)
+
+            if (hasCallPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                    tm.placeCall(uri, Bundle())
+                    mainHandler.postDelayed({ routeCallToBluetoothIfAvailable(context) }, 1200L)
+                    return mapOf("ok" to true, "message" to "Calling $clean...")
+                } catch (_: Exception) {
+                }
+            }
+
+            val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
+            val intent = Intent(action, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            mainHandler.postDelayed({ routeCallToBluetoothIfAvailable(context) }, 1200L)
+            mapOf("ok" to true, "message" to "Calling $clean...")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "Call failed: ${e.message}")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun endCall(context: Context): Map<String, Any> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return mapOf("ok" to false, "message" to "End call requires Android 9+")
+        }
+        return try {
+            val hasPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ANSWER_PHONE_CALLS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) {
+                return mapOf("ok" to false, "message" to "Grant Phone permission to end calls")
+            }
+            val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            @Suppress("DEPRECATION")
+            val ok = tm.endCall()
+            mapOf("ok" to ok, "message" to if (ok) "Call ended" else "No active call")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "End call failed: ${e.message}")
+        }
+    }
+}

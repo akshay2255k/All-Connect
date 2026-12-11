@@ -1,0 +1,50 @@
+{
+    "phone-236b6815a99b": {
+        "device_id": "phone-236b6815a99b",
+        "device_name": "Appu Android",
+        "public_key": "HUfa+AbXz31By1bRViIAZlcrPrBNACqgYy8jSWgXLQ8=",
+        "fingerprint": "F29E:9AE4:90D8:3E85",
+        "shared_key": "MJAzw1+/ukrizfQSn52sadXOlspp4GiNbQ3MJh/95Qw=",
+        "paired_at": 1795893377
+    },
+    "phone-1fd45ed414b5": {
+        "device_id": "phone-1fd45ed414b5",
+        "device_name": "Appu Android",
+        "public_key": "it51TjsbZQ9sqw+CTNdtm4GTmYndCgbnblsly4IL2Dk=",
+        "fingerprint": "FBCE:8887:5A89:DD71",
+        "shared_key": "to6JJhDgmbQnHmrerAkB+ANN7omlUuwgdIXUFzsPlnI=",
+        "paired_at": 1795894477
+    },
+    "phone-3b8b0900d7bd": {
+        "device_id": "phone-3b8b0900d7bd",
+        "device_name": "Appu Android",
+        "public_key": "4xb1Eet9Bri7BcHTQNhZqswpVz6Vc4he45vRJWlj0TQ=",
+        "fingerprint": "89C9:350E:2204:00C3",
+        "shared_key": "cSfDg21DbQrpnjLDeTdvGNm68ahTiNdNLWWTe1/toNA=",
+        "paired_at": 1795960826
+    },
+    "phone-83b9e9926494": {
+        "device_id": "phone-83b9e9926494",
+        "device_name": "Appu Android",
+        "public_key": "rl1m4E81iveNctewHMGD79QJv9nxt3I2V7hOQTdSizw=",
+        "fingerprint": "E2A2:12B4:75BE:DA49",
+        "shared_key": "ChKB8QlyRTS4my/J8o1Q+Z9I+VotmdDNm1pi6sRI+fA=",
+        "paired_at": 1796053947
+    },
+    "phone-95c29e13b288": {
+        "device_id": "phone-95c29e13b288",
+        "device_name": "Appu Android",
+        "public_key": "eK0V/eGbE4roPpY2g49+awk3RnPFdcX34Tnf1fZBAFw=",
+        "fingerprint": "69CA:CAAF:B5B5:947C",
+        "shared_key": "b1YvabvJHEeNxmEqLkRvJ1apHBjlNoJOE0S3tTx7iXg=",
+        "paired_at": 1796131786
+    },
+    "phone-37ee21a3d250": {
+        "device_id": "phone-37ee21a3d250",
+        "device_name": "Appu Android",
+        "public_key": "Buhcpb+7P3UA2mu/ADz6oEjhX+vUM/1U4ooJYmG0EWo=",
+        "fingerprint": "F8CD:CFD4:7AF2:D945",
+        "shared_key": "dqWeVmtZEORYQBLmiAmfzKfK8LhvGhQfLIJgJ5llaFI=",
+        "paired_at": 1796911030
+    }
+}
