@@ -29,8 +29,10 @@ from typing import Any, Optional
 
 import psutil
 
+from app_paths import get_data_dir
 
-BASE_DIR = Path(__file__).parent
+
+BASE_DIR = get_data_dir()
 VLC_CONFIG_FILE = BASE_DIR / "vlc_cinema_config.json"
 
 DEFAULT_VLC_HTTP_PORT = 8089

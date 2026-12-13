@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class SocialLinksRow extends StatelessWidget {
   final ConnectionService connection;
@@ -180,31 +181,16 @@ class AboutScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0B101B),
-        elevation: 0,
-        title: const Text(
-          'About All Connect',
-          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-        ),
-      ),
+    final p = MobileGlassPalette.of(context);
+    return LiquidGlassScaffold(
+      appBar: const LiquidGlassAppBar(title: 'About All Connect'),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
         children: [
-          Container(
+          LiquidGlassCard(
             padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [Color(0xFF132238), Color(0xFF0F172A)],
-              ),
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(
-                color: const Color(0xFF00D2B8).withValues(alpha: 0.35),
-              ),
-            ),
+            borderRadius: 20,
+            borderOverride: p.primary.withValues(alpha: 0.4),
             child: Row(
               children: [
                 ClipRRect(
@@ -217,7 +203,7 @@ class AboutScreen extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 14),
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -226,22 +212,22 @@ class AboutScreen extends StatelessWidget {
                         style: TextStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.w800,
-                          color: Colors.white,
+                          color: p.textPrimary,
                         ),
                       ),
-                      SizedBox(height: 3),
+                      const SizedBox(height: 3),
                       Text(
                         'Seamless Encrypted Phone ↔ Windows PC Ecosystem',
                         style: TextStyle(
                           fontSize: 12.5,
-                          color: Color(0xFF00D2B8),
+                          color: p.primary,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      SizedBox(height: 3),
+                      const SizedBox(height: 3),
                       Text(
                         'Version 1.0.0',
-                        style: TextStyle(fontSize: 11.5, color: Colors.white54),
+                        style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                       ),
                     ],
                   ),
@@ -335,13 +321,13 @@ class AboutScreen extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 26),
-          const Center(
+          Center(
             child: Text(
               'Developed by Across',
               style: TextStyle(
                 fontSize: 13.5,
                 fontWeight: FontWeight.w700,
-                color: Colors.white70,
+                color: p.textPrimary,
                 letterSpacing: 0.4,
               ),
             ),
@@ -367,26 +353,23 @@ class _SectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final p = MobileGlassPalette.of(context);
+    return LiquidGlassCard(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF131B2E),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
-      ),
+      borderRadius: 18,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(icon, color: const Color(0xFF00D2B8), size: 19),
+              Icon(icon, color: p.primary, size: 19),
               const SizedBox(width: 9),
               Text(
                 title,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w700,
-                  color: Colors.white,
+                  color: p.textPrimary,
                 ),
               ),
             ],
@@ -407,6 +390,7 @@ class _BulletLine extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Column(
@@ -414,10 +398,10 @@ class _BulletLine extends StatelessWidget {
         children: [
           Text(
             '• $heading',
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w700,
-              color: Colors.white,
+              color: p.textPrimary,
             ),
           ),
           const SizedBox(height: 2),
@@ -425,9 +409,9 @@ class _BulletLine extends StatelessWidget {
             padding: const EdgeInsets.only(left: 11),
             child: Text(
               body,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 12,
-                color: Colors.white60,
+                color: p.textSecondary,
                 height: 1.38,
               ),
             ),

@@ -32,7 +32,7 @@ def _format_speed(speed_mbs: float) -> str:
 
 
 class TransferPopupManager:
-    """Windows-ൽ താഴെ വലതുവശത്ത് വരുന്ന 2-വേ ഫയൽ ട്രാൻസ്ഫർ പോപ്പ്-അപ്പ് (Live Time + Channel + Mbps)."""
+    """Windows- 2- - (Live Time + Channel + Mbps)."""
 
     def __init__(self) -> None:
         self._queue: queue.Queue[dict] = queue.Queue()

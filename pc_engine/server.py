@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
+from app_paths import get_data_dir, get_engine_dir, get_programdata_dir, is_frozen
 from bt_audio import BluetoothAudioBridge, CallAudioBridge, get_pc_bluetooth_info
 from config import SettingsManager
 from controls import (
@@ -75,7 +76,7 @@ from usb_bridge import USB_TUNNEL_PORT, UsbBridgeManager
 from vcam_manager import VCamManager
 from vlc_cinema import VlcCinemaManager
 
-BASE_DIR = Path(__file__).parent
+BASE_DIR = get_data_dir()
 QR_IMAGE_PATH = BASE_DIR / "pairing_qr.png"
 LOG_FILE_PATH = BASE_DIR / "server.log"
 MAX_CLIPBOARD_CHARS = 200_000
@@ -83,7 +84,7 @@ DEFAULT_IPC_PORT = 8767
 
 
 def _setup_silent_logging() -> None:
-    """pythonw.exe വഴി ബാക്ക്ഗ്രൗണ്ടിൽ ഓടുമ്പോൾ ലോഗുകൾ server.log-ലേക്ക് സേവ് ചെയ്യുന്നു."""
+    """Redirect stdout/stderr to server.log when running headless via pythonw.exe."""
     if sys.stdout is None or sys.stderr is None:
         try:
             log_fh = open(LOG_FILE_PATH, "w", encoding="utf-8", buffering=1)
@@ -91,13 +92,21 @@ def _setup_silent_logging() -> None:
             sys.stderr = log_fh
         except OSError:
             pass
+    else:
+        try:
+            if hasattr(sys.stdout, "reconfigure"):
+                sys.stdout.reconfigure(line_buffering=True)
+            if hasattr(sys.stderr, "reconfigure"):
+                sys.stderr.reconfigure(line_buffering=True)
+        except Exception:
+            pass
 
 
 _URL_RE = re.compile(r"(https?://[^\s<>\"']+)", re.IGNORECASE)
 
 
 def _extract_and_prepare_url(raw_text: str, position_sec: int = 0) -> str | None:
-    """ഷെയർ ചെയ്ത ടെക്സ്റ്റിൽ നിന്ന് URL വേർതിരിച്ച് YouTube ടൈംസ്റ്റാമ്പ് പിന്തുണയോടെ തയ്യാറാക്കുന്നു."""
+    """ URL YouTube ."""
     text = (raw_text or "").strip()
     if not text:
         return None
@@ -180,12 +189,16 @@ class AllConnectServer:
         self._universal_input_task: asyncio.Task | None = None
         self._vcam_task: asyncio.Task | None = None
         self._vlc_cinema_task: asyncio.Task | None = None
+        self._bt_reconnect_task: asyncio.Task | None = None
         self._proximity_lock_task: asyncio.Task | None = None
         self._prox_samples: deque[bool] = deque(maxlen=6)
         self._prox_far_since: float | None = None
         self._prox_cooldown_until: float = 0.0
         self._prox_strict_ble_only: bool = False
         self._pc_bt_mac, self._pc_bt_name = get_pc_bluetooth_info()
+        self._last_qr_session: dict | None = None
+        self._last_qr_png_b64: str = ""
+        self._last_qr_expires_at: float = 0.0
         self._ipc_server: asyncio.AbstractServer | None = None
         self._pending_phone_requests: dict[str, asyncio.Future] = {}
         self._phone_high_battery_alerted: bool = False
@@ -215,13 +228,15 @@ class AllConnectServer:
         self._pc_screen_states: dict[str, dict] = {}
 
         self.phone_state: dict = {
-            "phone_name": "Appu Android",
+            "phone_name": "Android Phone",
             "battery_percent": 0,
             "is_charging": False,
             "wifi_connected": False,
             "bluetooth_connected": False,
             "bt_call_audio_ready": False,
-            "bt_pc_in_range": True,
+            "bt_pc_in_range": False,
+            "phone_bt_mac": "",
+            "phone_bt_name": "",
             "network_bars": 0,
             "network_type": "",
             "dnd_enabled": False,
@@ -232,9 +247,58 @@ class AllConnectServer:
             "vcam_active": False,
             "wallpaper_b64": "",
         }
+        self._bt_state_path = BASE_DIR / "bt_paired_state.json"
+        self._bt_onboarding_verified: bool = False
+        self._load_bt_paired_state()
         self.phone_contacts: list[dict] = []
         self.phone_call_log: list[dict] = []
         self.active_call: dict = self._default_active_call()
+
+    def _load_bt_paired_state(self) -> None:
+        if not self.security.paired_devices:
+            self._bt_onboarding_verified = False
+            return
+        try:
+            if self._bt_state_path.is_file():
+                data = json.loads(self._bt_state_path.read_text(encoding="utf-8"))
+                mac = str(data.get("paired_phone_bt_mac", "") or "").strip().upper()
+                name = str(data.get("paired_phone_bt_name", "") or "").strip()
+                self._bt_onboarding_verified = bool(data.get("bt_onboarding_verified", False))
+                if mac or name:
+                    self.phone_state["phone_bt_mac"] = mac
+                    self.phone_state["phone_bt_name"] = name
+                    self.bt_audio.set_paired_phone_bt(mac=mac, name=name)
+        except Exception:
+            pass
+
+    def _save_bt_paired_state(self) -> None:
+        try:
+            payload = {
+                "paired_phone_bt_mac": str(self.phone_state.get("phone_bt_mac", "") or ""),
+                "paired_phone_bt_name": str(self.phone_state.get("phone_bt_name", "") or ""),
+                "bt_onboarding_verified": bool(self._bt_onboarding_verified),
+            }
+            self._bt_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    async def _bt_auto_reconnect_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(20.0)
+                if not self.security.paired_devices:
+                    continue
+                if self.active_call.get("state") in ("ringing", "active"):
+                    continue
+                if self.bt_audio.is_active:
+                    continue
+                if self.phone_state.get("bt_call_audio_ready"):
+                    continue
+                await self.bt_audio.try_reconnect_profile()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
 
     def _default_active_call(self) -> dict:
         return {
@@ -283,10 +347,17 @@ class AllConnectServer:
 
     def _run_elevated_setup(self, args_str: str) -> bool:
         try:
-            setup_script = str(BASE_DIR / "setup_unlock_admin.py")
-            params = f'"{setup_script}" {args_str}'
+            if is_frozen():
+                exe = str(Path(sys.executable).resolve())
+                params = f"--mode unlock-setup {args_str}".strip()
+                workdir = str(get_engine_dir())
+            else:
+                exe = sys.executable
+                setup_script = str((Path(__file__).resolve().parent / "setup_unlock_admin.py"))
+                params = f'"{setup_script}" {args_str}'
+                workdir = str(get_engine_dir())
             rc = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", sys.executable, params, str(BASE_DIR), 1
+                None, "runas", exe, params, workdir, 1
             )
             return int(rc) > 32
         except Exception:
@@ -350,7 +421,7 @@ class AllConnectServer:
 
         vault_ready = False
         try:
-            vault_ready = (Path(r"C:\ProgramData\AllConnect\unlock\unlock_vault.bin")).exists()
+            vault_ready = (get_programdata_dir() / "unlock" / "unlock_vault.bin").exists()
         except OSError:
             pass
 
@@ -434,15 +505,29 @@ class AllConnectServer:
     def generate_pairing_qr(self, host_ip: str | None = None) -> dict:
         ip_to_use = host_ip or get_local_ip()
         session = self.security.create_pairing_session(host_ip=ip_to_use, port=self.port)
-        if self.global_tunnel.wss_url:
-            session["global_ws_url"] = self.global_tunnel.wss_url
-        if self.firebase_sync.db_url:
-            session["firebase_db_url"] = self.firebase_sync.db_url
-        qr_img = qrcode.make(json.dumps(session, ensure_ascii=False))
+        session["local_ip"] = ip_to_use
+        global_url = getattr(getattr(self, "global_tunnel", None), "wss_url", "")
+        if global_url:
+            session["global_ws_url"] = global_url
+            session["global_url"] = global_url
+        fb_url = getattr(getattr(self, "firebase_sync", None), "db_url", "")
+        if fb_url:
+            session["firebase_db_url"] = fb_url
+        if getattr(self, "_pc_bt_mac", ""):
+            session["pc_bt_mac"] = self._pc_bt_mac
+        if getattr(self, "_pc_bt_name", ""):
+            session["pc_bt_name"] = self._pc_bt_name
+        expires_at = int(time.time() + 60)
+        session["expires_at"] = expires_at
+        payload_json = json.dumps(session, ensure_ascii=False)
+        qr_img = qrcode.make(payload_json)
 
         buf = io.BytesIO()
         qr_img.save(buf, format="PNG")
         png_bytes = buf.getvalue()
+        self._last_qr_session = session
+        self._last_qr_png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        self._last_qr_expires_at = float(expires_at)
 
         try:
             QR_IMAGE_PATH.write_bytes(png_bytes)
@@ -453,6 +538,29 @@ class AllConnectServer:
             self.last_qr_path = fallback
 
         return session
+
+    @staticmethod
+    def _detect_windows_account() -> tuple[str, str, str]:
+        """Returns (full_display, domain, username) for the current Windows user."""
+        dom = os.environ.get("USERDOMAIN", ".") or "."
+        user = os.environ.get("USERNAME", "")
+        full = f"{dom}\\{user}" if user else ""
+        try:
+            import subprocess
+
+            kw: dict = {"capture_output": True, "text": True, "timeout": 4}
+            if sys.platform == "win32":
+                kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+            res = subprocess.run(["whoami"], **kw)
+            out = (res.stdout or "").strip()
+            if out and "\\" in out:
+                d_part, u_part = out.split("\\", 1)
+                return out, d_part.strip(), u_part.strip()
+            if out:
+                return out, dom, out
+        except Exception:
+            pass
+        return full, dom, user
 
     async def _send_encrypted(
         self,
@@ -1288,9 +1396,14 @@ class AllConnectServer:
                         call_copy["output_device"] = self.call_audio.output_device
                     if self.call_audio.input_device:
                         call_copy["input_device"] = self.call_audio.input_device
+                bt_conn = bool(
+                    self.phone_state.get("bt_call_audio_ready")
+                    or self.phone_state.get("bt_pc_in_range")
+                )
                 resp = {
                     "ok": True,
                     "pc_name": self.security.identity.get("device_name", "PC"),
+                    "has_paired_devices": bool(self.security.paired_devices),
                     "connected_devices": list(self.connected_clients.keys()),
                     "connection_mode": self._current_connection_mode(),
                     "local_ip": get_local_ip(),
@@ -1304,6 +1417,12 @@ class AllConnectServer:
                     "vcam_status": self.vcam.status(),
                     "vlc_cinema": self.vlc_cinema.status_summary(),
                     "unlock_status": self._get_unlock_status_summary(),
+                    "bt_connected": bt_conn,
+                    "pc_bt_mac": self._pc_bt_mac,
+                    "pc_bt_name": self._pc_bt_name,
+                    "phone_bt_mac": str(self.phone_state.get("phone_bt_mac", "") or ""),
+                    "phone_bt_name": str(self.phone_state.get("phone_bt_name", "") or ""),
+                    "bt_onboarding_verified": bool(self._bt_onboarding_verified),
                 }
             elif action == "cancel_proximity_lock":
                 self._prox_cooldown_until = time.monotonic() + 30.0
@@ -1511,6 +1630,275 @@ class AllConnectServer:
                     "local_ip": session.get("ip", ""),
                     "port": session.get("port", self.port),
                 }
+            elif action == "unpair_phone":
+                try:
+                    # 1. Best-effort notify connected phones before closing sockets
+                    await self._forward_to_phone({"action": "unpaired"})
+                    await asyncio.sleep(0.08)
+                except Exception:
+                    pass
+                for dev_id, ws in list(self.connected_clients.items()):
+                    try:
+                        await ws.close(code=4000, reason="Unpaired by PC")
+                    except Exception:
+                        pass
+                self.connected_clients.clear()
+                self.client_modes.clear()
+                self.last_seen.clear()
+                self.security.paired_devices.clear()
+                self.security._active_pairing_tokens.clear()
+                self.security.active_pairing = None
+                self.security._save_paired_devices()
+                self._last_qr_session = None
+                self._last_qr_png_b64 = ""
+                self._last_qr_expires_at = 0.0
+                self.phone_state["phone_name"] = "Android Phone"
+                self.phone_state["bluetooth_connected"] = False
+                self.phone_state["bt_call_audio_ready"] = False
+                self.phone_state["bt_pc_in_range"] = False
+                self.phone_state["phone_bt_mac"] = ""
+                self.phone_state["phone_bt_name"] = ""
+                self._bt_onboarding_verified = False
+                self.active_call = {
+                    "state": "idle",
+                    "name": "",
+                    "number": "",
+                    "audio_on_pc": False,
+                    "muted": False,
+                    "output_device": "",
+                    "input_device": "",
+                    "started_ts": 0,
+                    "ignored": False,
+                }
+                try:
+                    self.bt_audio.set_paired_phone_bt(mac="", name="")
+                    self.bt_audio.stop_call_audio_bridge()
+                except Exception:
+                    pass
+                for p in (
+                    BASE_DIR / "unlock_enrollment_staging.json",
+                    Path(r"C:\ProgramData\AllConnect\unlock\unlock_devices.json"),
+                    self._bt_state_path,
+                ):
+                    try:
+                        if p.is_file():
+                            p.unlink()
+                    except Exception:
+                        pass
+                print("[UNPAIR] Phone unpaired and pairing data cleared.")
+                resp = {"ok": True, "message": "Phone unpaired and pairing data cleared."}
+            elif action == "trigger_bt_connect":
+                sent = await self._forward_to_phone(
+                    {
+                        "action": "trigger_bt_connect",
+                        "pc_bt_mac": self._pc_bt_mac,
+                        "pc_bt_name": self._pc_bt_name,
+                    }
+                )
+                asyncio.create_task(self.bt_audio.try_reconnect_profile())
+                resp = {
+                    "ok": sent,
+                    "message": "Bluetooth connect triggered" if sent else "Phone offline",
+                }
+            elif action == "mark_bt_onboarding_verified":
+                self._bt_onboarding_verified = True
+                self._save_bt_paired_state()
+                resp = {"ok": True}
+            elif action == "get_pairing_qr_session":
+                try:
+                    now_ts = time.time()
+                    force_refresh = bool(req.get("force_refresh", False))
+                    if (
+                        force_refresh
+                        or self._last_qr_session is None
+                        or not self._last_qr_png_b64
+                        or now_ts >= self._last_qr_expires_at
+                    ):
+                        await asyncio.to_thread(self.generate_pairing_qr)
+                    sess = self._last_qr_session or {}
+                    remaining_sec = max(1, int(self._last_qr_expires_at - time.time()))
+                    resp = {
+                        "ok": True,
+                        "qr_payload": json.dumps(sess, ensure_ascii=False),
+                        "qr_png_b64": self._last_qr_png_b64,
+                        "expires_at": int(self._last_qr_expires_at),
+                        "remaining_seconds": remaining_sec,
+                        "ttl_seconds": 60,
+                        "local_ip": sess.get("ip", get_local_ip()),
+                        "port": sess.get("port", self.port),
+                        "global_url": sess.get("global_ws_url", ""),
+                    }
+                except Exception as exc:
+                    resp = {
+                        "ok": False,
+                        "error": f"QR generation failed: {exc}",
+                    }
+            elif action == "get_system_setup_status":
+                import system_setup
+
+                st = await asyncio.to_thread(system_setup.get_system_setup_status)
+                resp = st
+            elif action == "run_system_setup":
+                if sys.platform != "win32":
+                    resp = {"ok": False, "message": "Windows only"}
+                else:
+                    if is_frozen():
+                        exe = str(Path(sys.executable).resolve())
+                        params = "--mode system-setup --apply-all"
+                        workdir = str(get_engine_dir())
+                    else:
+                        exe = str(sys.executable)
+                        setup_script = get_engine_dir() / "system_setup.py"
+                        params = f'"{setup_script}" --apply-all'
+                        workdir = str(get_engine_dir())
+                    rc = ctypes.windll.shell32.ShellExecuteW(
+                        None,
+                        "runas",
+                        exe,
+                        params,
+                        workdir,
+                        0,
+                    )
+                    ok_uac = int(rc) > 32
+                    resp = {
+                        "ok": ok_uac,
+                        "message": "Elevated System Setup launched. Approve the UAC prompt to finish."
+                        if ok_uac
+                        else "UAC elevation was cancelled or failed.",
+                    }
+            elif action == "get_unlock_setup_status":
+                import system_setup
+
+                st = await asyncio.to_thread(system_setup.get_system_setup_status)
+                full_acc, dom, uname = self._detect_windows_account()
+                phone_enrolled = bool(self.phone_state.get("unlock_enrolled", False))
+                devices_file = get_programdata_dir() / "unlock" / "unlock_devices.json"
+                try:
+                    if devices_file.is_file():
+                        d_json = json.loads(devices_file.read_text(encoding="utf-8"))
+                        if isinstance(d_json.get("devices"), dict) and d_json["devices"]:
+                            phone_enrolled = True
+                except Exception:
+                    pass
+                if not phone_enrolled and (BASE_DIR / "unlock_enrollment_staging.json").is_file():
+                    phone_enrolled = True
+                resp = {
+                    "ok": True,
+                    "detected_username": full_acc,
+                    "detected_domain": dom,
+                    "detected_short_user": uname,
+                    "credentials_saved": bool(st.get("unlock_credentials_saved", False)),
+                    "unlock_service_running": bool(st.get("unlock_service", False)),
+                    "credential_provider_ready": bool(st.get("credential_provider", False)),
+                    "windows_hello_ready": bool(st.get("windows_hello_ready", True)),
+                    "phone_enrolled": phone_enrolled,
+                }
+            elif action == "save_unlock_credentials":
+                import setup_unlock_admin
+                from unlock_service import UNLOCK_VAULT_DIR, dpapi_protect_machine
+
+                raw_user = str(req.get("username", "")).strip()
+                password = str(req.get("password", ""))
+                _, def_dom, def_user = self._detect_windows_account()
+                if not raw_user:
+                    dom, uname = def_dom, def_user
+                elif "\\" in raw_user:
+                    dom, uname = [p.strip() for p in raw_user.split("\\", 1)]
+                else:
+                    dom, uname = ".", raw_user
+
+                if not uname or not password:
+                    resp = {"ok": False, "message": "Username and Windows password are required."}
+                else:
+                    valid = await asyncio.to_thread(
+                        setup_unlock_admin.verify_windows_credentials,
+                        dom,
+                        uname,
+                        password,
+                    )
+                    if not valid and dom != ".":
+                        valid = await asyncio.to_thread(
+                            setup_unlock_admin.verify_windows_credentials,
+                            ".",
+                            uname,
+                            password,
+                        )
+                        if valid:
+                            dom = "."
+                    if not valid:
+                        resp = {
+                            "ok": False,
+                            "message": "Windows password verification failed. Enter your Windows login password (not 4-digit PIN).",
+                        }
+                    else:
+                        if setup_unlock_admin.is_admin():
+                            await asyncio.to_thread(
+                                setup_unlock_admin.save_credentials_to_vault,
+                                dom,
+                                uname,
+                                password,
+                            )
+                            await asyncio.to_thread(setup_unlock_admin.save_config, True)
+                            self.settings.set_feature("remote_pc_unlock", True)
+                            resp = {
+                                "ok": True,
+                                "message": "Credentials encrypted with Windows DPAPI — Ready for Fingerprint Unlock.",
+                            }
+                        else:
+                            payload_bytes = json.dumps(
+                                {"domain": dom, "username": uname, "password": password},
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            dpapi_blob = await asyncio.to_thread(dpapi_protect_machine, payload_bytes)
+                            tmp_blob = BASE_DIR / f"unlock_blob_{secrets.token_hex(6)}.bin"
+                            tmp_blob.write_bytes(dpapi_blob)
+                            ok_uac = await asyncio.to_thread(
+                                self._run_elevated_setup,
+                                f'--install-vault-blob "{tmp_blob}"',
+                            )
+                            if ok_uac:
+                                self.settings.set_feature("remote_pc_unlock", True)
+                                resp = {
+                                    "ok": True,
+                                    "message": "Credentials encrypted with Windows DPAPI — Approve UAC prompt to complete.",
+                                }
+                            else:
+                                try:
+                                    tmp_blob.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+                                resp = {
+                                    "ok": False,
+                                    "message": "Administrator approval (UAC) is required to save to protected SYSTEM vault.",
+                                }
+            elif action == "clear_unlock_credentials":
+                import setup_unlock_admin
+                from unlock_service import UNLOCK_VAULT_DIR
+
+                vault_file = UNLOCK_VAULT_DIR / "unlock_vault.bin"
+                if setup_unlock_admin.is_admin():
+                    if vault_file.exists():
+                        vault_file.unlink()
+                    resp = {"ok": True, "message": "Saved unlock credentials cleared."}
+                else:
+                    ok_uac = await asyncio.to_thread(self._run_elevated_setup, "--clear-vault")
+                    resp = {
+                        "ok": ok_uac,
+                        "message": "Credential vault clear requested (approve UAC)."
+                        if ok_uac
+                        else "Could not launch elevated vault cleanup.",
+                    }
+            elif action == "trigger_phone_biometric_enroll":
+                if not self.connected_clients:
+                    resp = {"ok": False, "message": "Connect your phone first"}
+                else:
+                    sent = await self._forward_to_phone({"action": "request_biometric_enroll"})
+                    resp = {
+                        "ok": sent,
+                        "message": "Enrollment prompt sent to your phone."
+                        if sent
+                        else "Could not reach phone.",
+                    }
             elif action == "send_files":
                 if not self._is_feature_enabled("file_sharing"):
                     resp = {
@@ -1914,6 +2302,22 @@ class AllConnectServer:
             )
             return
 
+        if action == "bt_state_update":
+            connected = bool(payload.get("connected", False))
+            self.phone_state["bluetooth_connected"] = connected
+            self.phone_state["bt_call_audio_ready"] = connected
+            self.phone_state["bt_pc_in_range"] = connected
+            p_mac = str(payload.get("phone_bt_mac") or "").strip().upper()
+            p_name = str(payload.get("phone_bt_name") or "").strip()
+            if p_mac:
+                self.phone_state["phone_bt_mac"] = p_mac
+            if p_name:
+                self.phone_state["phone_bt_name"] = p_name
+            if p_mac or p_name:
+                self.bt_audio.set_paired_phone_bt(mac=p_mac, name=p_name)
+                self._save_bt_paired_state()
+            return
+
         # --- Live Phone Telemetry, Wallpaper, Contacts & Call Log ---
         if action == "phone_telemetry":
             for key in (
@@ -1940,6 +2344,7 @@ class AllConnectServer:
                     mac=str(payload.get("phone_bt_mac") or ""),
                     name=str(payload.get("phone_bt_name") or ""),
                 )
+                self._save_bt_paired_state()
             self._check_phone_battery_alerts()
             if (
                 self._is_feature_enabled("proximity_auto_lock")
@@ -3038,6 +3443,19 @@ class AllConnectServer:
                             }
                         )
                     )
+                    if self._pc_bt_mac or self._pc_bt_name:
+                        try:
+                            await self._send_encrypted(
+                                websocket,
+                                phone_id,
+                                {
+                                    "action": "trigger_bt_connect",
+                                    "pc_bt_mac": self._pc_bt_mac,
+                                    "pc_bt_name": self._pc_bt_name,
+                                },
+                            )
+                        except Exception:
+                            pass
                     asyncio.create_task(self._publish_firebase_endpoints(force=True))
                     continue
 
@@ -3187,6 +3605,7 @@ class AllConnectServer:
         self._universal_input_task = asyncio.create_task(self._universal_input_loop())
         self._vcam_task = asyncio.create_task(self._vcam_watcher_loop())
         self._vlc_cinema_task = asyncio.create_task(self._vlc_cinema_watcher_loop())
+        self._bt_reconnect_task = asyncio.create_task(self._bt_auto_reconnect_loop())
 
         try:
             async with websockets.serve(
@@ -3235,6 +3654,7 @@ class AllConnectServer:
                 self._universal_input_task,
                 self._vcam_task,
                 self._vlc_cinema_task,
+                self._bt_reconnect_task,
             ):
                 if task:
                     task.cancel()
@@ -3317,7 +3737,7 @@ async def run_self_test() -> None:
     print("Secure server self-test 100% PASSED!")
 
 
-if __name__ == "__main__":
+def run_server_main() -> None:
     _setup_silent_logging()
     if "--test" in sys.argv:
         asyncio.run(run_self_test())
@@ -3328,3 +3748,7 @@ if __name__ == "__main__":
             print("\nAll Connect server stopped.")
         except OSError as exc:
             print(f"\n[ERROR] Could not start server (already running?): {exc}")
+
+
+if __name__ == "__main__":
+    run_server_main()

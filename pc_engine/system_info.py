@@ -12,7 +12,7 @@ SPI_GETDESKWALLPAPER = 0x0073
 
 
 def get_laptop_battery_info() -> dict:
-    """ലാപ്ടോപ്പിന്റെ ബാറ്ററി ശതമാനവും ചാർജിംഗ് സ്റ്റാറ്റസും മാത്രം നൽകുന്നു."""
+    """ ."""
     try:
         battery = psutil.sensors_battery()
     except Exception:
@@ -26,7 +26,7 @@ def get_laptop_battery_info() -> dict:
 
 
 def _get_original_wallpaper_from_registry() -> Path | None:
-    """EXIF റൊട്ടേഷൻ നഷ്ടപ്പെടാത്ത ഒറിജിനൽ വാൾപേപ്പർ ഫയൽ രജിസ്ട്രിയിൽ നിന്ന് എടുക്കുന്നു."""
+    """EXIF ."""
     if sys.platform != "win32":
         return None
     try:
@@ -54,7 +54,7 @@ def _get_original_wallpaper_from_registry() -> Path | None:
 
 
 def _find_wallpaper_path() -> Path | None:
-    """Windows 11-ലെ ഇപ്പോഴത്തെ വാൾപേപ്പർ ഫയൽ കണ്ടുപിടിക്കുന്നു."""
+    """Windows 11- ."""
     candidates: list[Path] = []
 
     reg_path = _get_original_wallpaper_from_registry()
@@ -86,7 +86,7 @@ def _find_wallpaper_path() -> Path | None:
 
 
 def get_wallpaper_b64(max_size: int = 1280) -> str | None:
-    """വാൾപേപ്പർ കട്ടാകാതെ മുഴുവനായി EXIF നേരെയാക്കി JPEG ആയി അയക്കുന്നു."""
+    """ EXIF JPEG ."""
     wp_path = _find_wallpaper_path()
     if wp_path is None:
         return None

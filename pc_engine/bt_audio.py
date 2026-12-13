@@ -2,7 +2,7 @@ import asyncio
 
 
 def get_pc_bluetooth_info() -> tuple[str, str]:
-    """Windows ബ്ലൂടൂത്ത് അഡാപ്റ്ററിന്റെ MAC അഡ്രസ്സും പേരും (mac, name) തിരിച്ചുതരുന്നു."""
+    """Returns Windows Bluetooth adapter (mac, name)."""
     import sys
 
     if sys.platform != "win32":
@@ -69,9 +69,8 @@ def get_pc_bluetooth_info() -> tuple[str, str]:
 
 class BluetoothAudioBridge:
     """
-    Windows 11-ന്റെ ബിൽറ്റ്-ഇൻ Bluetooth A2DP Sink വഴി
-    ഫോണിൽ പ്ലേ ആകുന്ന Spotify / YouTube സൗണ്ട് ലാപ്പിലേക്ക് മാറ്റുകയും
-    തിരിച്ചു ഫോണിലേക്ക് വിടുകയും ചെയ്യുന്നു.
+    Windows 11 Bluetooth A2DP Sink bridge to route Spotify / YouTube media audio
+    from the paired phone to the laptop and back.
     """
 
     def __init__(self) -> None:
@@ -82,21 +81,61 @@ class BluetoothAudioBridge:
         self._paired_phone_bt_name = ""
 
     def set_paired_phone_bt(self, mac: str = "", name: str = "") -> None:
-        if mac:
-            self._paired_phone_bt_mac = mac.strip().upper()
-        if name:
-            self._paired_phone_bt_name = name.strip()
+        self._paired_phone_bt_mac = (mac or "").strip().upper()
+        self._paired_phone_bt_name = (name or "").strip()
+
+    async def try_winrt_bt_reconnect(self, mac: str = "", name: str = "") -> bool:
+        """Non-blocking WinRT Bluetooth device / audio profile wake for bonded phone."""
+        import sys
+
+        if sys.platform != "win32":
+            return False
+        target_mac = (mac or self._paired_phone_bt_mac or "").strip().replace(":", "").replace("-", "")
+        if not target_mac:
+            return False
+
+        def _wake() -> bool:
+            import subprocess
+
+            ps_cmd = (
+                f"$addr = [Convert]::ToUInt64('{target_mac}', 16); "
+                "$null = [Windows.Devices.Bluetooth.BluetoothDevice, Windows.Devices.Bluetooth, ContentType=WindowsRuntime]; "
+                "$op = [Windows.Devices.Bluetooth.BluetoothDevice]::FromBluetoothAddressAsync($addr); "
+                "$task = [System.WindowsRuntimeSystemExtensions]::AsTask($op); "
+                "$task.Wait(2500) | Out-Null; "
+                "if ($task.IsCompletedSuccessfully -and $task.Result) { "
+                "  $dev = $task.Result; "
+                "  if ($dev.ConnectionStatus -eq 'Connected') { exit 0 }; "
+                "  $rf = $dev.GetRfcommServicesAsync(); "
+                "  $rt = [System.WindowsRuntimeSystemExtensions]::AsTask($rf); "
+                "  $rt.Wait(2500) | Out-Null; "
+                "  exit 0 "
+                "}; exit 1"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                capture_output=True,
+                timeout=6,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return res.returncode == 0
+
+        try:
+            return await asyncio.to_thread(_wake)
+        except Exception:
+            return False
 
     async def try_reconnect_profile(self, preferred_name: str = "") -> bool:
         """
-        ഫോൺ റേഞ്ചിൽ തിരിച്ചെത്തുമ്പോൾ സജീവ കോളുകളോ നോർമൽ ഓഡിയോയോ തടസ്സപ്പെടുത്താതെ
-        Windows-ലെ Bluetooth എൻഡ്പോയിന്റ് നിലവിലുണ്ടോ എന്ന് നോൺ-ബ്ലോക്കിംഗായി പരിശോധിക്കുന്നു.
+        Non-blocking check and gentle WinRT wake when paired phone returns in range.
         """
         if self._active:
             return True
         name = (preferred_name or self._paired_phone_bt_name or "").strip()
         try:
-            return await self.has_windows_hfp_device(preferred_name=name)
+            if await self.has_windows_hfp_device(preferred_name=name):
+                return True
+            return await self.try_winrt_bt_reconnect(name=name)
         except Exception:
             return False
 
@@ -182,7 +221,7 @@ class BluetoothAudioBridge:
             )
 
     async def has_windows_hfp_device(self, preferred_name: str = "") -> bool:
-        """Windows-ൽ Bluetooth Hands-Free (HFP) ഓഡിയോ എൻഡ്പോയിന്റ് സജീവമാണോ എന്ന് പരിശോധിക്കുന്നു."""
+        """Windows- Bluetooth Hands-Free (HFP) ."""
         try:
             from winrt.windows.devices.enumeration import DeviceClass, DeviceInformation
 
@@ -301,11 +340,16 @@ class CallAudioBridge:
         builtin_markers = (
             "realtek",
             "intel",
+            "intel sst",
+            "smart sound",
             "amd ",
             "nvidia",
             "conexant",
             "synaptics",
             "cirrus",
+            "nahimic",
+            "sonic studio",
+            "dolby",
             "high definition audio",
             "internal",
             "built-in",

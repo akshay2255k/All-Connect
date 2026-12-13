@@ -131,8 +131,8 @@ if sys.platform == "win32":
 
 class UniversalInputManager:
     """
-    Windows-ൽ Ctrl + Alt + P അമർത്തുമ്പോൾ ലാപ്പിന്റെ കീബോർഡും മൗസും
-    താൽക്കാലികമായി ഫോണിലേക്ക് റൂട്ട് ചെയ്യുന്നു (Apple Universal Control മോഡൽ).
+    Windows- Ctrl + Alt + P 
+    (Apple Universal Control ).
     """
 
     def __init__(
@@ -249,7 +249,7 @@ class UniversalInputManager:
                 elif vk in (VK_SHIFT, VK_LSHIFT, VK_RSHIFT):
                     self._shift_down = is_down if not is_up else False
 
-                # മോഡിഫയർ കീകളുടെ KEYUP എപ്പോഴും Windows-ലേക്ക് വിടുക (Ctrl/Alt stuck ആകാതിരിക്കാൻ)
+                    # KEYUP Windows- (Ctrl/Alt stuck )
                 if is_up and is_mod_key:
                     return user32.CallNextHookEx(self._kb_hook, nCode, wParam, lParam)
 

@@ -1,0 +1,675 @@
+"""
+Unified Elevated System Setup & Diagnostics for All Connect (Windows 11).
+
+Supports:
+  --status     Non-admin JSON diagnostic report of all components
+  --apply-all  Idempotent elevated setup (Firewall, Task Scheduler Auto-Start,
+               AllConnectUnlockService + Credential Provider, Windows Hello fix,
+               cloudflared readiness, Virtual Camera DLL if present)
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from app_paths import get_data_dir, get_engine_dir, get_programdata_dir, is_frozen
+from bt_audio import get_pc_bluetooth_info
+
+
+ENGINE_DIR = get_engine_dir()
+DATA_DIR = get_data_dir()
+PROGRAMDATA_DIR = get_programdata_dir()
+UNLOCK_DIR = PROGRAMDATA_DIR / "unlock"
+STATUS_OUT_FILE = DATA_DIR / "system_setup_last_result.json"
+
+UNLOCK_CLSID = "{A11C0002-7D2B-4E91-9A4C-AC0000000002}"
+TASK_NAME = "AllConnectServerAutoStart"
+UNLOCK_SERVICE_NAME = "AllConnectUnlockService"
+
+
+def is_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _run_cmd(args: list[str], timeout: int = 20) -> tuple[int, str, str]:
+    try:
+        kw: dict = {
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout,
+        }
+        if sys.platform == "win32":
+            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        res = subprocess.run(args, **kw)
+        return res.returncode, (res.stdout or "").strip(), (res.stderr or "").strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def _find_pythonw() -> Path:
+    for cand in (
+        ENGINE_DIR / "venv" / "Scripts" / "pythonw.exe",
+        Path(sys.executable).resolve().with_name("pythonw.exe"),
+        Path(sys.executable).resolve(),
+    ):
+        if cand.is_file():
+            return cand
+    return Path(sys.executable).resolve()
+
+
+def _find_python_console() -> Path:
+    for cand in (
+        ENGINE_DIR / "venv" / "Scripts" / "python.exe",
+        Path(sys.executable).resolve().with_name("python.exe"),
+        Path(sys.executable).resolve(),
+    ):
+        if cand.is_file():
+            return cand
+    return Path(sys.executable).resolve()
+
+
+def _find_cloudflared() -> str:
+    meipass = getattr(sys, "_MEIPASS", None)
+    candidates = [
+        ENGINE_DIR / "cloudflared.exe",
+        ENGINE_DIR / "_internal" / "cloudflared.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "cloudflared" / "cloudflared.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "cloudflared" / "cloudflared.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "cloudflared.exe",
+    ]
+    if meipass:
+        candidates.insert(1, Path(meipass) / "cloudflared.exe")
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    which = shutil.which("cloudflared")
+    return which or ""
+
+
+def _check_firewall_rule(rule_name: str) -> bool:
+    rc, out, _ = _run_cmd(
+        ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"],
+        timeout=10,
+    )
+    return rc == 0 and rule_name.lower() in out.lower()
+
+
+def _check_autostart_task() -> bool:
+    rc, _, _ = _run_cmd(["schtasks", "/Query", "/TN", TASK_NAME], timeout=10)
+    return rc == 0
+
+
+def _check_unlock_service_status() -> tuple[bool, bool]:
+    """Returns (installed, running)."""
+    rc, out, _ = _run_cmd(["sc", "query", UNLOCK_SERVICE_NAME], timeout=10)
+    if rc != 0:
+        return False, False
+    running = "RUNNING" in out.upper()
+    return True, running
+
+
+def _check_credential_provider() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        key_path = (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers"
+            f"\\{UNLOCK_CLSID}"
+        )
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path):
+            return True
+    except OSError:
+        return False
+
+
+def _check_windows_hello_passwordless() -> tuple[bool, int | None]:
+    """Returns (ready, raw_value). Ready when DevicePasswordLessBuildVersion != 2."""
+    if sys.platform != "win32":
+        return True, None
+    try:
+        import winreg
+
+        path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as k:
+            val, _ = winreg.QueryValueEx(k, "DevicePasswordLessBuildVersion")
+            val_int = int(val)
+            return val_int != 2, val_int
+    except OSError:
+        return True, None
+    except Exception:
+        return True, None
+
+
+def _check_vcam_ready() -> bool:
+    try:
+        if (PROGRAMDATA_DIR / "AllConnectVCam.dll").is_file():
+            return True
+    except OSError:
+        pass
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CLASSES_ROOT,
+                r"CLSID\{A11C0001-7D2B-4E91-9A4C-AC0000000001}",
+            ):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _check_vault_saved() -> bool:
+    try:
+        if (UNLOCK_DIR / "unlock_vault.bin").is_file():
+            return True
+    except PermissionError:
+        # Vault folder is ACL-locked to SYSTEM + Administrators; check non-secret meta
+        pass
+    except OSError:
+        pass
+    meta_file = PROGRAMDATA_DIR / "unlock_meta.json"
+    try:
+        if meta_file.is_file():
+            data = json.loads(meta_file.read_text(encoding="utf-8"))
+            return bool(data.get("credentials_saved", False))
+    except Exception:
+        pass
+    return False
+
+
+def get_system_setup_status() -> dict:
+    fw_local = _check_firewall_rule("AllConnect Local Ports")
+    fw_unlock = _check_firewall_rule("All Connect Biometric Unlock LAN 8769")
+    autostart_ok = _check_autostart_task()
+    svc_installed, svc_running = _check_unlock_service_status()
+    cred_ok = _check_credential_provider()
+    hello_ready, hello_val = _check_windows_hello_passwordless()
+    cf_path = _find_cloudflared()
+    vault_saved = _check_vault_saved()
+    vcam_ok = _check_vcam_ready()
+    bt_mac, bt_name = get_pc_bluetooth_info()
+
+    return {
+        "ok": True,
+        "is_admin": is_admin(),
+        "firewall": fw_local and fw_unlock,
+        "firewall_local": fw_local,
+        "firewall_unlock": fw_unlock,
+        "autostart": autostart_ok,
+        "unlock_service": svc_running,
+        "unlock_service_installed": svc_installed,
+        "credential_provider": cred_ok,
+        "windows_hello_ready": hello_ready,
+        "windows_hello_build_ver": hello_val,
+        "cloudflared": bool(cf_path),
+        "cloudflared_path": cf_path,
+        "unlock_credentials_saved": vault_saved,
+        "vcam_ready": vcam_ok,
+        "bluetooth_ready": bool(bt_mac),
+        "pc_bt_name": bt_name,
+    }
+
+
+def _apply_firewall_rules() -> tuple[bool, str]:
+    rules = [
+        ("AllConnect Local Ports", "8765,8766,8768"),
+        ("All Connect Biometric Unlock LAN 8769", "8769"),
+    ]
+    for name, ports in rules:
+        _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={name}"])
+        rc, _, err = _run_cmd(
+            [
+                "netsh",
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                f"name={name}",
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                f"localport={ports}",
+                "profile=any",
+            ]
+        )
+        if rc != 0:
+            return False, f"Firewall rule '{name}' failed: {err}"
+    return True, "Firewall rules configured (8765, 8766, 8768, 8769)"
+
+
+def _apply_autostart_task() -> tuple[bool, str]:
+    # Clean up stale Startup folder .lnk duplicate if present
+    try:
+        import setup_autostart
+
+        setup_autostart.uninstall_autostart()
+    except Exception:
+        pass
+
+    frozen_engine = ENGINE_DIR / "AllConnectEngine.exe"
+    legacy_frozen_exe = ENGINE_DIR / "AllConnectServer.exe"
+    if is_frozen() and frozen_engine.is_file():
+        exe_str = str(frozen_engine)
+        args_str = "--mode server"
+    elif is_frozen() and legacy_frozen_exe.is_file():
+        exe_str = str(legacy_frozen_exe)
+        args_str = ""
+    else:
+        exe_str = str(_find_pythonw())
+        server_py = ENGINE_DIR / "server.py"
+        args_str = f'"{server_py}"'
+
+    esc_exe = exe_str.replace("'", "''")
+    esc_args = args_str.replace("'", "''")
+    esc_dir = str(ENGINE_DIR).replace("'", "''")
+    esc_task = TASK_NAME.replace("'", "''")
+
+    arg_line = f"-Argument '{esc_args}'" if esc_args else ""
+    ps = (
+        f"$action = New-ScheduledTaskAction -Execute '{esc_exe}' {arg_line} -WorkingDirectory '{esc_dir}'; "
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn; "
+        "$trigger.Delay = 'PT8S'; "
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) "
+        "-MultipleInstances IgnoreNew; "
+        f"Register-ScheduledTask -TaskName '{esc_task}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null"
+    )
+    rc, _, err = _run_cmd(["powershell", "-NoProfile", "-Command", ps], timeout=25)
+    if rc != 0:
+        return False, f"Task Scheduler setup failed: {err}"
+    return True, "Auto-Start task registered (PT8S delay)"
+
+
+def _apply_unlock_service_and_cp() -> tuple[bool, str]:
+    PROGRAMDATA_DIR.mkdir(parents=True, exist_ok=True)
+    UNLOCK_DIR.mkdir(parents=True, exist_ok=True)
+
+    _run_cmd(["icacls", str(PROGRAMDATA_DIR), "/grant", "NT AUTHORITY\\SYSTEM:(OI)(CI)(RX)"])
+    _run_cmd(["icacls", str(PROGRAMDATA_DIR), "/grant", "Users:(OI)(CI)(RX)"])
+    _run_cmd(
+        [
+            "icacls",
+            str(UNLOCK_DIR),
+            "/inheritance:r",
+            "/grant:r",
+            "NT AUTHORITY\\SYSTEM:(OI)(CI)F",
+            "/grant:r",
+            "BUILTIN\\Administrators:(OI)(CI)F",
+        ]
+    )
+
+    dll_src = next(
+        (
+            p
+            for p in (
+                ENGINE_DIR / "credential_provider" / "AllConnectCredentialProvider.dll",
+                ENGINE_DIR / "credential_provider" / "AllConnectUnlock.dll",
+                ENGINE_DIR.parent / "credential_provider" / "AllConnectCredentialProvider.dll",
+                ENGINE_DIR.parent / "credential_provider" / "AllConnectUnlock.dll",
+                ENGINE_DIR / "unlock_cpp" / "AllConnectUnlock.dll",
+                ENGINE_DIR / "AllConnectUnlock.dll",
+                PROGRAMDATA_DIR / "AllConnectUnlock.dll",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    host_src = next(
+        (
+            p
+            for p in (
+                ENGINE_DIR / "credential_provider" / "AllConnectUnlockSvcHost.exe",
+                ENGINE_DIR.parent / "credential_provider" / "AllConnectUnlockSvcHost.exe",
+                ENGINE_DIR / "unlock_cpp" / "AllConnectUnlockSvcHost.exe",
+                ENGINE_DIR / "AllConnectUnlockSvcHost.exe",
+                UNLOCK_DIR / "AllConnectUnlockSvcHost.exe",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    py_svc_src = next(
+        (
+            p
+            for p in (
+                ENGINE_DIR / "unlock_service.py",
+                UNLOCK_DIR / "unlock_service.py",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+
+    notes: list[str] = []
+    if dll_src is not None:
+        dll_dst = PROGRAMDATA_DIR / "AllConnectUnlock.dll"
+        if dll_src.resolve() != dll_dst.resolve():
+            shutil.copy2(dll_src, dll_dst)
+        rc_reg, _, err_reg = _run_cmd(["regsvr32", "/s", str(dll_dst)])
+        if rc_reg != 0:
+            return False, f"Credential Provider regsvr32 failed: {err_reg}"
+        notes.append("Credential Provider registered")
+    else:
+        notes.append("AllConnectUnlock.dll not bundled")
+
+    frozen_engine = ENGINE_DIR / "AllConnectEngine.exe"
+    use_frozen_svc = is_frozen() and frozen_engine.is_file()
+    if host_src is not None and (use_frozen_svc or py_svc_src is not None):
+        host_dst = UNLOCK_DIR / "AllConnectUnlockSvcHost.exe"
+        if host_src.resolve() != host_dst.resolve():
+            shutil.copy2(host_src, host_dst)
+
+        if use_frozen_svc:
+            (UNLOCK_DIR / "service_host.cmd.txt").write_text(
+                f'"{frozen_engine}" --mode unlock-service --service\n',
+                encoding="utf-8",
+            )
+        elif py_svc_src is not None:
+            py_svc_dst = UNLOCK_DIR / "unlock_service.py"
+            if py_svc_src.resolve() != py_svc_dst.resolve():
+                shutil.copy2(py_svc_src, py_svc_dst)
+            py_exe = _find_python_console()
+            (UNLOCK_DIR / "service_host.cmd.txt").write_text(
+                f'"{py_exe}" -u "{py_svc_dst}" --service\n',
+                encoding="utf-8",
+            )
+
+        _run_cmd(["sc", "stop", UNLOCK_SERVICE_NAME])
+        _run_cmd(["sc", "delete", UNLOCK_SERVICE_NAME])
+        rc_create, _, err_create = _run_cmd(
+            [
+                "sc",
+                "create",
+                UNLOCK_SERVICE_NAME,
+                "binPath=",
+                f'"{host_dst}"',
+                "start=",
+                "auto",
+                "obj=",
+                "LocalSystem",
+                "DisplayName=",
+                "All Connect Biometric Unlock Service",
+            ]
+        )
+        if rc_create != 0:
+            return False, f"Service creation failed: {err_create}"
+
+        _run_cmd(
+            [
+                "sc",
+                "failure",
+                UNLOCK_SERVICE_NAME,
+                "reset=",
+                "86400",
+                "actions=",
+                "restart/3000/restart/3000/restart/5000",
+            ]
+        )
+        _run_cmd(["sc", "start", UNLOCK_SERVICE_NAME])
+        _, running = _check_unlock_service_status()
+        if not running:
+            return False, "AllConnectUnlockService installed but failed to reach RUNNING state"
+        notes.append("UnlockService RUNNING")
+    else:
+        notes.append("UnlockService host binary not bundled")
+
+    # Optional: register Virtual Camera DLL if present
+    vcam_src = next(
+        (
+            p
+            for p in (
+                ENGINE_DIR / "credential_provider" / "AllConnectVCam.dll",
+                ENGINE_DIR.parent / "credential_provider" / "AllConnectVCam.dll",
+                ENGINE_DIR / "vcam_cpp" / "AllConnectVCam.dll",
+                ENGINE_DIR / "AllConnectVCam.dll",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if vcam_src is not None:
+        vcam_dst = PROGRAMDATA_DIR / "AllConnectVCam.dll"
+        if vcam_src.resolve() != vcam_dst.resolve():
+            shutil.copy2(vcam_src, vcam_dst)
+        _run_cmd(["regsvr32", "/s", str(vcam_dst)])
+        notes.append("Virtual Camera DLL registered")
+
+    return True, ", ".join(notes)
+
+
+def _apply_windows_hello_fix() -> tuple[bool, str]:
+    ready, cur_val = _check_windows_hello_passwordless()
+    if ready:
+        return True, "Windows 11 passwordless policy already compatible"
+    try:
+        import winreg
+
+        path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device"
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE
+        ) as k:
+            winreg.SetValueEx(k, "DevicePasswordLessBuildVersion", 0, winreg.REG_DWORD, 0)
+        return True, f"Updated DevicePasswordLessBuildVersion ({cur_val} -> 0)"
+    except Exception as exc:
+        return False, f"Registry update failed: {exc}"
+
+
+def _ensure_cloudflared() -> tuple[bool, str]:
+    existing = _find_cloudflared()
+    if existing:
+        return True, f"cloudflared ready ({existing})"
+    winget = shutil.which("winget")
+    if not winget:
+        return False, "cloudflared not found and winget unavailable"
+    rc, _, err = _run_cmd(
+        [
+            winget,
+            "install",
+            "--id",
+            "Cloudflare.cloudflared",
+            "-e",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+            "--silent",
+        ],
+        timeout=120,
+    )
+    found_after = _find_cloudflared()
+    if rc == 0 or found_after:
+        return True, f"cloudflared installed ({found_after or 'PATH'})"
+    return False, f"cloudflared install skipped/failed: {err}"
+
+
+def run_apply_all() -> dict:
+    if not is_admin():
+        res = {
+            "ok": False,
+            "message": "Administrator privileges required for --apply-all",
+            "steps": {},
+        }
+        try:
+            STATUS_OUT_FILE.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        return res
+
+    steps: dict[str, dict] = {}
+    for key, fn in (
+        ("firewall", _apply_firewall_rules),
+        ("autostart", _apply_autostart_task),
+        ("unlock_service", _apply_unlock_service_and_cp),
+        ("windows_hello_fix", _apply_windows_hello_fix),
+        ("cloudflared", _ensure_cloudflared),
+    ):
+        ok, msg = fn()
+        steps[key] = {"ok": bool(ok), "message": msg}
+
+    overall_ok = all(
+        steps[k]["ok"] for k in ("firewall", "autostart", "unlock_service", "windows_hello_fix")
+    )
+    result = {
+        "ok": overall_ok,
+        "steps": steps,
+        "status": get_system_setup_status(),
+    }
+    try:
+        STATUS_OUT_FILE.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return result
+
+
+def _stop_other_allconnect_processes() -> None:
+    try:
+        import psutil
+    except Exception:
+        return
+    my_pid = os.getpid()
+    targets = {
+        "allconnectengine.exe",
+        "allconnectserver.exe",
+        "allconnect.exe",
+        "windows_app.exe",
+        "allconnectunlocksvchost.exe",
+    }
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            pid = proc.info.get("pid")
+            name = (proc.info.get("name") or "").lower()
+            if pid and pid != my_pid and name in targets:
+                proc.terminate()
+        except Exception:
+            pass
+    _, alive = psutil.wait_procs(
+        [
+            p
+            for p in psutil.process_iter(["pid", "name"])
+            if p.info.get("pid") != my_pid
+            and (p.info.get("name") or "").lower() in targets
+        ],
+        timeout=3,
+    )
+    for proc in alive:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _delete_reg_tree_if_exists(root: int, subkey: str) -> None:
+    try:
+        import winreg
+
+        with winreg.OpenKey(root, subkey, 0, winreg.KEY_ALL_ACCESS) as key:
+            while True:
+                try:
+                    child = winreg.EnumKey(key, 0)
+                    _delete_reg_tree_if_exists(root, f"{subkey}\\{child}")
+                except OSError:
+                    break
+        winreg.DeleteKey(root, subkey)
+    except OSError:
+        pass
+
+
+def run_uninstall() -> dict:
+    """Cleanly remove services, scheduled tasks, firewall rules, and COM DLL registrations."""
+    steps: dict[str, str] = {}
+
+    _run_cmd(["sc", "stop", UNLOCK_SERVICE_NAME], timeout=15)
+    rc_del, _, err_del = _run_cmd(["sc", "delete", UNLOCK_SERVICE_NAME], timeout=15)
+    steps["unlock_service"] = "removed" if rc_del == 0 else (err_del or "not installed")
+
+    _stop_other_allconnect_processes()
+    steps["processes"] = "stopped"
+
+    rc_task, _, _ = _run_cmd(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], timeout=15)
+    steps["autostart_task"] = "removed" if rc_task == 0 else "not present"
+    try:
+        import setup_autostart
+
+        setup_autostart.uninstall_autostart()
+    except Exception:
+        pass
+
+    for fw_name in ("AllConnect Local Ports", "All Connect Biometric Unlock LAN 8769"):
+        _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={fw_name}"])
+    steps["firewall"] = "removed"
+
+    cp_dll = PROGRAMDATA_DIR / "AllConnectUnlock.dll"
+    if cp_dll.is_file():
+        _run_cmd(["regsvr32", "/u", "/s", str(cp_dll)])
+    vcam_dll = PROGRAMDATA_DIR / "AllConnectVCam.dll"
+    if vcam_dll.is_file():
+        _run_cmd(["regsvr32", "/u", "/s", str(vcam_dll)])
+
+    if sys.platform == "win32":
+        import winreg
+
+        _delete_reg_tree_if_exists(
+            winreg.HKEY_LOCAL_MACHINE,
+            rf"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{UNLOCK_CLSID}",
+        )
+        _delete_reg_tree_if_exists(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{UNLOCK_CLSID}")
+        _delete_reg_tree_if_exists(
+            winreg.HKEY_CLASSES_ROOT, r"CLSID\{A11C0001-7D2B-4E91-9A4C-AC0000000001}"
+        )
+    steps["credential_provider"] = "unregistered"
+
+    for leftover in (
+        cp_dll,
+        vcam_dll,
+        UNLOCK_DIR / "AllConnectUnlockSvcHost.exe",
+        UNLOCK_DIR / "service_host.cmd.txt",
+        UNLOCK_DIR / "unlock_service.py",
+    ):
+        try:
+            leftover.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    return {"ok": True, "steps": steps}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="All Connect System Setup & Diagnostics")
+    parser.add_argument("--status", action="store_true", help="Print JSON status")
+    parser.add_argument("--apply-all", action="store_true", help="Run all elevated setup steps")
+    parser.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Stop services and remove tasks, firewall rules, and COM DLL registrations",
+    )
+    args = parser.parse_args()
+
+    if args.uninstall:
+        res = run_uninstall()
+        print(json.dumps(res, indent=2))
+        sys.exit(0)
+    elif args.apply_all:
+        res = run_apply_all()
+        print(json.dumps(res, indent=2))
+        sys.exit(0 if res.get("ok") else 1)
+    else:
+        res = get_system_setup_status()
+        print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    main()

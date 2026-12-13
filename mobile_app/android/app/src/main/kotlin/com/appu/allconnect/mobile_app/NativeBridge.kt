@@ -111,6 +111,27 @@ object NativeBridge {
         }
     }
 
+    fun notifyBluetoothStateChanged(context: Context) {
+        val appCtx = context.applicationContext
+        val connected = PhoneCompanionController.isBluetoothHfpConnected(appCtx) ||
+            PhoneCompanionController.isPairedPcBluetoothNearby(appCtx)
+        val bonded = PhoneCompanionController.isPcBluetoothBonded(appCtx)
+        val (phoneBtMac, phoneBtName) = PhoneCompanionController.getPhoneBluetoothInfo(appCtx)
+        val (pcBtMac, _) = PhoneCompanionController.getSavedPcBluetoothInfo(appCtx)
+        mainHandler.post {
+            methodChannel?.invokeMethod(
+                "onBluetoothStateChanged",
+                mapOf(
+                    "connected" to connected,
+                    "bonded" to bonded,
+                    "pc_bt_mac" to pcBtMac,
+                    "phone_bt_mac" to phoneBtMac,
+                    "phone_bt_name" to phoneBtName
+                )
+            )
+        }
+    }
+
     fun notifyCameraRequestRejected(kind: String, reason: String) {
         mainHandler.post {
             methodChannel?.invokeMethod(

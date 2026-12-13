@@ -38,7 +38,7 @@ class ScreenCastService : Service() {
         private const val CHANNEL_ID = "all_connect_screen_cast"
         private const val NOTIF_ID = 4401
         private const val TARGET_MAX_WIDTH = 480
-        private const val MIN_FRAME_INTERVAL_MS = 75L // ~13 FPS സ്മൂത്ത് വയർലെസ്സ് സ്ട്രീം
+ private const val MIN_FRAME_INTERVAL_MS = 75L // ~13 FPS 
 
         @Volatile
         var isCasting: Boolean = false
@@ -158,7 +158,7 @@ class ScreenCastService : Service() {
             }
 
             mediaProjection = proj
-            // Android 14/15-ൽ createVirtualDisplay വിളിക്കുന്നതിന് മുമ്പ് Callback നിർബന്ധമാണ്
+ // Android 14/15- createVirtualDisplay Callback 
             proj.registerCallback(projectionCallback, handler)
 
             val reader = ImageReader.newInstance(capWidth, capHeight, PixelFormat.RGBA_8888, 2)

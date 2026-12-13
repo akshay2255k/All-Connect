@@ -177,7 +177,7 @@ def _make_mouse_input(dx: int = 0, dy: int = 0, data: int = 0, flags: int = 0) -
 
 # --- Clipboard ---
 def get_clipboard_text() -> tuple[bool, str]:
-    """ലാപ്പിലെ ക്ലിപ്ബോർഡിൽ ഉള്ള ടെക്സ്റ്റ് എടുക്കുന്നു."""
+    """ ."""
     try:
         text = pyperclip.paste()
         return True, text if isinstance(text, str) else ""
@@ -186,7 +186,7 @@ def get_clipboard_text() -> tuple[bool, str]:
 
 
 def set_clipboard_text(text: str) -> tuple[bool, str]:
-    """ഫോണിൽ നിന്ന് വന്ന ടെക്സ്റ്റ് ലാപ്പിന്റെ ക്ലിപ്ബോർഡിലേക്ക് കോപ്പി ചെയ്യുന്നു."""
+    """ ."""
     try:
         pyperclip.copy(text)
         return True, "Copied to PC clipboard"
@@ -219,7 +219,7 @@ def _image_to_compressed_b64(img: Image.Image, max_dim: int = 1600) -> tuple[str
 
 
 def get_clipboard_image_b64(max_dim: int = 1600) -> tuple[bool, str, str]:
-    """ലാപ്പിന്റെ ക്ലിപ്ബോർഡിൽ ചിത്രമോ സ്ക്രീൻഷോട്ടോ ഉണ്ടെങ്കിൽ ബേസ്64 ആക്കി നൽകുന്നു."""
+    """ 64 ."""
     if sys.platform != "win32":
         return False, "", ""
     try:
@@ -240,7 +240,7 @@ def get_clipboard_image_b64(max_dim: int = 1600) -> tuple[bool, str, str]:
 
 
 def set_clipboard_image_b64(img_b64: str) -> tuple[bool, str]:
-    """ഫോണിൽ നിന്നുള്ള ചിത്രം Windows ക്ലിപ്ബോർഡിലേക്ക് CF_DIB ആയി എഴുതുന്നു."""
+    """ Windows CF_DIB ."""
     if sys.platform != "win32":
         return False, "Image clipboard is supported on Windows only"
     try:
@@ -249,7 +249,7 @@ def set_clipboard_image_b64(img_b64: str) -> tuple[bool, str]:
             rgb = im.convert("RGB")
             bmp_buf = io.BytesIO()
             rgb.save(bmp_buf, format="BMP")
-            dib_data = bmp_buf.getvalue()[14:]  # BMP 14-byte header ഒഴിവാക്കുന്നു
+            dib_data = bmp_buf.getvalue()[14:] # BMP 14-byte header 
 
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
@@ -297,7 +297,7 @@ def set_clipboard_image_b64(img_b64: str) -> tuple[bool, str]:
 
 # --- Media & Volume ---
 def send_media_command(command: str) -> tuple[bool, str]:
-    """Windows-ൽ മീഡിയ, വോളിയം കീകൾ അമർത്തുന്നു."""
+    """Windows- , ."""
     if sys.platform != "win32":
         return False, "Media controls are supported on Windows only"
 
@@ -467,7 +467,7 @@ def _power_off_monitor_async() -> None:
 
 
 def run_power_command(command: str) -> tuple[bool, str]:
-    """Windows-ൽ ലോക്ക്, സ്ലീപ്പ്, റീസ്റ്റാർട്ട്, ഷട്ട് ഡൗൺ എന്നിവ പ്രവർത്തിപ്പിക്കുന്നു."""
+    """Windows- , , , ."""
     if sys.platform != "win32":
         return False, "Power controls are supported on Windows only"
 
@@ -510,14 +510,14 @@ def run_power_command(command: str) -> tuple[bool, str]:
 
 
 def _to_abs_coords(nx: float, ny: float) -> tuple[int, int]:
-    """0.0..1.0 നോർമലൈസ്ഡ് കോർഡിനേറ്റുകളെ Windows ABSOLUTE (0..65535) ആക്കുന്നു."""
+    """0.0..1.0 Windows ABSOLUTE (0..65535) ."""
     cx = max(0.0, min(1.0, float(nx)))
     cy = max(0.0, min(1.0, float(ny)))
     return int(round(cx * 65535.0)), int(round(cy * 65535.0))
 
 
 def move_mouse_abs(nx: float, ny: float) -> bool:
-    """നോർമലൈസ്ഡ് (0..1) സ്ഥാനത്തേക്ക് മൗസ് കഴ്സർ കൃത്യമായി നീക്കുന്നു."""
+    """ (0..1) ."""
     ax, ay = _to_abs_coords(nx, ny)
     return _dispatch_inputs(
         [_make_mouse_input(dx=ax, dy=ay, flags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)]
@@ -527,7 +527,7 @@ def move_mouse_abs(nx: float, ny: float) -> bool:
 def click_mouse_abs(
     nx: float, ny: float, button: str = "left", double: bool = False
 ) -> bool:
-    """സ്ക്രീനിലെ കൃത്യമായ സ്ഥാനത്തേക്ക് കഴ്സർ നീക്കി ക്ലിക്ക് / ഡബിൾ ക്ലിക്ക് ചെയ്യുന്നു."""
+    """ / ."""
     pairs = {
         "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -567,7 +567,7 @@ def click_mouse_abs(
 
 
 def set_mouse_button_abs(nx: float, ny: float, button: str, state: str) -> bool:
-    """സ്ക്രീനിലെ സ്ഥാനത്ത് മൗസ് ബട്ടൺ അമർത്തുകയോ വിടുകയോ ചെയ്യുന്നു (Drag & Drop)."""
+    """ (Drag & Drop)."""
     mapping = {
         ("left", "down"): MOUSEEVENTF_LEFTDOWN,
         ("left", "up"): MOUSEEVENTF_LEFTUP,
@@ -590,7 +590,7 @@ def set_mouse_button_abs(nx: float, ny: float, button: str, state: str) -> bool:
 
 
 def scroll_mouse_at(nx: float, ny: float, delta: int) -> bool:
-    """സ്ക്രീനിലെ സ്ഥാനത്തേക്ക് കഴ്സർ നീക്കി മൗസ് വീൽ സ്ക്രോൾ ചെയ്യുന്നു."""
+    """ ."""
     ax, ay = _to_abs_coords(nx, ny)
     events = [
         _make_mouse_input(dx=ax, dy=ay, flags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)
@@ -602,14 +602,14 @@ def scroll_mouse_at(nx: float, ny: float, delta: int) -> bool:
 
 # --- Wireless Mouse & Keyboard ---
 def move_mouse(dx: int, dy: int) -> bool:
-    """മൗസ് കഴ്സർ റിലേറ്റീവ് ആയി നീക്കുന്നു."""
+    """ ."""
     if dx == 0 and dy == 0:
         return True
     return _dispatch_inputs([_make_mouse_input(dx=dx, dy=dy, flags=MOUSEEVENTF_MOVE)])
 
 
 def set_mouse_button(button: str, state: str) -> bool:
-    """മൗസ് ബട്ടൺ അമർത്തിപ്പിടിക്കാനും വിടാനും (Drag & Drop)."""
+    """ (Drag & Drop)."""
     mapping = {
         ("left", "down"): MOUSEEVENTF_LEFTDOWN,
         ("left", "up"): MOUSEEVENTF_LEFTUP,
@@ -625,7 +625,7 @@ def set_mouse_button(button: str, state: str) -> bool:
 
 
 def click_mouse(button: str = "left", double: bool = False) -> bool:
-    """മൗസ് ക്ലിക്ക് / ഡബിൾ ക്ലിക്ക്."""
+    """ / ."""
     pairs = {
         "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -651,14 +651,14 @@ def click_mouse(button: str = "left", double: bool = False) -> bool:
 
 
 def scroll_mouse(delta: int) -> bool:
-    """മൗസ് വീൽ സ്ക്രോൾ ചെയ്യുന്നു (പോസിറ്റീവ് = മുകളിലേക്ക്, നെഗറ്റീവ് = താഴേക്ക്)."""
+    """ ( = , = )."""
     if delta == 0:
         return True
     return _dispatch_inputs([_make_mouse_input(data=delta, flags=MOUSEEVENTF_WHEEL)])
 
 
 def type_text(text: str) -> bool:
-    """ഏത് ഭാഷയിലുള്ള ടെക്സ്റ്റും ലാപ്പിൽ ലൈവ് ആയി ടൈപ്പ് ചെയ്യുന്നു."""
+    """ ."""
     if not text:
         return True
     events: list[INPUT] = []
@@ -698,7 +698,7 @@ def type_text(text: str) -> bool:
 
 
 def press_key(key_name: str) -> bool:
-    """Enter, Backspace, Arrow keys തുടങ്ങിയ പ്രത്യേക കീകൾ അമർത്തുന്നു."""
+    """Enter, Backspace, Arrow keys ."""
     vk = _resolve_vk(key_name)
     if vk is None:
         return False
@@ -708,7 +708,7 @@ def press_key(key_name: str) -> bool:
 
 
 def press_shortcut(keys: list[str]) -> bool:
-    """Ctrl+C, Alt+Tab, Win+D തുടങ്ങിയ ഷോർട്ട്കട്ടുകൾ അമർത്തുന്നു."""
+    """Ctrl+C, Alt+Tab, Win+D ."""
     vks: list[int] = []
     for k in keys:
         vk = _resolve_vk(str(k))
@@ -742,7 +742,7 @@ _APP_ALIASES: dict[str, list[str]] = {
 
 
 def run_macro_action(macro_type: str, value: str, label: str = "") -> tuple[bool, str]:
-    """Custom Macro Deck ബട്ടൺ കമാൻഡ് ലാപ്പിൽ പ്രവർത്തിപ്പിക്കുന്നു."""
+    """Custom Macro Deck ."""
     mtype = (macro_type or "").strip().lower()
     val = (value or "").strip()
     title = (label or val or mtype).strip()

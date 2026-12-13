@@ -129,7 +129,7 @@ class SecurityService {
     final nonce = base64Decode(packet['nonce'] as String);
     final raw = base64Decode(packet['ciphertext'] as String);
     if (raw.length < 16) {
-      throw const FormatException('തെറ്റായ എൻക്രിപ്ഷൻ പാക്കറ്റ്');
+      throw const FormatException('Invalid encryption packet');
     }
 
     final cipherText = raw.sublist(0, raw.length - 16);

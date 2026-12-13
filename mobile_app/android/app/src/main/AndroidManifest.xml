@@ -119,7 +119,7 @@
                 android:value="Persistent local Wi-Fi link, real-time clipboard sync, notification sync, and ultra-fast LAN file transfers" />
         </service>
 
-        <!-- ലൈവ് സ്ക്രീൻ മിററിങ് സർവീസ് -->
+        <!-- Live screen mirroring service -->
         <service
             android:name=".ScreenCastService"
             android:exported="false"

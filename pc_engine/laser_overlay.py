@@ -212,7 +212,7 @@ DOT_SIZE = 64
 class LaserOverlayManager:
     """
     Zero-latency Win32 UpdateLayeredWindow Air Pointer overlay.
-    സബ്പ്രോസസ്സോ Qt റീപെയിന്റോ ഇല്ലാതെ <0.1ms SetWindowPos വഴി ലേസർ ഡോട്ട് നീക്കുന്നു.
+    Qt <0.1ms SetWindowPos .
     """
 
     def __init__(self) -> None:

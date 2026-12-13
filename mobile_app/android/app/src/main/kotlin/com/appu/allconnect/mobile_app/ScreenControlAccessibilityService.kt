@@ -141,7 +141,7 @@ class ScreenControlAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // UPI / Banking app തുറക്കുമ്പോൾ Screen Mirroring സുരക്ഷിതമായി പോസ് ചെയ്യുന്നു
+ // UPI / Banking app Screen Mirroring 
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && ScreenCastService.isCasting) {
             val pkg = event.packageName?.toString()?.lowercase() ?: return
             val isUpiOrBank = pkg == "com.google.android.apps.nbu.paisa.user" ||
@@ -370,7 +370,7 @@ class ScreenControlAccessibilityService : AccessibilityService() {
                 return true
             }
 
-            // ക്ലിപ്ബോർഡ് പേസ്റ്റ് വഴി ഏത് ചാറ്റിലും (WhatsApp/Instagram) ക്ലീൻ ആയി ടൈപ്പ് ചെയ്യുന്നു
+ // (WhatsApp/Instagram) 
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("AllConnectInput", text))
             val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)

@@ -451,7 +451,7 @@ object PhoneCompanionController {
     }
 
     @SuppressLint("MissingPermission")
-    private fun isBluetoothHfpConnected(context: Context): Boolean {
+    fun isBluetoothHfpConnected(context: Context): Boolean {
         return try {
             val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
             val adapter = bm?.adapter ?: return false
@@ -501,7 +501,7 @@ object PhoneCompanionController {
     }
 
     @SuppressLint("MissingPermission")
-    private fun isPairedPcBluetoothNearby(context: Context): Boolean {
+    fun isPairedPcBluetoothNearby(context: Context): Boolean {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 ContextCompat.checkSelfPermission(
@@ -609,7 +609,7 @@ object PhoneCompanionController {
             val wm = WallpaperManager.getInstance(context)
             var srcBitmap: Bitmap? = null
 
-            // 1. Android 13/14/15 (Realme UI ഉൾപ്പെടെ) getWallpaperFile വഴി നേരിട്ട് വായിക്കുന്നു
+ // 1. Android 13/14/15 (Realme UI ) getWallpaperFile 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 for (flag in intArrayOf(WallpaperManager.FLAG_SYSTEM, WallpaperManager.FLAG_LOCK)) {
                     try {
@@ -628,7 +628,7 @@ object PhoneCompanionController {
                 }
             }
 
-            // 2. ഫയൽ വഴി കിട്ടിയില്ലെങ്കിൽ Drawable fallback
+ // 2. Drawable fallback
             if (srcBitmap == null) {
                 val drawable = try {
                     wm.drawable

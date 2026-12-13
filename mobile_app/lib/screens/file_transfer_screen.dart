@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class FileTransferScreen extends StatefulWidget {
   final ConnectionService connection;
@@ -90,28 +91,17 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
           _globalUrlController.text = currentGlobalUrl;
         }
 
-        return Scaffold(
-          appBar: AppBar(
-            backgroundColor: const Color(0xFF0B101B),
-            elevation: 0,
-            title: const Text(
-              'Turbo File Sharing',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-            ),
-          ),
+        final p = MobileGlassPalette.of(context);
+        return LiquidGlassScaffold(
+          appBar: const LiquidGlassAppBar(title: 'Turbo File Sharing'),
           body: ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
             children: [
               // Primary Send Button Card
-              Container(
+              LiquidGlassCard(
                 padding: const EdgeInsets.all(18),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(
-                    color: const Color(0xFF00D2B8).withValues(alpha: 0.25),
-                  ),
-                ),
+                borderRadius: 20,
+                borderOverride: p.primary.withValues(alpha: 0.35),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [

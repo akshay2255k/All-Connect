@@ -10,8 +10,74 @@ SERVICE_TYPE = "_allconnect._tcp.local."
 DEFAULT_WS_PORT = 8765
 
 
+def _is_virtual_iface(name_lower: str) -> bool:
+    virtual_markers = (
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "bluetooth",
+        "npcap",
+        "tailscale",
+        "zerotier",
+        "hamachi",
+        "loopback",
+        "teredo",
+        "isatap",
+    )
+    return any(m in name_lower for m in virtual_markers)
+
+
 def get_local_ip() -> str:
-    """ലാപ്ടോപ്പിന്റെ ഇപ്പോഴത്തെ വൈഫൈ ഐ.പി അഡ്രസ്സ് കണ്ടുപിടിക്കുന്നു."""
+    """ Wi-Fi / Hotspot / LAN IPv4 ."""
+    try:
+        import psutil
+
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        candidates: list[tuple[int, str]] = []
+        for if_name, if_addrs in addrs.items():
+            st = stats.get(if_name)
+            if st is not None and not st.isup:
+                continue
+            low = if_name.lower()
+            if _is_virtual_iface(low):
+                continue
+            for addr in if_addrs:
+                if addr.family != socket.AF_INET:
+                    continue
+                ip = (addr.address or "").strip()
+                if not ip or ip.startswith("127.") or ip.startswith("169.254."):
+                    continue
+                if "wi-fi" in low or "wlan" in low or "wireless" in low:
+                    rank = 0
+                elif "local area connection" in low or "hotspot" in low:
+                    rank = 1
+                elif "ethernet" in low:
+                    rank = 2
+                else:
+                    rank = 3
+                candidates.append((rank, ip))
+        if candidates:
+            candidates.sort(key=lambda x: x[0])
+            # Prefer default-route IP if it matches one of our non-virtual physical interfaces
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect(("8.8.8.8", 80))
+                route_ip = sock.getsockname()[0]
+                if any(c[1] == route_ip for c in candidates):
+                    return route_ip
+            except OSError:
+                pass
+            finally:
+                sock.close()
+            return candidates[0][1]
+    except Exception:
+        pass
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("8.8.8.8", 80))
@@ -116,9 +182,9 @@ class _SelfTestListener(ServiceListener):
                 for k, v in info.properties.items()
                 if v is not None
             }
-            print(f"കണ്ടെത്തിയ ഡിവൈസ്: {props.get('name')} ({props.get('id')})")
-            print(f"ഐ.പി & പോർട്ട്: {addresses[0] if addresses else 'unknown'}:{info.port}")
-            print(f"ഫിംഗർപ്രിന്റ്: {props.get('fp')}")
+            print(f" : {props.get('name')} ({props.get('id')})")
+            print(f". & : {addresses[0] if addresses else 'unknown'}:{info.port}")
+            print(f": {props.get('fp')}")
             self.found = True
 
     def remove_service(self, zc: Zeroconf, type_: str, name: str) -> None:
@@ -131,8 +197,8 @@ class _SelfTestListener(ServiceListener):
 if __name__ == "__main__":
     sec = SecurityManager()
     discovery = DiscoveryService(sec)
-    print(f"ലോക്കൽ വൈഫൈ ഐ.പി: {discovery.local_ip}")
-    print("വൈഫൈ നെറ്റ്‌വർക്കിൽ All Connect ബ്രോഡ്കാസ്റ്റ് തുടങ്ങുന്നു...")
+    print(f" .: {discovery.local_ip}")
+    print(" ‌ All Connect ...")
     discovery.start()
 
     listener = _SelfTestListener()
@@ -148,6 +214,6 @@ if __name__ == "__main__":
         discovery.stop()
 
     if listener.found:
-        print("ഓട്ടോ ഡിസ്കവറി സെൽഫ്-ടെസ്റ്റ് 100% വിജയം!")
+        print(" - 100% !")
     else:
-        print("ബ്രോഡ്കാസ്റ്റ് തുടങ്ങി, പക്ഷേ ലോക്കൽ സ്കാനിൽ കണ്ടില്ല. വിൻഡോസ് ഫയർവാൾ ചെക്ക് ചെയ്യുക.")
+        print(" , . .")

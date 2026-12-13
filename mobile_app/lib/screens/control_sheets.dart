@@ -2,18 +2,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 Future<void> showClipboardSheet(
   BuildContext context,
   ConnectionService connection,
 ) {
-  return showModalBottomSheet<void>(
+  return showLiquidGlassBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    backgroundColor: const Color(0xFF131B2E),
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-    ),
     builder: (ctx) => _ClipboardSheetContent(connection: connection),
   );
 }
@@ -234,13 +231,11 @@ Future<void> showMediaSheet(
   BuildContext context,
   ConnectionService connection,
 ) {
-  return showModalBottomSheet<void>(
+  return showLiquidGlassBottomSheet<void>(
     context: context,
-    backgroundColor: const Color(0xFF131B2E),
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-    ),
+    isScrollControlled: false,
     builder: (ctx) {
+      final p = MobileGlassPalette.of(ctx);
       return Padding(
         padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
         child: Column(
@@ -250,18 +245,18 @@ Future<void> showMediaSheet(
               width: 40,
               height: 4,
               decoration: BoxDecoration(
-                color: Colors.white24,
+                color: p.textSecondary.withValues(alpha: 0.4),
                 borderRadius: BorderRadius.circular(10),
               ),
             ),
             const SizedBox(height: 16),
-            const Row(
+            Row(
               children: [
                 Icon(
                   Icons.play_circle_outline_rounded,
-                  color: Color(0xFF00D2B8),
+                  color: p.primary,
                 ),
-                SizedBox(width: 10),
+                const SizedBox(width: 10),
                 Text(
                   'Media & Volume Control',
                   style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
@@ -397,31 +392,31 @@ class _VolumeTileButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: const Color(0xFF131B2E),
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: () {
-          HapticFeedback.selectionClick();
-          onTap();
-        },
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, color: const Color(0xFF00D2B8), size: 22),
-              const SizedBox(height: 4),
-              Text(
-                label,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
+    final p = MobileGlassPalette.of(context);
+    return LiquidGlassCard(
+      borderRadius: 14,
+      enableBlur: false,
+      padding: EdgeInsets.zero,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: p.primary, size: 22),
+            const SizedBox(height: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: p.textPrimary,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -441,7 +436,6 @@ Future<void> showPowerSheet(
     final confirmed = await showDialog<bool>(
       context: sheetCtx,
       builder: (dialogCtx) => AlertDialog(
-        backgroundColor: const Color(0xFF131B2E),
         title: Text(title),
         content: Text(message),
         actions: [
@@ -465,13 +459,9 @@ Future<void> showPowerSheet(
     }
   }
 
-  return showModalBottomSheet<void>(
+  return showLiquidGlassBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    backgroundColor: const Color(0xFF131B2E),
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-    ),
     builder: (ctx) {
       var busyUnlock = false;
       var busyEnroll = false;

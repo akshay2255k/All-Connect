@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class PcFileBrowserScreen extends StatefulWidget {
   final ConnectionService connection;
@@ -258,25 +259,21 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
           return n.contains(_searchQuery);
         }).toList();
 
-        return Scaffold(
-          appBar: AppBar(
-            backgroundColor: const Color(0xFF0B101B),
-            elevation: 0,
-            title: const Text(
-              'Remote PC File Browser',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
-            ),
+        final p = MobileGlassPalette.of(context);
+        return LiquidGlassScaffold(
+          appBar: LiquidGlassAppBar(
+            title: 'Remote PC File Browser',
             actions: [
               if (_parentPath.isNotEmpty)
                 IconButton(
                   tooltip: 'Up one folder',
                   onPressed: () => _openDirectory(_parentPath),
-                  icon: const Icon(Icons.arrow_upward_rounded),
+                  icon: Icon(Icons.arrow_upward_rounded, color: p.textPrimary),
                 ),
               IconButton(
                 tooltip: 'Refresh',
                 onPressed: () => _openDirectory(_currentPath),
-                icon: const Icon(Icons.refresh_rounded),
+                icon: Icon(Icons.refresh_rounded, color: p.textPrimary),
               ),
             ],
           ),

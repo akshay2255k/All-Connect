@@ -8,48 +8,61 @@ import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from app_paths import get_engine_dir
 from firebase_sync import normalize_firebase_db_url
 
 _TRY_CF_RE = re.compile(r"https://([a-zA-Z0-9-]+\.trycloudflare\.com)")
 
 
 def find_cloudflared_executable(base_dir: Path) -> str | None:
-    """സിസ്റ്റത്തിലെ cloudflared.exe പാത്ത് കണ്ടുപിടിക്കുന്നു."""
+    """Locate cloudflared.exe in bundled engine dir, data dir, PATH, or WinGet."""
+    engine_dir = get_engine_dir()
+    meipass = getattr(sys, "_MEIPASS", None)
+    candidates: list[Path] = [
+        engine_dir / "cloudflared.exe",
+        engine_dir / "bin" / "cloudflared.exe",
+        engine_dir / "_internal" / "cloudflared.exe",
+        base_dir / "cloudflared.exe",
+        base_dir / "bin" / "cloudflared.exe",
+    ]
+    if meipass:
+        candidates.insert(2, Path(meipass) / "cloudflared.exe")
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+
     found = shutil.which("cloudflared")
     if found:
         return found
 
-    candidates: list[Path] = [
-        base_dir / "cloudflared.exe",
-        base_dir / "bin" / "cloudflared.exe",
-    ]
+    extra_candidates: list[Path] = []
     if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA", "")
         prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
         prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
         if local_app:
-            candidates.append(
+            extra_candidates.append(
                 Path(local_app)
                 / "Microsoft"
                 / "WinGet"
                 / "Links"
                 / "cloudflared.exe"
             )
-        candidates.extend(
+        extra_candidates.extend(
             [
                 Path(prog_x86) / "cloudflared" / "cloudflared.exe",
                 Path(prog_files) / "cloudflared" / "cloudflared.exe",
             ]
         )
 
-    for path in candidates:
+    for path in extra_candidates:
         if path.is_file():
             return str(path)
     return None
 
 
 class GlobalTunnelManager:
-    """Cloudflare Tunnel വഴി സൗജന്യ Global WSS ലിങ്ക് തുറക്കുകയും ഡ്രോപ്പ് ആയാൽ തനിയെ റീസ്റ്റാർട്ട് ചെയ്യുകയും ചെയ്യുന്നു."""
+    """Cloudflare Tunnel Global WSS ."""
 
     def __init__(self, local_port: int, base_dir: Path) -> None:
         self.local_port = local_port

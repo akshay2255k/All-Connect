@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/update_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class UpdatesScreen extends StatefulWidget {
   final UpdateService updateService;
@@ -69,51 +70,41 @@ class _UpdatesScreenState extends State<UpdatesScreen>
         final isChecking = stage == UpdateStage.checking;
         final pct = (u.progress * 100).round();
 
-        return Scaffold(
-          appBar: AppBar(
-            backgroundColor: const Color(0xFF0B101B),
-            elevation: 0,
-            title: const Text(
-              'App Updates',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-            ),
+        final p = MobileGlassPalette.of(context);
+        return LiquidGlassScaffold(
+          appBar: LiquidGlassAppBar(
+            title: 'App Updates',
             actions: [
               IconButton(
                 tooltip: 'Check for Updates',
                 onPressed: isChecking || isDownloading
                     ? null
                     : () => u.checkForUpdates(),
-                icon: const Icon(Icons.refresh_rounded),
+                icon: Icon(Icons.refresh_rounded, color: p.textPrimary),
               ),
             ],
           ),
           body: ListView(
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
             children: [
-              Container(
+              LiquidGlassCard(
                 padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: u.hasUpdateAvailable
-                        ? const Color(0xFF00D2B8).withValues(alpha: 0.45)
-                        : Colors.white.withValues(alpha: 0.08),
-                  ),
-                ),
+                borderRadius: 18,
+                borderOverride: u.hasUpdateAvailable
+                    ? p.primary.withValues(alpha: 0.5)
+                    : p.glassBorder,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
                       children: [
                         CircleAvatar(
-                          backgroundColor: const Color(0xFF00D2B8)
-                              .withValues(alpha: 0.14),
+                          backgroundColor: p.primary.withValues(alpha: 0.14),
                           child: Icon(
                             stage == UpdateStage.upToDate
                                 ? Icons.verified_rounded
                                 : Icons.system_update_rounded,
-                            color: const Color(0xFF00D2B8),
+                            color: p.primary,
                           ),
                         ),
                         const SizedBox(width: 12),
@@ -125,18 +116,18 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                                 rel != null
                                     ? 'Update ${rel.version} Available'
                                     : 'Current Version: ${UpdateService.currentVersion}',
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.w700,
-                                  color: Colors.white,
+                                  color: p.textPrimary,
                                 ),
                               ),
                               const SizedBox(height: 2),
                               Text(
                                 u.statusMessage,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
-                                  color: Colors.white60,
+                                  color: p.textSecondary,
                                 ),
                               ),
                             ],
@@ -150,7 +141,7 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                         _VersionPill(
                           label: 'Installed',
                           value: 'v${UpdateService.currentVersion}',
-                          color: Colors.white70,
+                          color: p.textPrimary,
                         ),
                         const SizedBox(width: 10),
                         _VersionPill(
@@ -158,9 +149,7 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                           value: rel != null
                               ? 'v${rel.version}'
                               : 'v${UpdateService.currentVersion}',
-                          color: rel != null
-                              ? const Color(0xFF00D2B8)
-                              : const Color(0xFF22C55E),
+                          color: rel != null ? p.primary : p.onlineColor,
                         ),
                         if (rel != null && rel.assetSizeBytes > 0) ...[
                           const SizedBox(width: 10),
@@ -180,12 +169,12 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                             ? null
                             : () => u.checkForUpdates(),
                         icon: isChecking
-                            ? const SizedBox(
+                            ? SizedBox(
                                 width: 16,
                                 height: 16,
                                 child: CircularProgressIndicator(
                                   strokeWidth: 2,
-                                  color: Color(0xFF00D2B8),
+                                  color: p.primary,
                                 ),
                               )
                             : const Icon(Icons.sync_rounded, size: 18),
@@ -201,32 +190,26 @@ class _UpdatesScreenState extends State<UpdatesScreen>
               ),
               if (rel != null) ...[
                 const SizedBox(height: 16),
-                Container(
+                LiquidGlassCard(
                   padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF131B2E),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.07),
-                    ),
-                  ),
+                  borderRadius: 18,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
+                      Text(
                         "What's New",
                         style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w700,
-                          color: Color(0xFF00D2B8),
+                          color: p.primary,
                         ),
                       ),
                       const SizedBox(height: 8),
                       Text(
                         rel.changelog,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12.5,
-                          color: Colors.white70,
+                          color: p.textPrimary,
                           height: 1.42,
                         ),
                       ),
@@ -237,8 +220,8 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                           child: LinearProgressIndicator(
                             value: u.totalBytes > 0 ? u.progress : null,
                             minHeight: 8,
-                            backgroundColor: Colors.white12,
-                            color: const Color(0xFF00D2B8),
+                            backgroundColor: p.glassBorder,
+                            color: p.primary,
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -247,18 +230,18 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                           children: [
                             Text(
                               '$pct% • ${UpdateService.formatMb(u.downloadedBytes)} / ${UpdateService.formatMb(u.totalBytes)}',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
-                                color: Colors.white,
+                                color: p.textPrimary,
                               ),
                             ),
                             Text(
                               UpdateService.formatSpeed(u.speedBytesPerSec),
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
-                                color: Color(0xFF00D2B8),
+                                color: p.primary,
                               ),
                             ),
                           ],
@@ -268,9 +251,9 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                           width: double.infinity,
                           child: OutlinedButton.icon(
                             style: OutlinedButton.styleFrom(
-                              foregroundColor: Colors.redAccent,
+                              foregroundColor: p.danger,
                               side: BorderSide(
-                                color: Colors.redAccent.withValues(alpha: 0.5),
+                                color: p.danger.withValues(alpha: 0.5),
                               ),
                             ),
                             onPressed: u.cancelDownload,
@@ -284,19 +267,17 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                             margin: const EdgeInsets.only(bottom: 10),
                             padding: const EdgeInsets.all(10),
                             decoration: BoxDecoration(
-                              color: const Color(0xFFF59E0B)
-                                  .withValues(alpha: 0.14),
+                              color: p.warning.withValues(alpha: 0.14),
                               borderRadius: BorderRadius.circular(10),
                               border: Border.all(
-                                color: const Color(0xFFF59E0B)
-                                    .withValues(alpha: 0.4),
+                                color: p.warning.withValues(alpha: 0.4),
                               ),
                             ),
-                            child: const Text(
-                              'Allow "Install unknown apps" permission when prompted to install this update directly.',
+                            child: Text(
+                              'Allow "Install Latest Version" permission when prompted to install this update directly.',
                               style: TextStyle(
                                 fontSize: 11.5,
-                                color: Colors.white70,
+                                color: p.textPrimary,
                               ),
                             ),
                           ),
@@ -305,8 +286,8 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                           height: 48,
                           child: FilledButton.icon(
                             style: FilledButton.styleFrom(
-                              backgroundColor: const Color(0xFF22C55E),
-                              foregroundColor: const Color(0xFF061311),
+                              backgroundColor: p.onlineColor,
+                              foregroundColor: Colors.white,
                             ),
                             onPressed: _handleInstall,
                             icon: const Icon(Icons.install_mobile_rounded),
@@ -322,8 +303,8 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                           height: 48,
                           child: FilledButton.icon(
                             style: FilledButton.styleFrom(
-                              backgroundColor: const Color(0xFF00D2B8),
-                              foregroundColor: const Color(0xFF0B101B),
+                              backgroundColor: p.primary,
+                              foregroundColor: Colors.white,
                             ),
                             onPressed: u.downloadUpdate,
                             icon: const Icon(Icons.download_rounded),
@@ -361,19 +342,20 @@ class _VersionPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.05),
+        color: p.glassFill,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+        border: Border.all(color: p.glassBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             label,
-            style: const TextStyle(fontSize: 10, color: Colors.white54),
+            style: TextStyle(fontSize: 10, color: p.textSecondary),
           ),
           Text(
             value,

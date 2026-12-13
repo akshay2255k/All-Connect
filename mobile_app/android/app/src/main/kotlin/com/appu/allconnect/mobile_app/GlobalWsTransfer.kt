@@ -204,7 +204,7 @@ internal class SimpleWebSocketClient(
             when (opcode) {
                 0x08 -> throw IOException("Global Tunnel closed by server")
                 0x09 -> {
-                    // Ping വന്നാൽ ഉടനെ Pong തിരിച്ചു അയക്കുന്നു
+ // Ping Pong 
                     sendFrame(0x0A, payload, payload.size)
                     continue
                 }
@@ -234,7 +234,7 @@ internal class SimpleWebSocketClient(
 }
 
 internal object GlobalWsTransfer {
-    private const val WS_CHUNK_SIZE = 512 * 1024 // 512 KB Global WSS ചങ്ക്
+ private const val WS_CHUNK_SIZE = 512 * 1024 // 512 KB Global WSS 
     private const val GLOBAL_MODE_LABEL = "Global Cloud (WSS Tunnel)"
 
     @Volatile

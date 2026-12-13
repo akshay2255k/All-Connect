@@ -90,9 +90,9 @@ data class TransferProgressEvent(
 
 object TurboTransferEngine {
     private const val PREFS_NAME = "all_connect_transfer_prefs"
-    private const val CHUNK_SIZE = 1024 * 1024 // 1 MB ചങ്ക്
-    private const val DUAL_THRESHOLD_BYTES = 4L * 1024L * 1024L // 4 MB+ ഫയലുകൾക്ക് Dual-Channel
-    private const val SOCKET_BUF_SIZE = 4 * 1024 * 1024 // 4 MB TCP ബഫർ
+ private const val CHUNK_SIZE = 1024 * 1024 // 1 MB 
+ private const val DUAL_THRESHOLD_BYTES = 4L * 1024L * 1024L // 4 MB+ Dual-Channel
+ private const val SOCKET_BUF_SIZE = 4 * 1024 * 1024 // 4 MB TCP 
     private const val USB_TUNNEL_PORT = 8769
 
     private const val TAG_CHUNK: Byte = 1
@@ -754,10 +754,10 @@ object TurboTransferEngine {
                 )
             )
 
-            // 1. ആദ്യം Local Wi-Fi (അല്ലെങ്കിൽ Direct TCP) നോക്കുന്നു
+ // 1. Local Wi-Fi ( Direct TCP) 
             val direct = tryOpenDirectTcpSocket(config)
             if (direct == null) {
-                // 2. ലോക്കൽ കിട്ടിയില്ലെങ്കിൽ തനിയെ Global Cloud WSS ടണൽ വഴി അയക്കുന്നു!
+ // 2. Global Cloud WSS !
                 if (config.globalWsUrl.isNotBlank()) {
                     GlobalWsTransfer.sendFiles(
                         context = context,

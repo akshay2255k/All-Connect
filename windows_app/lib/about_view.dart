@@ -179,7 +179,10 @@ class _WinGitHubPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-Future<void> showWindowsAboutDialog(BuildContext context) async {
+Future<void> showWindowsAboutDialog(
+  BuildContext context, {
+  Future<void> Function()? onUnpairPhone,
+}) async {
   final cs = Theme.of(context).colorScheme;
   await showDialog<void>(
     context: context,
@@ -312,7 +315,99 @@ Future<void> showWindowsAboutDialog(BuildContext context) async {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 22),
+                    const SizedBox(height: 18),
+                    if (onUnpairPhone != null) ...[
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFEF4444).withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color:
+                                const Color(0xFFEF4444).withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.link_off_rounded,
+                              color: Color(0xFFEF4444),
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Unpair Phone',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                  Text(
+                                    'Disconnect your phone, clear pairing data, and restart to the setup guide',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: const Color(0xFFEF4444),
+                                side: BorderSide(
+                                  color: const Color(0xFFEF4444)
+                                      .withValues(alpha: 0.6),
+                                ),
+                              ),
+                              onPressed: () async {
+                                final confirmed = await showDialog<bool>(
+                                  context: ctx,
+                                  builder: (dCtx) => AlertDialog(
+                                    title: const Text('Unpair Phone?'),
+                                    content: const Text(
+                                      'This will disconnect your phone, clear pairing data, and restart All Connect to the setup guide.',
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.of(dCtx).pop(false),
+                                        child: const Text('Cancel'),
+                                      ),
+                                      FilledButton(
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor:
+                                              const Color(0xFFDC2626),
+                                          foregroundColor: Colors.white,
+                                        ),
+                                        onPressed: () =>
+                                            Navigator.of(dCtx).pop(true),
+                                        child: const Text('Unpair & Restart'),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                if (confirmed == true) {
+                                  if (ctx.mounted) {
+                                    Navigator.of(ctx).pop();
+                                  }
+                                  await onUnpairPhone();
+                                }
+                              },
+                              icon: const Icon(Icons.link_off_rounded, size: 16),
+                              label: const Text('Unpair Phone'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                    ],
                     Center(
                       child: Text(
                         'Developed by Across',

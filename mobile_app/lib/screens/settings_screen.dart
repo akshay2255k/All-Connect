@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
 import '../services/update_service.dart';
+import '../theme/mobile_glass_theme.dart';
 import 'about_screen.dart';
 import 'permissions_hub_screen.dart';
 import 'updates_screen.dart';
@@ -186,10 +187,11 @@ class _SettingsScreenState extends State<SettingsScreen>
   }) {
     final prefOn = widget.connection.getBgPref(prefKey);
     final effectiveOn = prefOn && osGranted;
+    final p = MobileGlassPalette.of(context);
 
     return SwitchListTile(
       value: effectiveOn,
-      activeColor: const Color(0xFF00D2B8),
+      activeThumbColor: p.primary,
       onChanged: appEnabled
           ? (val) async {
               await widget.connection.setBgPref(prefKey, val);
@@ -242,9 +244,9 @@ class _SettingsScreenState extends State<SettingsScreen>
         !appEnabled
             ? '${effectiveOn ? "Saved ON" : "Saved OFF"} • Paused while service is OFF'
             : (effectiveOn ? subtitleActive : subtitleInactive),
-        style: const TextStyle(
+        style: TextStyle(
           fontSize: 12,
-          color: Colors.white60,
+          color: p.textSecondary,
         ),
       ),
     );
@@ -266,52 +268,100 @@ class _SettingsScreenState extends State<SettingsScreen>
         final dndOk = _perms['dndAccess'] == true;
         final allFilesOk = _perms['allFilesAccess'] == true;
 
-        final powerAccent =
-            appEnabled ? const Color(0xFF00D2B8) : const Color(0xFFEF4444);
+        final p = MobileGlassPalette.of(context);
+        final themeCtrl = MobileThemeScope.of(context);
+        final powerAccent = appEnabled ? p.primary : p.danger;
 
-        return Scaffold(
-          appBar: AppBar(
-            backgroundColor: const Color(0xFF0B101B),
-            elevation: 0,
-            title: const Text(
-              'Settings',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-          ),
+        return LiquidGlassScaffold(
+          appBar: const LiquidGlassAppBar(title: 'Settings'),
           body: ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
             children: [
-              const Text(
+              Text(
+                'APPEARANCE',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.1,
+                  color: p.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              LiquidGlassCard(
+                padding: EdgeInsets.zero,
+                borderRadius: 18,
+                child: SwitchListTile(
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 6,
+                  ),
+                  value: themeCtrl.isDark,
+                  activeThumbColor: p.primary,
+                  onChanged: (dark) => themeCtrl.setDarkMode(dark),
+                  secondary: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    transitionBuilder: (child, anim) =>
+                        RotationTransition(turns: anim, child: child),
+                    child: Container(
+                      key: ValueKey(themeCtrl.isDark),
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: p.primary.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        themeCtrl.isDark
+                            ? Icons.dark_mode_rounded
+                            : Icons.light_mode_rounded,
+                        color: p.primary,
+                        size: 22,
+                      ),
+                    ),
+                  ),
+                  title: Text(
+                    themeCtrl.isDark
+                        ? 'Dark Liquid Glass'
+                        : 'Light Liquid Glass',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 15,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  subtitle: Text(
+                    themeCtrl.isDark
+                        ? 'Smoked obsidian glass over custom wallpaper'
+                        : 'Frosted silver-white glass over custom wallpaper',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: p.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 22),
+              Text(
                 'MASTER POWER CONTROL',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 1.1,
-                  color: Colors.white54,
+                  color: p.textSecondary,
                 ),
               ),
               const SizedBox(height: 8),
-              AnimatedContainer(
-                duration: const Duration(milliseconds: 220),
-                decoration: BoxDecoration(
-                  color: appEnabled
-                      ? const Color(0xFF13222E)
-                      : const Color(0xFF1F1418),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(
-                    color: appEnabled
-                        ? const Color(0xFF00D2B8).withValues(alpha: 0.45)
-                        : const Color(0xFFEF4444).withValues(alpha: 0.4),
-                    width: 1.2,
-                  ),
-                ),
+              LiquidGlassCard(
+                padding: EdgeInsets.zero,
+                borderRadius: 18,
+                borderOverride: powerAccent.withValues(alpha: 0.45),
                 child: SwitchListTile(
                   contentPadding: const EdgeInsets.symmetric(
                     horizontal: 14,
                     vertical: 8,
                   ),
                   value: appEnabled,
-                  activeColor: const Color(0xFF00D2B8),
+                  activeThumbColor: p.primary,
                   onChanged: (val) async {
                     await widget.connection.setAppServiceEnabled(val);
                   },
@@ -330,7 +380,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                   ),
                   title: Row(
                     children: [
-                      const Flexible(
+                      Flexible(
                         child: Text(
                           'All Connect Service',
                           maxLines: 1,
@@ -338,6 +388,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           style: TextStyle(
                             fontWeight: FontWeight.w700,
                             fontSize: 15,
+                            color: p.textPrimary,
                           ),
                         ),
                       ),
@@ -348,9 +399,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
-                          color: (appEnabled
-                                  ? const Color(0xFF22C55E)
-                                  : const Color(0xFFEF4444))
+                          color: (appEnabled ? p.onlineColor : p.danger)
                               .withValues(alpha: 0.16),
                           borderRadius: BorderRadius.circular(8),
                         ),
@@ -359,9 +408,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           style: TextStyle(
                             fontSize: 10,
                             fontWeight: FontWeight.w800,
-                            color: appEnabled
-                                ? const Color(0xFF22C55E)
-                                : const Color(0xFFEF4444),
+                            color: appEnabled ? p.onlineColor : p.danger,
                           ),
                         ),
                       ),
@@ -373,33 +420,28 @@ class _SettingsScreenState extends State<SettingsScreen>
                       appEnabled
                           ? 'Active • Turn OFF to stop every service & shut down app'
                           : 'Shut down • Turn ON to restart sync & background services',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: Colors.white60,
+                        color: p.textSecondary,
                       ),
                     ),
                   ),
                 ),
               ),
               const SizedBox(height: 24),
-              const Text(
+              Text(
                 'CONTROLS',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 1.1,
-                  color: Colors.white54,
+                  color: p.textSecondary,
                 ),
               ),
               const SizedBox(height: 8),
-              Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.08),
-                  ),
-                ),
+              LiquidGlassCard(
+                padding: EdgeInsets.zero,
+                borderRadius: 18,
                 child: ListTile(
                   contentPadding: const EdgeInsets.symmetric(
                     horizontal: 16,
@@ -408,25 +450,29 @@ class _SettingsScreenState extends State<SettingsScreen>
                   leading: Container(
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF00D2B8).withValues(alpha: 0.14),
+                      color: p.primary.withValues(alpha: 0.14),
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    child: const Icon(
+                    child: Icon(
                       Icons.tune_rounded,
-                      color: Color(0xFF00D2B8),
+                      color: p.primary,
                     ),
                   ),
-                  title: const Text(
+                  title: Text(
                     'Feature Controller Settings',
-                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 15,
+                      color: p.textPrimary,
+                    ),
                   ),
-                  subtitle: const Text(
+                  subtitle: Text(
                     'Turn individual features ON or OFF',
-                    style: TextStyle(fontSize: 12, color: Colors.white60),
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
                   ),
-                  trailing: const Icon(
+                  trailing: Icon(
                     Icons.chevron_right_rounded,
-                    color: Colors.white54,
+                    color: p.textSecondary,
                   ),
                   onTap: () {
                     Navigator.of(context).push(
@@ -440,26 +486,21 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ),
               ),
               const SizedBox(height: 24),
-              const Text(
+              Text(
                 'BACKGROUND SYNC & PERMISSIONS',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 1.1,
-                  color: Colors.white54,
+                  color: p.textSecondary,
                 ),
               ),
               const SizedBox(height: 8),
               Opacity(
                 opacity: appEnabled ? 1.0 : 0.55,
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF131B2E),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.08),
-                    ),
-                  ),
+                child: LiquidGlassCard(
+                  padding: EdgeInsets.zero,
+                  borderRadius: 18,
                   child: Column(
                     children: [
                       _buildPermissionToggleTile(
@@ -608,33 +649,33 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ),
               ),
               const SizedBox(height: 12),
-              Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: const Color(0xFF00D2B8).withValues(alpha: 0.25),
-                  ),
-                ),
+              LiquidGlassCard(
+                padding: EdgeInsets.zero,
+                borderRadius: 18,
+                borderOverride: p.primary.withValues(alpha: 0.35),
                 child: ListTile(
-                  leading: const CircleAvatar(
-                    backgroundColor: Color(0x2200D2B8),
+                  leading: CircleAvatar(
+                    backgroundColor: p.primary.withValues(alpha: 0.16),
                     child: Icon(
                       Icons.checklist_rtl_rounded,
-                      color: Color(0xFF00D2B8),
+                      color: p.primary,
                     ),
                   ),
-                  title: const Text(
+                  title: Text(
                     'Permissions Hub (All Devices)',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: p.textPrimary,
+                    ),
                   ),
-                  subtitle: const Text(
+                  subtitle: Text(
                     'Direct shortcuts to Battery, Auto-Start, Bluetooth, Files & more',
-                    style: TextStyle(fontSize: 12, color: Colors.white60),
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
                   ),
-                  trailing: const Icon(
+                  trailing: Icon(
                     Icons.chevron_right_rounded,
-                    color: Colors.white54,
+                    color: p.textSecondary,
                   ),
                   onTap: () {
                     Navigator.of(context).push(
@@ -647,44 +688,39 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ),
               ),
               const SizedBox(height: 12),
-              Container(
+              LiquidGlassCard(
                 padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: const Color(0xFF38BDF8).withValues(alpha: 0.28),
-                  ),
-                ),
+                borderRadius: 18,
+                borderOverride: const Color(0xFF38BDF8).withValues(alpha: 0.35),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Row(
+                    Row(
                       children: [
-                        Icon(
+                        const Icon(
                           Icons.account_balance_wallet_rounded,
                           color: Color(0xFF38BDF8),
                           size: 19,
                         ),
-                        SizedBox(width: 8),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             'UPI / Google Pay Safe Mode',
                             style: TextStyle(
                               fontSize: 13.5,
                               fontWeight: FontWeight.w700,
-                              color: Colors.white,
+                              color: p.textPrimary,
                             ),
                           ),
                         ),
                       ],
                     ),
                     const SizedBox(height: 6),
-                    const Text(
+                    Text(
                       'Banking & UPI apps (GPay, PhonePe, Paytm) may block transactions if Accessibility Service is active on sideloaded apps. Core All Connect features work 100% without Accessibility — only Remote Touch uses it.',
                       style: TextStyle(
                         fontSize: 11.5,
-                        color: Colors.white60,
+                        color: p.textSecondary,
                         height: 1.35,
                       ),
                     ),
@@ -708,41 +744,37 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ),
               ),
               const SizedBox(height: 24),
-              const Text(
+              Text(
                 'SECURITY & DEVICE',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 1.1,
-                  color: Colors.white54,
+                  color: p.textSecondary,
                 ),
               ),
               const SizedBox(height: 8),
-              Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.08),
-                  ),
-                ),
+              LiquidGlassCard(
+                padding: EdgeInsets.zero,
+                borderRadius: 18,
                 child: Column(
                   children: [
-                    const ListTile(
+                    ListTile(
                       leading: Icon(
                         Icons.shield_rounded,
-                        color: Color(0xFF00D2B8),
+                        color: p.primary,
                       ),
                       title: Text(
                         'Encryption',
                         style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
                         ),
                       ),
                       subtitle: Text(
                         'X25519 Key Exchange • AES-256-GCM',
-                        style: TextStyle(fontSize: 12, color: Colors.white60),
+                        style: TextStyle(fontSize: 12, color: p.textSecondary),
                       ),
                     ),
                     Divider(
@@ -750,74 +782,51 @@ class _SettingsScreenState extends State<SettingsScreen>
                       color: Colors.white.withValues(alpha: 0.06),
                     ),
                     ListTile(
-                      leading: const Icon(
+                      leading: Icon(
                         Icons.laptop_windows_rounded,
-                        color: Colors.white70,
+                        color: p.textSecondary,
                       ),
-                      title: const Text(
+                      title: Text(
                         'Paired Laptop',
                         style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
                         ),
                       ),
                       subtitle: Text(
                         pc != null
                             ? '${pc.pcName} (${pc.ip}:${pc.port})'
                             : 'No device paired',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
-                          color: Colors.white60,
+                          color: p.textSecondary,
                         ),
                       ),
                     ),
                     if (pc != null) ...[
                       Divider(
                         height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
+                        color: p.glassBorder.withValues(alpha: 0.4),
                       ),
                       ListTile(
-                        leading: const Icon(
+                        leading: Icon(
                           Icons.fingerprint_rounded,
-                          color: Colors.white70,
+                          color: p.primary,
                         ),
-                        title: const Text(
-                          'Device Fingerprint',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        subtitle: Text(
-                          pc.fingerprint,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Colors.white60,
-                          ),
-                        ),
-                      ),
-                      Divider(
-                        height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                      ListTile(
-                        leading: const Icon(
-                          Icons.fingerprint_rounded,
-                          color: Color(0xFF00D2B8),
-                        ),
-                        title: const Text(
+                        title: Text(
                           'Re-enroll Biometric Unlock',
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w600,
-                            color: Colors.white,
+                            color: p.textPrimary,
                           ),
                         ),
                         subtitle: Text(
                           widget.connection.unlockEnrolled
                               ? 'Reset hardware unlock key and re-approve on PC'
                               : 'Enroll this phone for Boot / Lock Screen unlock',
-                          style: const TextStyle(fontSize: 12, color: Colors.white54),
+                          style: TextStyle(fontSize: 12, color: p.textSecondary),
                         ),
                         onTap: () async {
                           final messenger = ScaffoldMessenger.of(context);
@@ -852,20 +861,21 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 ? const Color(0xFF22C55E)
                                 : const Color(0xFF38BDF8),
                           ),
-                          title: const Text(
+                          title: Text(
                             'PC Bluetooth Auto-Pair',
                             style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w600,
+                              color: p.textPrimary,
                             ),
                           ),
                           subtitle: Text(
                             widget.connection.pcBtBonded
                                 ? 'Bonded with ${widget.connection.pcBtName.isNotEmpty ? widget.connection.pcBtName : widget.connection.pcBtMac}'
                                 : 'Tap to pair PC Bluetooth for Calls & Audio',
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12,
-                              color: Colors.white60,
+                              color: p.textSecondary,
                             ),
                           ),
                           trailing: Container(
@@ -919,9 +929,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                             color: Colors.redAccent,
                           ),
                         ),
-                        subtitle: const Text(
+                        subtitle: Text(
                           'Remove saved keys and disconnect',
-                          style: TextStyle(fontSize: 12, color: Colors.white54),
+                          style: TextStyle(fontSize: 12, color: p.textSecondary),
                         ),
                         onTap: () async {
                           await widget.connection.unpair();
@@ -966,11 +976,12 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 ),
                             ],
                           ),
-                          title: const Text(
+                          title: Text(
                             'Updates',
                             style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w600,
+                              color: p.textPrimary,
                             ),
                           ),
                           subtitle: Text(
@@ -979,9 +990,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 : 'Check GitHub Releases for app updates',
                             style: TextStyle(
                               fontSize: 12,
-                              color: hasUpd
-                                  ? const Color(0xFF22C55E)
-                                  : Colors.white54,
+                              color: hasUpd ? p.onlineColor : p.textSecondary,
                             ),
                           ),
                           trailing: Row(
@@ -993,22 +1002,22 @@ class _SettingsScreenState extends State<SettingsScreen>
                                   vertical: 3,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: Colors.white.withValues(alpha: 0.07),
+                                  color: p.textPrimary.withValues(alpha: 0.08),
                                   borderRadius: BorderRadius.circular(8),
                                 ),
-                                child: const Text(
+                                child: Text(
                                   'v${UpdateService.currentVersion}',
                                   style: TextStyle(
                                     fontSize: 11,
                                     fontWeight: FontWeight.w700,
-                                    color: Colors.white70,
+                                    color: p.textSecondary,
                                   ),
                                 ),
                               ),
                               const SizedBox(width: 4),
-                              const Icon(
+                              Icon(
                                 Icons.chevron_right_rounded,
-                                color: Colors.white54,
+                                color: p.textSecondary,
                               ),
                             ],
                           ),
@@ -1029,24 +1038,25 @@ class _SettingsScreenState extends State<SettingsScreen>
                       color: Colors.white.withValues(alpha: 0.06),
                     ),
                     ListTile(
-                      leading: const Icon(
+                      leading: Icon(
                         Icons.info_outline_rounded,
-                        color: Color(0xFF00D2B8),
+                        color: p.primary,
                       ),
-                      title: const Text(
+                      title: Text(
                         'About All Connect',
                         style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
                         ),
                       ),
-                      subtitle: const Text(
+                      subtitle: Text(
                         'Features, permissions, privacy & developer info',
-                        style: TextStyle(fontSize: 12, color: Colors.white54),
+                        style: TextStyle(fontSize: 12, color: p.textSecondary),
                       ),
-                      trailing: const Icon(
+                      trailing: Icon(
                         Icons.chevron_right_rounded,
-                        color: Colors.white54,
+                        color: p.textSecondary,
                       ),
                       onTap: () {
                         Navigator.of(context).push(
@@ -1063,26 +1073,20 @@ class _SettingsScreenState extends State<SettingsScreen>
               const SizedBox(height: 20),
               Center(child: SocialLinksRow(connection: widget.connection)),
               const SizedBox(height: 14),
-              Container(
+              LiquidGlassCard(
                 padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.06),
-                  ),
-                ),
-                child: const Row(
+                borderRadius: 16,
+                child: Row(
                   children: [
                     Icon(
                       Icons.info_outline_rounded,
-                      color: Colors.white54,
+                      color: p.textSecondary,
                       size: 20,
                     ),
-                    SizedBox(width: 12),
+                    const SizedBox(width: 12),
                     Text(
                       'All Connect • Version 1.0.0',
-                      style: TextStyle(fontSize: 13, color: Colors.white70),
+                      style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],
                 ),
@@ -1102,26 +1106,22 @@ class FeatureControllerScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return ListenableBuilder(
       listenable: connection,
       builder: (context, _) {
         final isOnline = connection.isOnline;
         final appEnabled = connection.appServiceEnabled;
 
-        return Scaffold(
-          appBar: AppBar(
-            backgroundColor: const Color(0xFF0B101B),
-            elevation: 0,
-            title: const Text(
-              'Feature Controller Settings',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-            ),
+        return LiquidGlassScaffold(
+          appBar: LiquidGlassAppBar(
+            title: 'Feature Controller Settings',
             actions: [
               if (isOnline && appEnabled)
                 IconButton(
                   tooltip: 'Sync Settings',
                   onPressed: connection.refreshSettings,
-                  icon: const Icon(Icons.refresh_rounded),
+                  icon: Icon(Icons.refresh_rounded, color: p.textPrimary),
                 ),
             ],
           ),
@@ -1129,56 +1129,46 @@ class FeatureControllerScreen extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
             children: [
               if (!appEnabled)
-                Container(
+                LiquidGlassCard(
                   margin: const EdgeInsets.only(bottom: 14),
                   padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFEF4444).withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: const Color(0xFFEF4444).withValues(alpha: 0.35),
-                    ),
-                  ),
-                  child: const Row(
+                  borderRadius: 14,
+                  borderOverride: p.danger.withValues(alpha: 0.45),
+                  child: Row(
                     children: [
                       Icon(
                         Icons.power_off_rounded,
-                        color: Color(0xFFEF4444),
+                        color: p.danger,
                         size: 20,
                       ),
-                      SizedBox(width: 10),
+                      const SizedBox(width: 10),
                       Expanded(
                         child: Text(
                           'All Connect is Powered OFF. All features and background services are stopped.',
-                          style: TextStyle(fontSize: 13, color: Colors.white70),
+                          style: TextStyle(fontSize: 13, color: p.textPrimary),
                         ),
                       ),
                     ],
                   ),
                 )
               else if (!isOnline)
-                Container(
+                LiquidGlassCard(
                   margin: const EdgeInsets.only(bottom: 14),
                   padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: const Color(0xFFF59E0B).withValues(alpha: 0.35),
-                    ),
-                  ),
-                  child: const Row(
+                  borderRadius: 14,
+                  borderOverride: p.warning.withValues(alpha: 0.45),
+                  child: Row(
                     children: [
                       Icon(
                         Icons.wifi_off_rounded,
-                        color: Color(0xFFF59E0B),
+                        color: p.warning,
                         size: 20,
                       ),
-                      SizedBox(width: 10),
+                      const SizedBox(width: 10),
                       Expanded(
                         child: Text(
                           'Connect to your laptop to toggle features ON or OFF.',
-                          style: TextStyle(fontSize: 13, color: Colors.white70),
+                          style: TextStyle(fontSize: 13, color: p.textPrimary),
                         ),
                       ),
                     ],
@@ -1188,38 +1178,36 @@ class FeatureControllerScreen extends StatelessWidget {
                 final enabled =
                     appEnabled && (connection.toggles[item.keyName] ?? false);
 
-                return Container(
+                return LiquidGlassCard(
                   margin: const EdgeInsets.only(bottom: 10),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF131B2E),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.06),
-                    ),
-                  ),
+                  padding: EdgeInsets.zero,
+                  enableBlur: false,
+                  borderRadius: 16,
                   child: SwitchListTile(
                     value: enabled,
+                    activeThumbColor: p.primary,
                     onChanged: isOnline && appEnabled
                         ? (val) => connection.setFeatureToggle(item.keyName, val)
                         : null,
                     secondary: Icon(
                       item.icon,
                       color: isOnline && appEnabled && enabled
-                          ? const Color(0xFF00D2B8)
-                          : Colors.white38,
+                          ? p.primary
+                          : p.textSecondary,
                     ),
                     title: Text(
                       item.title,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
                       ),
                     ),
                     subtitle: Text(
                       item.subtitle,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: Colors.white54,
+                        color: p.textSecondary,
                       ),
                     ),
                   ),

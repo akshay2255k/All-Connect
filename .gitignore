@@ -1,0 +1,34 @@
+# Secrets & Signing Keys (NEVER commit)
+mobile_app/android/key.properties
+*.jks
+*.keystore
+
+# Release & Build Outputs
+release/
+pc_engine_dist/
+pc_engine_build/
+windows_app/build/
+mobile_app/build/
+installer/Output/
+
+# Tooling & Caches
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+**/__pycache__/
+*.pyc
+pc_engine/venv/
+pc_engine/pairing_qr.png
+pc_engine/*.log
+pc_engine/unlock_blob_*.bin
+pc_engine/unlock_enrollment_staging.json
+
+# Private pairing keys, logs & cache (do not upload to GitHub)
+pc_engine/__pycache__/
+pc_engine/server.log
+pc_engine/paired_devices.json
+pc_engine/transfer_keys.json
+pc_engine/unlock_enrollment_staging.json
+pc_engine/pairing_qr.png
+pc_engine/bt_paired_state.json
+pc_engine/favorite_apps.json

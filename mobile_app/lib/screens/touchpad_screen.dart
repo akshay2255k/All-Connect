@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class TouchpadScreen extends StatefulWidget {
   final ConnectionService connection;
@@ -177,7 +178,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       return;
     }
 
-    // ബോക്സ് കാലിയായിരിക്കുമ്പോൾ Backspace അടിച്ചാൽ ലാപ്പിൽ Backspace പോകും
+    // Send Backspace to PC when Backspace is pressed on an empty field
     if (value.isEmpty && _lastSyncedText.isEmpty) {
       _enqueueKeyAction(() => widget.connection.sendKeyboardKey('backspace'));
       _resetInputController();
@@ -273,15 +274,10 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       builder: (context, _) {
         final isOnline = widget.connection.isOnline;
 
-        return Scaffold(
-          resizeToAvoidBottomInset: true,
-          appBar: AppBar(
-            backgroundColor: const Color(0xFF0B101B),
-            elevation: 0,
-            title: const Text(
-              'Touchpad & Keyboard',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-            ),
+        final p = MobileGlassPalette.of(context);
+        return LiquidGlassScaffold(
+          appBar: LiquidGlassAppBar(
+            title: 'Touchpad & Keyboard',
             actions: [
               IconButton(
                 tooltip: 'Arrow Keys',
@@ -292,9 +288,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                 },
                 icon: Icon(
                   Icons.gamepad_rounded,
-                  color: _showArrows
-                      ? const Color(0xFF00D2B8)
-                      : Colors.white70,
+                  color: _showArrows ? p.primary : p.textPrimary,
                 ),
               ),
               IconButton(

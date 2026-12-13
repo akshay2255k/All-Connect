@@ -10,7 +10,9 @@ import sys
 import threading
 import time
 
-BASE_DIR = Path(__file__).resolve().parent
+from app_paths import get_data_dir, is_frozen
+
+BASE_DIR = get_data_dir()
 POPUP_LOG_PATH = BASE_DIR / "notification_popup.log"
 DEFAULT_IPC_PORT = 8767
 
@@ -37,7 +39,7 @@ _CODE_CANDIDATE_RE = re.compile(
 
 
 def extract_otp_code(title: str, text: str) -> str:
-    """നോട്ടിഫിക്കേഷനിൽ നിന്ന് യഥാർത്ഥ OTP മാത്രം വേർതിരിച്ചെടുക്കുന്നു."""
+    """ OTP ."""
     combined = f"{title} {text}".strip()
     if not combined:
         return ""
@@ -84,7 +86,7 @@ def _find_python_exe() -> Path:
 
 
 def _send_reply_ipc(notif_key: str, reply_text: str, ipc_port: int = DEFAULT_IPC_PORT) -> tuple[bool, str]:
-    """പോപ്പ്-അപ്പിൽ ടൈപ്പ് ചെയ്ത മറുപടി ലോക്കൽ IPC വഴി server.py-ലേക്ക് അയക്കുന്നു."""
+    """- IPC server.py- ."""
     payload = {
         "action": "reply_notification",
         "notif_key": notif_key,
@@ -112,7 +114,7 @@ def _send_reply_ipc(notif_key: str, reply_text: str, ipc_port: int = DEFAULT_IPC
 
 
 def _send_call_action_ipc(call_action: str, ipc_port: int = DEFAULT_IPC_PORT) -> None:
-    """കോളുമായി ബന്ധപ്പെട്ട Answer / Decline / Ignore ആക്ഷൻ IPC വഴി server.py-ലേക്ക് അയക്കുന്നു."""
+    """ Answer / Decline / Ignore IPC server.py- ."""
     payload = {
         "action": "call_action",
         "command": call_action,
@@ -133,7 +135,7 @@ def _send_simple_ipc(action_name: str, ipc_port: int = DEFAULT_IPC_PORT) -> None
 
 
 class NotificationPopupManager:
-    """ഡെഡിക്കേറ്റഡ് PyQt6 വർക്കർ പ്രോസസ്സ് വഴി പ്രീമിയം ഡെസ്ക്ടോപ്പ് പോപ്പ്-അപ്പ് കാണിക്കുന്നു."""
+    """ PyQt6 - ."""
 
     def __init__(self, max_history: int = 50, ipc_port: int = DEFAULT_IPC_PORT) -> None:
         self._history: deque[dict] = deque(maxlen=max_history)
@@ -185,14 +187,25 @@ class NotificationPopupManager:
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
         try:
-            self._proc = subprocess.Popen(
-                [
+            if is_frozen():
+                cmd = [
+                    str(Path(sys.executable).resolve()),
+                    "--mode",
+                    "popup",
+                    "--ui-worker",
+                    "--ipc-port",
+                    str(self._ipc_port),
+                ]
+            else:
+                cmd = [
                     str(target_exe),
                     str(script_path),
                     "--ui-worker",
                     "--ipc-port",
                     str(self._ipc_port),
-                ],
+                ]
+            self._proc = subprocess.Popen(
+                cmd,
                 **kwargs,
             )
             return self._proc
@@ -335,7 +348,7 @@ class NotificationPopupManager:
 
 
 def _pick_app_theme(app_name: str, package_name: str, has_otp: bool) -> tuple[str, str, str]:
-    """(accent_hex, badge_bg_rgba, glyph_letter) തിരിച്ചുതരുന്നു."""
+    """(accent_hex, badge_bg_rgba, glyph_letter) ."""
     if has_otp:
         return "#F59E0B", "rgba(245, 158, 11, 0.16)", "🔑"
     low = f"{app_name} {package_name}".lower()
@@ -506,7 +519,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             card_layout.addLayout(header_row)
 
-            # 2. Message Content (എല്ലാ യൂണികോഡ് ഫോണ്ടും മലയാളവും ഇമോജിയും സപ്പോർട്ട്)
+            # 2. Message Content ( )
             content_col = QVBoxLayout()
             content_col.setSpacing(3)
             content_col.setContentsMargins(2, 0, 2, 0)
@@ -525,7 +538,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             card_layout.addLayout(content_col)
 
-            # 3. OTP Bar (OTP ഉള്ളപ്പോൾ മാത്രം കാണിക്കും)
+            # 3. OTP Bar (OTP )
             self.otp_frame = QFrame(self.card)
             self.otp_frame.setObjectName("OtpFrame")
             otp_layout = QHBoxLayout(self.otp_frame)
@@ -545,7 +558,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             card_layout.addWidget(self.otp_frame)
             self.otp_frame.hide()
 
-            # 4. Direct Reply Bar (റിപ്ലൈ കൊടുക്കാൻ പറ്റുന്ന ആപ്പുകൾക്ക് മാത്രം)
+            # 4. Direct Reply Bar ( )
             self.reply_frame = QFrame(self.card)
             self.reply_frame.setObjectName("ReplyFrame")
             reply_layout = QHBoxLayout(self.reply_frame)
@@ -1199,7 +1212,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
     app.exec()
 
 
-if __name__ == "__main__":
+def run_cli_main() -> None:
     port = DEFAULT_IPC_PORT
     if "--ipc-port" in sys.argv:
         idx = sys.argv.index("--ipc-port")
@@ -1216,11 +1229,15 @@ if __name__ == "__main__":
         mgr.show_notification(
             app_name="WhatsApp",
             package_name="com.whatsapp",
-            title="𝓐𝓴𝓼𝓱𝓪𝔂 🔥 അപ്പുകുട്ടൻ",
-            text="എടാ എവിടെയാ ഉള്ളത്? പുതിയ പ്രീമിയം പോപ്പ്-അപ്പ് & മലയാളം ഫോണ്ട് എങ്ങനെയുണ്ട്? 😄🚀",
+            title="𝓐𝓴𝓼𝓱𝓪𝔂 🔥 ",
+            text=" ? - & ? 😄🚀",
             notif_key="test-key-1",
             can_reply=True,
         )
         print("Premium popup sent! Check bottom-right corner for 8 seconds...")
         time.sleep(8.5)
         mgr.stop()
+
+
+if __name__ == "__main__":
+    run_cli_main()

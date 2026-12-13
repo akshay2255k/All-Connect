@@ -74,7 +74,7 @@ class ClipboardAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_ANNOUNCEMENT -> {
                 if (combined.contains("copied") ||
                     combined.contains("clipboard") ||
-                    combined.contains("കോപ്പി")
+                    combined.contains("copy")
                 ) {
                     return true
                 }
@@ -118,7 +118,7 @@ class ClipboardAccessibilityService : AccessibilityService() {
         val cleaned = value.replace("copyright", "")
         return cleaned.contains("copy") ||
             cleaned.contains("copied") ||
-            cleaned.contains("കോപ്പി")
+            cleaned.contains("copy")
     }
 
     override fun onInterrupt() {

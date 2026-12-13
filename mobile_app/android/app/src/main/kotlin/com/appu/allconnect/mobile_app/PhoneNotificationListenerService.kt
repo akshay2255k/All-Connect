@@ -142,7 +142,7 @@ class PhoneNotificationListenerService : NotificationListenerService() {
                     updatedAt = nowMs
                 )
 
-                if (hasFreeForm && (titleLower.contains("reply") || titleLower.contains("മറുപടി"))) {
+                if (hasFreeForm && (titleLower.contains("reply"))) {
                     return holder
                 }
                 if (hasFreeForm && fallbackAction == null) {

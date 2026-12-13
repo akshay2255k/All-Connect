@@ -35,7 +35,7 @@ if sys.platform == "win32":
         ]
 
     def _get_physical_screen_size() -> tuple[int, int]:
-        """DPI സ്കെയിലിംഗ് ഉണ്ടെങ്കിലും പ്രൈമറി മോണിറ്ററിന്റെ യഥാർത്ഥ പിക്സൽ വലുപ്പം കണ്ടെത്തുന്നു."""
+        """DPI ."""
         try:
             hdc = user32.GetDC(0)
             if hdc:
@@ -128,8 +128,8 @@ def capture_screen_jpeg(
     quality: int = 60,
 ) -> tuple[str, int, int, bytes]:
     """
-    ലാപ്പിന്റെ പ്രൈമറി സ്ക്രീൻ ക്യാപ്ചർ ചെയ്ത് JPEG ബേസ്64 ആക്കുന്നു.
-    തിരിച്ചു നൽകുന്നത്: (jpg_b64, stream_w, stream_h, raw_jpeg_bytes)
+    JPEG 64 .
+    : (jpg_b64, stream_w, stream_h, raw_jpeg_bytes)
     """
     try:
         img = _grab_win32_gdi()

@@ -20,9 +20,9 @@ from transfer_popup import TransferPopupManager
 
 DEFAULT_TRANSFER_PORT = 8766
 MAGIC_HEADER = b"ACFT"
-CHUNK_SIZE = 1024 * 1024  # 1 MB ലോക്കൽ ചങ്ക്
-WS_CHUNK_SIZE = 512 * 1024  # 512 KB ഗ്ലോബൽ WSS ചങ്ക്
-DUAL_THRESHOLD_BYTES = 4 * 1024 * 1024  # 4 MB+ ഫയലുകൾക്ക് Dual-Channel
+CHUNK_SIZE = 1024 * 1024 # 1 MB 
+WS_CHUNK_SIZE = 512 * 1024 # 512 KB WSS 
+DUAL_THRESHOLD_BYTES = 4 * 1024 * 1024 # 4 MB+ Dual-Channel
 MAX_FRAME_LEN = 4 * 1024 * 1024 + 1024
 DISK_BUFFER_BYTES = 4 * 1024 * 1024
 SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
@@ -131,7 +131,7 @@ class _DualSendSession:
 
 
 class TransferKeyStore:
-    """ഓരോ പെയർ ചെയ്ത ഫോണിനും 256-bit AES ടർബോ ട്രാൻസ്ഫർ കീ സുരക്ഷിതമായി സൂക്ഷിക്കുന്നു."""
+    """ 256-bit AES ."""
 
     def __init__(self, store_path: Path):
         self.store_path = store_path
@@ -232,7 +232,7 @@ def _encrypt_tagged_chunk(
 
 
 class FileTransferServer:
-    """Raw TCP (Local + Dual USB) + Global Cloud WSS 2-വേ അൾട്രാ-ഫാസ്റ്റ് സെർവർ."""
+    """Raw TCP (Local + Dual USB) + Global Cloud WSS 2- - ."""
 
     def __init__(
         self,
@@ -255,7 +255,7 @@ class FileTransferServer:
     def register_outgoing_batch(
         self, raw_paths: list[str], target_dir: str = ""
     ) -> OutgoingBatch:
-        """ലാപ്പിൽ നിന്ന് ഫോണിലേക്ക് അയക്കാനുള്ള ഫയലുകൾ രജിസ്റ്റർ ചെയ്യുന്നു."""
+        """ ."""
         now = time.time()
         expired = [
             bid
@@ -330,7 +330,7 @@ class FileTransferServer:
         await self._ws_send_encrypted_bytes(websocket, aesgcm, nonces, plain)
 
     async def handle_ws_transfer(self, websocket) -> None:
-        """Cloudflare Tunnel (/transfer) വഴിയുള്ള 2-Way ഗ്ലോബൽ ഫയൽ ട്രാൻസ്ഫർ."""
+        """Cloudflare Tunnel (/transfer) 2-Way ."""
         try:
             hello_raw = await asyncio.wait_for(websocket.recv(), timeout=15.0)
             if isinstance(hello_raw, (bytes, bytearray)):
@@ -669,7 +669,7 @@ class FileTransferServer:
                 await asyncio.to_thread(current_fh.close)
                 current_fh = None
 
-                # EOF മാർക്കർ (0-byte എൻക്രിപ്റ്റഡ് ഫ്രെയിം)
+                # EOF (0-byte )
                 await self._ws_send_encrypted_bytes(websocket, aesgcm, nonces, b"")
 
                 ack_raw = await self._ws_read_encrypted(websocket, aesgcm)

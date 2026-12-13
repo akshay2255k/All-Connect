@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class MacroButtonItem {
   final String id;
@@ -343,19 +344,15 @@ class _MacroDeckScreenState extends State<MacroDeckScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0B101B),
-        elevation: 0,
-        title: const Text(
-          'Custom Macro Deck',
-          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-        ),
+    final p = MobileGlassPalette.of(context);
+    return LiquidGlassScaffold(
+      appBar: LiquidGlassAppBar(
+        title: 'Custom Macro Deck',
         actions: [
           IconButton(
             tooltip: 'Add Macro',
             onPressed: () => _openEditor(),
-            icon: const Icon(Icons.add_rounded),
+            icon: Icon(Icons.add_rounded, color: p.textPrimary),
           ),
         ],
       ),

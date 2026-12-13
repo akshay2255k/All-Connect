@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class PhotoOcrScreen extends StatefulWidget {
   final ConnectionService connection;
@@ -85,16 +86,8 @@ class _PhotoOcrScreenState extends State<PhotoOcrScreen> {
   Widget build(BuildContext context) {
     final hasText = _textController.text.trim().isNotEmpty;
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF0B101B),
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0B101B),
-        elevation: 0,
-        title: const Text(
-          'Instant Photo OCR',
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
-      ),
+    return LiquidGlassScaffold(
+      appBar: const LiquidGlassAppBar(title: 'Instant Photo OCR'),
       body: Padding(
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
         child: Column(

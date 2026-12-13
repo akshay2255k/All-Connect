@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class PresentationRemoteScreen extends StatefulWidget {
   final ConnectionService connection;
@@ -142,15 +143,9 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF0B101B),
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0B101B),
-        elevation: 0,
-        title: const Text(
-          'Presentation Remote',
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
+    return LiquidGlassScaffold(
+      appBar: LiquidGlassAppBar(
+        title: 'Presentation Remote',
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),

@@ -407,7 +407,7 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
-  /// മാസ്റ്റർ പവർ ബട്ടൺ OFF ആക്കിയാൽ എല്ലാ ബാക്ക്ഗ്രൗണ്ട് സർവീസുകളും നിർത്തി ആപ്പ് ഫുൾ ഷട്ട്ഡൗൺ ആകും.
+  /// When Master Power is OFF, stops all background services and shuts down the app.
   Future<void> setAppServiceEnabled(bool enabled) async {
     if (_appServiceEnabled == enabled) {
       return;
@@ -428,7 +428,7 @@ class ConnectionService extends ChangeNotifier {
       _closeSocketOnly(notify: false);
       notifyListeners();
 
-      // സോക്കറ്റ് ക്ലോസ് പാക്കറ്റ് ലാപ്പിലേക്ക് എത്താൻ ചെറിയൊരു സമയം നൽകുന്നു
+      // Allow brief window for socket close packet to reach PC
       await Future<void>.delayed(const Duration(milliseconds: 120));
       await _syncNativeMasterState(false);
       await _stopKeepAliveService();
@@ -1419,6 +1419,26 @@ class ConnectionService extends ChangeNotifier {
       }
     } else if (call.method == 'onNetworkChanged') {
       unawaited(_handleNetworkSwitch());
+    } else if (call.method == 'onBluetoothStateChanged') {
+      final args = call.arguments;
+      if (args is Map) {
+        final connected = args['connected'] == true;
+        final bonded = args['bonded'] == true;
+        if (bonded != _pcBtBonded) {
+          _pcBtBonded = bonded;
+          notifyListeners();
+        }
+        if (isOnline) {
+          unawaited(_sendEncrypted({
+            'action': 'bt_state_update',
+            'connected': connected,
+            'bonded': bonded,
+            'pc_bt_mac': (args['pc_bt_mac'] ?? _pcBtMac).toString(),
+            'phone_bt_mac': (args['phone_bt_mac'] ?? '').toString(),
+            'phone_bt_name': (args['phone_bt_name'] ?? '').toString(),
+          }));
+        }
+      }
     } else if (call.method == 'onBackgroundReconnectTick') {
       if (_initCompleter != null && !_initCompleter!.isCompleted) {
         await _initCompleter!.future;
@@ -1743,19 +1763,35 @@ class ConnectionService extends ChangeNotifier {
         return false;
       }
 
-      final pcId = decoded['pc_id'] as String;
-      final pcName = decoded['pc_name'] as String;
-      final pcPublicKey = decoded['pc_public_key'] as String;
-      final fingerprint = decoded['fingerprint'] as String;
-      final ip = decoded['ip'] as String;
-      final port = (decoded['port'] as num).toInt();
-      final token = decoded['token'] as String;
+      final pcId = (decoded['pc_id'] ?? '').toString();
+      final pcName =
+          (decoded['pc_name'] ?? decoded['name'] ?? 'Windows PC').toString();
+      final pcPublicKey = (decoded['pc_public_key'] ?? '').toString();
+      final fingerprint = (decoded['fingerprint'] ?? '').toString();
+      final ip =
+          (decoded['ip'] ?? decoded['local_ip'] ?? decoded['host'] ?? '')
+              .toString()
+              .trim();
+      final port = decoded['port'] is num ? (decoded['port'] as num).toInt() : 8765;
+      final token =
+          (decoded['token'] ?? decoded['pairing_token'] ?? decoded['secret'] ?? '')
+              .toString();
       final qrGlobalUrl = _normalizeWsUrl(
-        (decoded['global_ws_url'] as String?) ?? '',
+        (decoded['global_ws_url'] ??
+                decoded['global_url'] ??
+                decoded['cloud_url'] ??
+                '')
+            .toString(),
       );
       final qrFirebaseUrl = _normalizeFirebaseUrl(
-        (decoded['firebase_db_url'] as String?) ?? '',
+        (decoded['firebase_db_url'] ?? '').toString(),
       );
+
+      if (pcId.isEmpty || pcPublicKey.isEmpty || ip.isEmpty || token.isEmpty) {
+        _statusMessage = 'Incomplete All Connect QR code';
+        notifyListeners();
+        return false;
+      }
 
       if (qrGlobalUrl.isNotEmpty) {
         _globalWsUrl = qrGlobalUrl;
@@ -1793,7 +1829,7 @@ class ConnectionService extends ChangeNotifier {
       bool opened = await _openSocketUri(
         Uri.parse('ws://$ip:$port'),
         'Pairing with laptop (Local Wi-Fi)...',
-        timeout: const Duration(milliseconds: 2200),
+        timeout: const Duration(seconds: 5),
       );
       _connectionMode = 'local';
 
@@ -1808,6 +1844,10 @@ class ConnectionService extends ChangeNotifier {
 
       if (!opened) {
         _clearPending();
+        _status = ConnectionStatus.offline;
+        _statusMessage =
+            'Could not reach $ip:$port over Local Wi-Fi. Ensure both devices are on the same network.';
+        notifyListeners();
         return false;
       }
 
@@ -1823,10 +1863,10 @@ class ConnectionService extends ChangeNotifier {
       );
 
       return await _awaitHandshake();
-    } catch (_) {
+    } catch (e) {
       _clearPending();
       _status = ConnectionStatus.offline;
-      _statusMessage = 'QR pairing failed. Check your network.';
+      _statusMessage = 'QR pairing failed: $e';
       _closeSocketOnly(notify: true);
       return false;
     }
@@ -3140,8 +3180,19 @@ class ConnectionService extends ChangeNotifier {
         }
       } else if (action == 'phone_control') {
         await _handlePhoneControlFromPc(payload);
+      } else if (action == 'unpaired') {
+        unawaited(unpair());
+      } else if (action == 'trigger_bt_connect') {
+        await _applyPcBluetoothFromHandshake(payload);
+        final (_, msg) = await pairPcBluetooth();
+        if (msg.isNotEmpty) {
+          _feedbackController.add(msg);
+        }
+        unawaited(_sendPhoneTelemetry());
       } else if (action == 'call_control') {
         await _handleCallControlFromPc(payload);
+      } else if (action == 'request_biometric_enroll') {
+        unawaited(enrollBiometricUnlock());
       } else if (action == 'vcam_control') {
         final cmd = (payload['cmd'] as String?) ?? '';
         final lens = (payload['lens'] as String?) ?? _phoneCameraLens;

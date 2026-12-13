@@ -141,7 +141,7 @@ class KeepAliveService : Service() {
                 val dir = File(context.cacheDir, "clipboard_images")
                 if (!dir.exists()) dir.mkdirs()
 
-                // പഴയ കാഷ് ചിത്രങ്ങൾ വൃത്തിയാക്കുന്നു
+ // 
                 dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach {
                     try {
                         it.delete()
@@ -388,7 +388,8 @@ class KeepAliveService : Service() {
         override fun run() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
             PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService)
-            mainHandler.postDelayed(this, 30_000L)
+            NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
+            mainHandler.postDelayed(this, 20_000L)
         }
     }
 
@@ -405,20 +406,29 @@ class KeepAliveService : Service() {
                     if (state == android.bluetooth.BluetoothAdapter.STATE_ON) {
                         mainHandler.postDelayed({
                             PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = true)
+                            NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
                         }, 1500L)
+                    } else if (state == android.bluetooth.BluetoothAdapter.STATE_OFF) {
+                        NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
                     }
+                } else if (act == android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED) {
+                    mainHandler.postDelayed({
+                        NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
+                    }, 800L)
                 } else if (act == android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED ||
                     act == android.bluetooth.BluetoothDevice.ACTION_BOND_STATE_CHANGED
                 ) {
                     mainHandler.postDelayed({
-                        PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService)
-                    }, 3000L)
+                        PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = true)
+                        NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
+                    }, 2500L)
                 }
             }
         }
         try {
             val filter = android.content.IntentFilter().apply {
                 addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED)
+                addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED)
                 addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED)
                 addAction(android.bluetooth.BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             }
@@ -932,7 +942,7 @@ class KeepAliveService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // റീസന്റ് ആപ്സിൽ നിന്ന് സ്വൈപ്പ് ചെയ്തു കളഞ്ഞാലും ബാക്ക്ഗ്രൗണ്ട് കണക്ഷൻ തുടരാൻ ഫോർഗ്രൗണ്ട് സർവീസ് നിലനിർത്തുന്നു
+ // 
         if (AppPowerState.isEnabled(applicationContext)) {
             NativeBridge.getOrCreateEngine(applicationContext)
             startAsForeground(currentStatus)

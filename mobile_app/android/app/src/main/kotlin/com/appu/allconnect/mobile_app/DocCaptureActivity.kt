@@ -244,7 +244,7 @@ class DocCaptureActivity : Activity() {
     }
 
     private fun autoTrimDocumentMargins(src: Bitmap): Bitmap {
-        // ലളിതമായ ഡോക്യുമെന്റ് എഡ്ജ് ട്രിം — പുറം ഇരുണ്ട ബോർഡറുകൾ ചെറുതായി ഒഴിവാക്കുന്നു
+ // — 
         val w = src.width
         val h = src.height
         if (w < 200 || h < 200) return src

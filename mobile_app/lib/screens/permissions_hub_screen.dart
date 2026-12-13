@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
+import '../theme/mobile_glass_theme.dart';
 
 class PermissionsHubScreen extends StatefulWidget {
   final ConnectionService connection;
@@ -145,7 +146,7 @@ class _PermissionsHubScreenState extends State<PermissionsHubScreen>
         method: 'openOverlaySettings',
       ),
       _PermEntry(
-        title: 'Install Unknown Apps',
+        title: 'Install Latest Version',
         subtitle: 'Allow direct APK updates received from your PC',
         icon: Icons.system_update_rounded,
         granted: _perms['installUnknownApps'] == true,
@@ -154,52 +155,43 @@ class _PermissionsHubScreenState extends State<PermissionsHubScreen>
       ),
     ];
 
-    return Scaffold(
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0B101B),
-        elevation: 0,
-        title: const Text(
-          'Permissions Hub',
-          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-        ),
+    final p = MobileGlassPalette.of(context);
+    return LiquidGlassScaffold(
+      appBar: LiquidGlassAppBar(
+        title: 'Permissions Hub',
         actions: [
           IconButton(
             tooltip: 'Refresh Status',
             onPressed: _refresh,
-            icon: const Icon(Icons.refresh_rounded),
+            icon: Icon(Icons.refresh_rounded, color: p.textPrimary),
           ),
         ],
       ),
       body: _loading
-          ? const Center(
-              child: CircularProgressIndicator(color: Color(0xFF00D2B8)),
+          ? Center(
+              child: CircularProgressIndicator(color: p.primary),
             )
           : ListView(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
               children: [
-                Container(
+                LiquidGlassCard(
                   padding: const EdgeInsets.all(14),
                   margin: const EdgeInsets.only(bottom: 14),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF131B2E),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: const Color(0xFF00D2B8).withValues(alpha: 0.28),
-                    ),
-                  ),
+                  borderRadius: 16,
+                  borderOverride: p.primary.withValues(alpha: 0.35),
                   child: Row(
                     children: [
-                      const Icon(
+                      Icon(
                         Icons.verified_user_rounded,
-                        color: Color(0xFF00D2B8),
+                        color: p.primary,
                       ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Text(
                           'Detected $mfgLabel. Tap any item to jump straight to that system settings page — status updates automatically when you return.',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12.5,
-                            color: Colors.white70,
+                            color: p.textPrimary,
                             height: 1.35,
                           ),
                         ),
@@ -209,24 +201,19 @@ class _PermissionsHubScreenState extends State<PermissionsHubScreen>
                 ),
                 ...items.map((item) {
                   final badgeColor = item.granted
-                      ? const Color(0xFF22C55E)
-                      : (item.optional
-                          ? const Color(0xFF94A3B8)
-                          : const Color(0xFFF59E0B));
+                      ? p.onlineColor
+                      : (item.optional ? p.textSecondary : p.warning);
                   final badgeText = item.customStatus ??
                       (item.granted
                           ? 'Granted'
                           : (item.optional ? 'Optional' : 'Needed'));
 
-                  return Container(
+                  return LiquidGlassCard(
                     margin: const EdgeInsets.only(bottom: 10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF131B2E),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                    ),
+                    padding: EdgeInsets.zero,
+                    enableBlur: false,
+                    borderRadius: 16,
+                    onTap: () => _openRoute(item.method),
                     child: ListTile(
                       contentPadding: const EdgeInsets.symmetric(
                         horizontal: 14,
@@ -238,17 +225,17 @@ class _PermissionsHubScreenState extends State<PermissionsHubScreen>
                       ),
                       title: Text(
                         item.title,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w600,
-                          color: Colors.white,
+                          color: p.textPrimary,
                         ),
                       ),
                       subtitle: Text(
                         item.subtitle,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 11.5,
-                          color: Colors.white54,
+                          color: p.textSecondary,
                         ),
                       ),
                       trailing: Container(
@@ -272,7 +259,6 @@ class _PermissionsHubScreenState extends State<PermissionsHubScreen>
                           ),
                         ),
                       ),
-                      onTap: () => _openRoute(item.method),
                     ),
                   );
                 }),

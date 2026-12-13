@@ -77,7 +77,7 @@ def stop_background_server() -> None:
         return
     ps_cmd = (
         "Get-CimInstance Win32_Process | "
-        "Where-Object { $_.CommandLine -like '*All-Connect*' -and $_.CommandLine -like '*server.py*' } | "
+        "Where-Object { $_.CommandLine -like '*server.py*' -and ($_.CommandLine -like '*pc_engine*' -or $_.CommandLine -like '*AllConnect*') } | "
         "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; Write-Output ('Stopped PID ' + $_.ProcessId) }"
     )
     res = subprocess.run(

@@ -1,8 +1,9 @@
 import json
 from dataclasses import dataclass, asdict
-from pathlib import Path
 
-CONFIG_FILE = Path(__file__).parent / "all_connect_settings.json"
+from app_paths import get_data_dir
+
+CONFIG_FILE = get_data_dir() / "all_connect_settings.json"
 
 
 @dataclass
@@ -11,7 +12,7 @@ class FeatureToggles:
     file_sharing: bool = True
     wireless_mouse_keyboard: bool = True
     media_volume_control: bool = True
-    power_lock_control: bool = False        # സുരക്ഷയ്ക്ക് തുടക്കത്തിൽ ഓഫ്
+    power_lock_control: bool = False # 
     notifications_sync: bool = True
     auto_otp_copy: bool = True
     link_handoff: bool = True
@@ -20,12 +21,12 @@ class FeatureToggles:
     macro_deck: bool = True
     sms_sync: bool = True
     universal_input: bool = True
-    proximity_auto_lock: bool = False       # സുരക്ഷയ്ക്ക് തുടക്കത്തിൽ ഓഫ്
-    remote_pc_on_phone: bool = False        # സെൻസിറ്റീവ് ആയതിനാൽ തുടക്കത്തിൽ ഓഫ്
-    remote_phone_on_pc: bool = False        # സെൻസിറ്റീവ് ആയതിനാൽ തുടക്കത്തിൽ ഓഫ്
+    proximity_auto_lock: bool = False # 
+    remote_pc_on_phone: bool = False # 
+    remote_phone_on_pc: bool = False # 
     phone_camera: bool = True               # All Connect Virtual Camera (Windows 11 MF)
     vlc_cinema_mode: bool = True            # VLC Direct 4K Cinema Stream (Local Wi-Fi)
-    remote_pc_unlock: bool = False          # സുരക്ഷയ്ക്ക് തുടക്കത്തിൽ ഓഫ് (Session 0 Biometric Unlock)
+    remote_pc_unlock: bool = False # (Session 0 Biometric Unlock)
 
 
 class SettingsManager:
@@ -64,7 +65,7 @@ class SettingsManager:
 
 if __name__ == "__main__":
     manager = SettingsManager()
-    print("All Connect ടോഗിൾ സെറ്റിങ്സ് റെഡി!")
+    print("All Connect !")
     for name, state in asdict(manager.toggles).items():
         status = "ON" if state else "OFF"
         print(f" - {name}: {status}")

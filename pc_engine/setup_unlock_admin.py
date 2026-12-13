@@ -21,10 +21,11 @@ import socket
 import subprocess
 import sys
 
+from app_paths import get_data_dir
 from unlock_service import UNLOCK_VAULT_DIR, dpapi_protect_machine
 
 
-BASE_DIR = Path(__file__).parent
+BASE_DIR = get_data_dir()
 STAGING_ENROLL_FILE = BASE_DIR / "unlock_enrollment_staging.json"
 
 
@@ -147,6 +148,8 @@ def apply_device_enrollment(
 def main() -> int:
     parser = argparse.ArgumentParser(description="All Connect Biometric Unlock Admin Setup")
     parser.add_argument("--apply-enroll", type=str, default="", help="Path to staging JSON")
+    parser.add_argument("--install-vault-blob", type=str, default="", help="Path to DPAPI-protected vault blob")
+    parser.add_argument("--clear-vault", action="store_true", help="Remove saved DPAPI vault")
     parser.add_argument("--set-enabled", type=str, default="", help="true or false")
     parser.add_argument("--status", action="store_true", help="Show enrollment status")
     args = parser.parse_args()
@@ -163,6 +166,39 @@ def main() -> int:
     if not is_admin():
         print("[ERROR] Please run this script from an Administrator terminal!")
         return 1
+
+    if args.clear_vault:
+        vault = UNLOCK_VAULT_DIR / "unlock_vault.bin"
+        if vault.exists():
+            vault.unlink()
+        try:
+            meta = UNLOCK_VAULT_DIR.parent / "unlock_meta.json"
+            meta.write_text(json.dumps({"credentials_saved": False}), encoding="utf-8")
+        except Exception:
+            pass
+        print("[OK] Removed DPAPI credential vault.")
+        return 0
+
+    if args.install_vault_blob:
+        blob_path = Path(args.install_vault_blob)
+        if not blob_path.is_file():
+            print(f"[ERROR] Vault blob not found: {blob_path}")
+            return 1
+        ensure_secure_vault_dir(UNLOCK_VAULT_DIR)
+        vault_file = UNLOCK_VAULT_DIR / "unlock_vault.bin"
+        vault_file.write_bytes(blob_path.read_bytes())
+        try:
+            blob_path.unlink()
+        except Exception:
+            pass
+        try:
+            meta = UNLOCK_VAULT_DIR.parent / "unlock_meta.json"
+            meta.write_text(json.dumps({"credentials_saved": True}), encoding="utf-8")
+        except Exception:
+            pass
+        save_config(True)
+        print(f"[OK] DPAPI Machine Vault saved: {vault_file}")
+        return 0
 
     if args.apply_enroll:
         p = Path(args.apply_enroll)

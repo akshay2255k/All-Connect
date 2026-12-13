@@ -41,7 +41,7 @@ def _pick_files_dialog() -> list[str]:
 
 
 def install_windows_sendto() -> None:
-    """Windows-ലെ Right-Click > Send to മെനുവിൽ 'All Connect' ഷോർട്ട്കട്ട് ചേർക്കുന്നു."""
+    """Windows- Right-Click > Send to 'All Connect' ."""
     if sys.platform != "win32":
         print("Windows Send To shortcut is supported on Windows only.")
         return

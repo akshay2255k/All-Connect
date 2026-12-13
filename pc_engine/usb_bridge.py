@@ -9,7 +9,7 @@ USB_TUNNEL_PORT = 8769
 
 
 def find_adb_executable() -> str | None:
-    """സിസ്റ്റത്തിലെ adb.exe പാത്ത് കണ്ടുപിടിക്കുന്നു."""
+    """ adb.exe ."""
     found = shutil.which("adb")
     if found:
         return found
@@ -45,7 +45,7 @@ def _run_adb(adb_exe: str, args: list[str], timeout: float = 4.0) -> tuple[int, 
 
 
 def _list_usb_serials(adb_exe: str) -> list[str]:
-    """വയർലെസ്സ് ADB ഒഴിവാക്കി യഥാർത്ഥ USB കേബിൾ വഴി കണക്റ്റ് ചെയ്ത ഫോണുകൾ മാത്രം എടുക്കുന്നു."""
+    """ ADB USB ."""
     code, out = _run_adb(adb_exe, ["devices"])
     if code != 0:
         return []
@@ -55,14 +55,14 @@ def _list_usb_serials(adb_exe: str) -> list[str]:
         parts = line.strip().split()
         if len(parts) >= 2 and parts[1] == "device":
             serial = parts[0]
-            # IP:Port (wireless adb) അല്ലെങ്കിൽ emulator ഒഴിവാക്കുന്നു
+            # IP:Port (wireless adb) emulator 
             if ":" not in serial and not serial.startswith("emulator-"):
                 serials.append(serial)
     return serials
 
 
 class UsbBridgeManager:
-    """USB കേബിൾ കുത്തുമ്പോൾ തനിയെ ADB Reverse ടണൽ (8769 -> 8766) ഓൺ ആക്കുന്നു."""
+    """USB ADB Reverse (8769 -> 8766) ."""
 
     def __init__(self, target_port: int = 8766, usb_port: int = USB_TUNNEL_PORT) -> None:
         self.target_port = target_port
@@ -101,7 +101,7 @@ class UsbBridgeManager:
             try:
                 current = set(await asyncio.to_thread(_list_usb_serials, self.adb_exe))
 
-                # പുതുതായി കുത്തിയ USB ഫോണുകളിൽ ടണൽ ഓൺ ആക്കുന്നു
+                # USB 
                 for serial in current - self._active_serials:
                     code, _ = await asyncio.to_thread(
                         _run_adb,
@@ -121,7 +121,7 @@ class UsbBridgeManager:
                             f"Wi-Fi + USB Dual-Channel enabled!"
                         )
 
-                # ഊരിയ ഫോണുകൾ ലിസ്റ്റിൽ നിന്ന് നീക്കുന്നു
+                        # 
                 for removed in list(self._active_serials - current):
                     self._active_serials.discard(removed)
                     print(

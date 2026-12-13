@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -8,6 +9,7 @@ import 'package:media_kit/media_kit.dart';
 
 import 'screens/control_sheets.dart';
 import 'screens/file_transfer_screen.dart';
+import 'screens/first_time_connect_screen.dart';
 import 'screens/macro_deck_screen.dart';
 import 'screens/pc_file_browser_screen.dart';
 import 'screens/pc_screen_viewer_screen.dart';
@@ -18,6 +20,7 @@ import 'screens/settings_screen.dart';
 import 'screens/touchpad_screen.dart';
 import 'services/connection_service.dart';
 import 'services/security_service.dart';
+import 'theme/mobile_glass_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,33 +31,53 @@ Future<void> main() async {
   runApp(const AllConnectApp());
 }
 
-class AllConnectApp extends StatelessWidget {
+class AllConnectApp extends StatefulWidget {
   const AllConnectApp({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xFF00D2B8),
-      brightness: Brightness.dark,
-    ).copyWith(
-      primary: const Color(0xFF00D2B8),
-      surface: const Color(0xFF0B101B),
-    );
+  State<AllConnectApp> createState() => _AllConnectAppState();
+}
 
-    return MaterialApp(
-      title: 'All Connect',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: scheme,
-        scaffoldBackgroundColor: const Color(0xFF0B101B),
-      ),
-      home: const HomeScreen(),
+class _AllConnectAppState extends State<AllConnectApp> {
+  final MobileThemeController _themeController = MobileThemeController();
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_themeController.load());
+  }
+
+  @override
+  void dispose() {
+    _themeController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _themeController,
+      builder: (context, _) {
+        final palette = _themeController.palette;
+        final themeData = palette.toThemeData();
+        return MobileThemeScope(
+          controller: _themeController,
+          child: MaterialApp(
+            title: 'All Connect',
+            debugShowCheckedModeBanner: false,
+            themeMode: _themeController.mode,
+            theme: themeData,
+            darkTheme: themeData,
+            home: const HomeScreen(),
+          ),
+        );
+      },
     );
   }
 }
 
 class _QuickActionItem {
+  final String id;
   final String toggleKey;
   final String title;
   final String subtitle;
@@ -62,6 +85,7 @@ class _QuickActionItem {
   final String actionId;
 
   const _QuickActionItem({
+    required this.id,
     required this.toggleKey,
     required this.title,
     required this.subtitle,
@@ -72,54 +96,56 @@ class _QuickActionItem {
 
 const List<_QuickActionItem> _quickActions = [
   _QuickActionItem(
+    id: 'file_transfer',
     toggleKey: 'file_sharing',
     title: 'File Transfer',
     subtitle: 'Ultra-fast LAN & Cloud',
     icon: Icons.bolt_rounded,
   ),
   _QuickActionItem(
-    toggleKey: 'clipboard_sync',
-    title: 'Clipboard Sync',
-    subtitle: 'Instant copy & paste',
-    icon: Icons.content_paste_rounded,
-  ),
-  _QuickActionItem(
+    id: 'touchpad',
     toggleKey: 'wireless_mouse_keyboard',
     title: 'Touchpad & Keys',
     subtitle: 'Wireless mouse & typing',
     icon: Icons.mouse_rounded,
   ),
   _QuickActionItem(
+    id: 'media',
     toggleKey: 'media_volume_control',
     title: 'Media & Volume',
     subtitle: 'Playback & audio control',
     icon: Icons.volume_up_rounded,
   ),
   _QuickActionItem(
+    id: 'power',
     toggleKey: 'power_lock_control',
     title: 'Power & Lock',
     subtitle: 'Lock, sleep or shutdown',
     icon: Icons.power_settings_new_rounded,
   ),
   _QuickActionItem(
+    id: 'pc_screen',
     toggleKey: 'remote_pc_on_phone',
     title: 'PC Screen on Phone',
     subtitle: 'Live view & remote control',
     icon: Icons.desktop_windows_rounded,
   ),
   _QuickActionItem(
+    id: 'pc_files',
     toggleKey: 'file_sharing',
     title: 'PC File Browser',
     subtitle: 'Browse & pull PC files',
     icon: Icons.folder_shared_rounded,
   ),
   _QuickActionItem(
+    id: 'macro_deck',
     toggleKey: 'macro_deck',
     title: 'Macro Deck',
     subtitle: 'Custom PC shortcut deck',
     icon: Icons.grid_view_rounded,
   ),
   _QuickActionItem(
+    id: 'presentation_remote',
     toggleKey: 'wireless_mouse_keyboard',
     actionId: 'presentation_remote',
     title: 'Presentation + Laser',
@@ -127,6 +153,7 @@ const List<_QuickActionItem> _quickActions = [
     icon: Icons.present_to_all_rounded,
   ),
   _QuickActionItem(
+    id: 'photo_ocr',
     toggleKey: 'clipboard_sync',
     actionId: 'photo_ocr',
     title: 'Instant Photo OCR',
@@ -149,12 +176,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   int _wallpaperTurns = 0;
   bool _wallpaperContain = false;
+  List<_QuickActionItem> _orderedQuickActions = List.of(_quickActions);
+  bool _organizeMode = false;
+  String? _draggingId;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _loadWallpaperPrefs();
+    _loadQuickActionsOrder();
     _connection.init();
     _feedbackSub = _connection.feedbackStream.listen((msg) {
       if (!mounted || msg.isEmpty) return;
@@ -191,6 +222,65 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _wallpaperContain = containStr == 'true';
       });
     } catch (_) {}
+  }
+
+  Future<void> _loadQuickActionsOrder() async {
+    try {
+      final raw = await _storage.read(key: 'quick_controls_order');
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return;
+      final byId = {for (final item in _quickActions) item.id: item};
+      final next = <_QuickActionItem>[];
+      final seen = <String>{};
+      for (final entry in decoded) {
+        final id = entry.toString();
+        // Filter out removed clipboard tile or duplicates
+        if (id == 'clipboard_sync' || id == 'clipboard' || seen.contains(id)) {
+          continue;
+        }
+        final found = byId[id];
+        if (found != null) {
+          next.add(found);
+          seen.add(id);
+        }
+      }
+      for (final item in _quickActions) {
+        if (!seen.contains(item.id)) {
+          next.add(item);
+        }
+      }
+      if (!mounted) return;
+      setState(() => _orderedQuickActions = next);
+    } catch (_) {}
+  }
+
+  Future<void> _saveQuickActionsOrder() async {
+    try {
+      final ids = _orderedQuickActions.map((e) => e.id).toList();
+      await _storage.write(
+        key: 'quick_controls_order',
+        value: jsonEncode(ids),
+      );
+    } catch (_) {}
+  }
+
+  void _moveQuickAction(String fromId, String toId) {
+    if (fromId == toId) return;
+    final fromIdx = _orderedQuickActions.indexWhere((e) => e.id == fromId);
+    final toIdx = _orderedQuickActions.indexWhere((e) => e.id == toId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    setState(() {
+      final item = _orderedQuickActions.removeAt(fromIdx);
+      _orderedQuickActions.insert(toIdx, item);
+    });
+  }
+
+  Future<void> _resetQuickActionsOrder() async {
+    setState(() {
+      _orderedQuickActions = List.of(_quickActions);
+    });
+    await _saveQuickActionsOrder();
   }
 
   String _formatDuration(int totalSec) {
@@ -413,20 +503,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         listenable: _connection,
         builder: (context, _) {
           final pc = _connection.pairedPc;
+          if (pc == null) {
+            return FirstTimeConnectScreen(
+              connection: _connection,
+              onScanQr: _scanAndPair,
+            );
+          }
+          final p = MobileGlassPalette.of(context);
           final status = _connection.status;
-          final statusColor = _statusColor(status);
           final isOnline = _connection.isOnline;
+          final statusColor =
+              isOnline ? p.onlineColor : _statusColor(status);
           final transfer = _connection.transferState;
 
-          return Scaffold(
+          return LiquidGlassScaffold(
             appBar: AppBar(
-              backgroundColor: const Color(0xFF0B101B),
+              backgroundColor: Colors.transparent,
               elevation: 0,
               title: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   ClipRRect(
-                    borderRadius: BorderRadius.circular(7),
+                    borderRadius: BorderRadius.circular(8),
                     child: Image.asset(
                       'assets/logo.png',
                       width: 28,
@@ -435,31 +533,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ),
                   ),
                   const SizedBox(width: 9),
-                  const Flexible(
+                  Flexible(
                     child: Text(
                       'All Connect',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontWeight: FontWeight.bold,
+                        fontWeight: FontWeight.w800,
                         fontSize: 18,
+                        color: p.textPrimary,
                       ),
                     ),
                   ),
                 ],
               ),
               actions: [
-                Container(
+                LiquidGlassPill(
+                  color: isOnline
+                      ? p.onlineColor.withValues(alpha: p.isDark ? 0.22 : 0.16)
+                      : statusColor.withValues(alpha: 0.15),
+                  borderColor: statusColor.withValues(alpha: 0.65),
+                  glowColor: isOnline ? p.onlineGlow : null,
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
+                    horizontal: 11,
                     vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: statusColor.withValues(alpha: 0.45),
-                    ),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -478,25 +575,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         style: TextStyle(
                           color: statusColor,
                           fontSize: 12,
-                          fontWeight: FontWeight.w600,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                     ],
                   ),
                 ),
+                const SizedBox(width: 4),
                 IconButton(
                   tooltip: 'Settings',
                   onPressed: _openSettings,
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.settings_rounded,
-                    color: Colors.white70,
+                    color: p.textPrimary,
                   ),
                 ),
                 const SizedBox(width: 4),
               ],
             ),
             body: ListView(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
               children: [
                 _buildLaptopPreviewCard(pc, isOnline),
                 if (transfer.active) ...[
@@ -509,17 +607,71 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
-                      'Quick Controls',
+                    Text(
+                      _organizeMode ? 'Drag tiles to reorder' : 'Quick Controls',
                       style: TextStyle(
                         fontSize: 16,
-                        fontWeight: FontWeight.bold,
+                        fontWeight: FontWeight.w800,
+                        color: p.textPrimary,
                       ),
                     ),
-                    TextButton.icon(
-                      onPressed: _openSettings,
-                      icon: const Icon(Icons.tune_rounded, size: 16),
-                      label: const Text('Manage'),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_organizeMode) ...[
+                          TextButton(
+                            onPressed: _resetQuickActionsOrder,
+                            child: Text(
+                              'Reset',
+                              style: TextStyle(
+                                color: p.textSecondary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        AnimatedLiquidButton(
+                          onTap: () {
+                            setState(() => _organizeMode = !_organizeMode);
+                            if (!_organizeMode) {
+                              unawaited(_saveQuickActionsOrder());
+                            }
+                          },
+                          borderRadius: 999,
+                          tintOverride: _organizeMode
+                              ? p.primary.withValues(alpha: 0.25)
+                              : p.glassFill,
+                          borderOverride: _organizeMode
+                              ? p.primary
+                              : p.glassBorder,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _organizeMode
+                                    ? Icons.check_rounded
+                                    : Icons.tune_rounded,
+                                size: 15,
+                                color: _organizeMode ? p.primary : p.textPrimary,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                _organizeMode ? 'Done' : 'Manage',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: _organizeMode ? p.primary : p.textPrimary,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -528,11 +680,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   crossAxisCount: 2,
                   crossAxisSpacing: 12,
                   mainAxisSpacing: 12,
-                  childAspectRatio: 1.45,
+                  childAspectRatio: 1.42,
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
-                  children: _quickActions
-                      .map((item) => _buildQuickActionCard(item, isOnline))
+                  children: _orderedQuickActions
+                      .map((item) => _buildDraggableQuickActionCard(item, isOnline))
                       .toList(),
                 ),
               ],
@@ -544,33 +696,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildLiveTransferBanner(TransferProgressState transfer) {
+    final p = MobileGlassPalette.of(context);
     final verb = transfer.direction == 'receive' ? 'Receiving' : 'Sending';
     final lowerMode = transfer.mode.toLowerCase();
     final isDual = lowerMode.contains('dual');
     final isGlobal = lowerMode.contains('global');
     final channelColor = isDual
-        ? const Color(0xFF00D2B8)
+        ? p.primary
         : isGlobal
             ? const Color(0xFFA78BFA)
             : const Color(0xFF60A5FA);
 
-    return Material(
-      color: const Color(0xFF131B2E),
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: _openFileTransfer,
-        child: Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: channelColor.withValues(alpha: 0.45),
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+    return LiquidGlassCard(
+      onTap: _openFileTransfer,
+      borderRadius: 18,
+      enableBlur: false,
+      borderOverride: channelColor.withValues(alpha: 0.5),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
               Row(
                 children: [
                   Icon(
@@ -674,9 +819,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
             ],
           ),
-        ),
-      ),
-    );
+        );
   }
 
   Widget _buildMiniIconButton({
@@ -707,15 +850,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final battery = _connection.batteryPercent;
     final isGlobal = isOnline && _connection.connectionMode == 'global';
 
-    return Container(
+    return LiquidGlassCard(
       padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF131B2E),
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: 0.08),
-        ),
-      ),
+      borderRadius: 24,
+      strong: true,
       child: Column(
         children: [
           AspectRatio(
@@ -767,22 +905,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ),
                       ),
                     ] else
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: isOnline
-                                ? const [
-                                    Color(0xFF0F2B46),
-                                    Color(0xFF114B5F),
-                                    Color(0xFF0A192F),
-                                  ]
-                                : const [
-                                    Color(0xFF1C2333),
-                                    Color(0xFF111622),
-                                  ],
-                          ),
+                      Opacity(
+                        opacity: isOnline ? 0.85 : 0.4,
+                        child: Image.asset(
+                          'assets/images/bg-2.jpg',
+                          fit: BoxFit.cover,
                         ),
                       ),
                     DecoratedBox(
@@ -1003,6 +1130,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     final appEnabled = _connection.appServiceEnabled;
+    final p = MobileGlassPalette.of(context);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1010,37 +1138,70 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         Row(
           children: [
             Expanded(
-              child: SizedBox(
-                height: 48,
-                child: FilledButton.icon(
-                  onPressed: !appEnabled
-                      ? () => _connection.setAppServiceEnabled(true)
-                      : (isOnline
-                          ? () => _connection.disconnect()
-                          : () => _connection.connectToSavedPc(userInitiated: true)),
-                  icon: Icon(
-                    !appEnabled
-                        ? Icons.power_settings_new_rounded
-                        : (isOnline ? Icons.link_off_rounded : Icons.refresh_rounded),
-                  ),
-                  label: Text(
-                    !appEnabled
-                        ? 'Turn ON Service'
-                        : (isOnline ? 'Disconnect' : 'Connect'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
+              child: AnimatedLiquidButton(
+                onTap: !appEnabled
+                    ? () => _connection.setAppServiceEnabled(true)
+                    : (isOnline
+                        ? () => _connection.disconnect()
+                        : () => _connection.connectToSavedPc(userInitiated: true)),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 13,
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      !appEnabled
+                          ? Icons.power_settings_new_rounded
+                          : (isOnline
+                              ? Icons.link_off_rounded
+                              : Icons.refresh_rounded),
+                      size: 18,
+                      color: p.textPrimary,
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        !appEnabled
+                            ? 'Turn ON Service'
+                            : (isOnline ? 'Disconnect' : 'Connect'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
             const SizedBox(width: 10),
-            SizedBox(
-              height: 48,
-              child: OutlinedButton.icon(
-                onPressed: _scanAndPair,
-                icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
-                label: const Text('Scan QR'),
+            AnimatedLiquidButton(
+              onTap: _scanAndPair,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 18,
+                vertical: 13,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.qr_code_scanner_rounded,
+                    size: 18,
+                    color: p.textPrimary,
+                  ),
+                  const SizedBox(width: 7),
+                  Text(
+                    'Scan QR',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w800,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
@@ -1049,16 +1210,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           const SizedBox(height: 10),
           SizedBox(
             width: double.infinity,
-            height: 48,
-            child: FilledButton.icon(
-              style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFF00D2B8),
-                foregroundColor: const Color(0xFF0B101B),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-              ),
-              onPressed: () async {
+            child: AnimatedLiquidButton(
+              tintOverride: p.primary.withValues(alpha: p.isDark ? 0.28 : 0.20),
+              borderOverride: p.primary.withValues(alpha: 0.72),
+              onTap: () async {
                 final (ok, msg) = await _connection.unlockPcWithBiometrics();
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -1068,12 +1223,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                 );
               },
-              icon: const Icon(Icons.fingerprint_rounded, size: 21),
-              label: const Text(
-                'Unlock Laptop (Fingerprint)',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontWeight: FontWeight.w800),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    Icons.fingerprint_rounded,
+                    size: 21,
+                    color: p.textPrimary,
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      'Unlock Laptop (Fingerprint)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -1084,30 +1255,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           const SizedBox(height: 8),
           SizedBox(
             width: double.infinity,
-            height: 42,
-            child: OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: const Color(0xFF38BDF8),
-                side: BorderSide(
-                  color: const Color(0xFF38BDF8).withValues(alpha: 0.45),
-                ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-              onPressed: () async {
+            child: AnimatedLiquidButton(
+              onTap: () async {
                 final (_, msg) = await _connection.pairPcBluetooth();
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text(msg)),
                 );
               },
-              icon: const Icon(Icons.bluetooth_searching_rounded, size: 18),
-              label: Text(
-                'Pair PC Bluetooth (${_connection.pcBtName.isNotEmpty ? _connection.pcBtName : 'Audio & Calls'})',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(
+                    Icons.bluetooth_searching_rounded,
+                    size: 18,
+                    color: Color(0xFF38BDF8),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      'Pair PC Bluetooth (${_connection.pcBtName.isNotEmpty ? _connection.pcBtName : 'Audio & Calls'})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -1116,74 +1294,154 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildQuickActionCard(_QuickActionItem item, bool isOnline) {
-    final enabled = isOnline && (_connection.toggles[item.toggleKey] ?? false);
+  Widget _buildDraggableQuickActionCard(
+    _QuickActionItem item,
+    bool isOnline,
+  ) {
+    final p = MobileGlassPalette.of(context);
+    final tile = _buildQuickActionCard(item, isOnline);
 
-    return Material(
-      color: const Color(0xFF131B2E),
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: () => _onQuickActionTap(item),
-        child: Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: enabled
-                  ? const Color(0xFF00D2B8).withValues(alpha: 0.35)
-                  : Colors.white.withValues(alpha: 0.06),
+    return DragTarget<String>(
+      onWillAcceptWithDetails: (details) {
+        if (details.data != item.id) {
+          HapticFeedback.selectionClick();
+          _moveQuickAction(details.data, item.id);
+        }
+        return true;
+      },
+      onAcceptWithDetails: (_) {
+        unawaited(_saveQuickActionsOrder());
+      },
+      builder: (context, candidateData, rejectedData) {
+        final isHovered = candidateData.isNotEmpty;
+        return AnimatedScale(
+          scale: isHovered ? 1.03 : 1.0,
+          duration: const Duration(milliseconds: 140),
+          child: LongPressDraggable<String>(
+            data: item.id,
+            delay: _organizeMode
+                ? const Duration(milliseconds: 140)
+                : const Duration(seconds: 2),
+            hapticFeedbackOnStart: true,
+            onDragStarted: () {
+              HapticFeedback.heavyImpact();
+              setState(() => _draggingId = item.id);
+            },
+            onDragEnd: (_) {
+              setState(() => _draggingId = null);
+              unawaited(_saveQuickActionsOrder());
+            },
+            feedback: Material(
+              color: Colors.transparent,
+              child: SizedBox(
+                width: (MediaQuery.of(context).size.width - 44) / 2,
+                height: 112,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(22),
+                    boxShadow: [
+                      BoxShadow(
+                        color: p.primary.withValues(alpha: 0.38),
+                        blurRadius: 22,
+                        spreadRadius: 2,
+                      ),
+                    ],
+                  ),
+                  child: tile,
+                ),
+              ),
             ),
+            childWhenDragging: Opacity(
+              opacity: 0.25,
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(22),
+                  border: Border.all(
+                    color: p.primary.withValues(alpha: 0.55),
+                    width: 1.4,
+                  ),
+                ),
+                child: tile,
+              ),
+            ),
+            child: tile,
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+        );
+      },
+    );
+  }
+
+  Widget _buildQuickActionCard(_QuickActionItem item, bool isOnline) {
+    final p = MobileGlassPalette.of(context);
+    final enabled = isOnline && (_connection.toggles[item.toggleKey] ?? false);
+    final isBeingDragged = _draggingId == item.id;
+
+    return AnimatedLiquidButton(
+      onTap: _organizeMode ? null : () => _onQuickActionTap(item),
+      borderRadius: 22,
+      enableBlur: false,
+      tintOverride: p.glassFill,
+      borderOverride: _organizeMode || isBeingDragged
+          ? p.primary.withValues(alpha: 0.65)
+          : (enabled ? p.primary.withValues(alpha: 0.48) : p.glassBorder),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Icon(
-                    item.icon,
-                    size: 24,
-                    color: enabled ? const Color(0xFF00D2B8) : Colors.white54,
-                  ),
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: enabled ? const Color(0xFF22C55E) : Colors.white24,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                ],
+              Icon(
+                item.icon,
+                size: 24,
+                color: p.textPrimary,
               ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    item.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
+              if (_organizeMode)
+                Icon(
+                  Icons.drag_indicator_rounded,
+                  size: 18,
+                  color: p.primary,
+                )
+              else
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: enabled
+                        ? p.onlineColor
+                        : p.textSecondary.withValues(alpha: 0.35),
+                    shape: BoxShape.circle,
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    item.subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: Colors.white54,
-                    ),
-                  ),
-                ],
+                ),
+            ],
+          ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                item.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: p.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                item.subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: p.textSecondary,
+                ),
               ),
             ],
           ),
-        ),
+        ],
       ),
     );
   }

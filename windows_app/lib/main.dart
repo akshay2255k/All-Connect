@@ -1,14 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'about_view.dart';
+import 'system_setup_cards.dart';
+import 'theme/windows_glass_theme.dart';
 import 'update_service.dart';
+import 'widgets/glass_widgets.dart';
+import 'widgets/onboarding_wizard.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 
@@ -24,71 +27,53 @@ class AllConnectWindowsApp extends StatefulWidget {
 }
 
 class _AllConnectWindowsAppState extends State<AllConnectWindowsApp> {
-  ThemeMode _themeMode = ThemeMode.dark;
+  final WindowsThemeController _themeController = WindowsThemeController();
 
-  void _setThemeMode(ThemeMode mode) {
-    setState(() {
-      _themeMode = mode;
-    });
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_themeController.load());
+  }
+
+  @override
+  void dispose() {
+    _themeController.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    const brandTeal = Color(0xFF00D2B8);
-    const brandLightTeal = Color(0xFF009688);
+    return ListenableBuilder(
+      listenable: _themeController,
+      builder: (context, _) {
+        final glassTheme = _themeController.theme;
+        final scheme = glassTheme.toColorScheme();
+        final themeData = ThemeData(
+          useMaterial3: true,
+          colorScheme: scheme,
+          scaffoldBackgroundColor: glassTheme.baseBg,
+          fontFamily: 'Segoe UI',
+          dialogTheme: DialogThemeData(
+            backgroundColor: glassTheme.glassFillStrong,
+            surfaceTintColor: Colors.transparent,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+              side: BorderSide(color: glassTheme.glassBorder),
+            ),
+          ),
+        );
 
-    final lightScheme = ColorScheme.fromSeed(
-      seedColor: brandLightTeal,
-      brightness: Brightness.light,
-    ).copyWith(
-      primary: const Color(0xFF00897B),
-      secondary: const Color(0xFF2563EB),
-      surface: const Color(0xFFF3F6FA),
-      surfaceContainerLowest: const Color(0xFFFFFFFF),
-      surfaceContainerLow: const Color(0xFFF8FAFD),
-      surfaceContainer: const Color(0xFFEDF2F7),
-      surfaceContainerHigh: const Color(0xFFE2E8F0),
-      outlineVariant: const Color(0xFFD5DFEB),
-      onSurface: const Color(0xFF0F172A),
-      onSurfaceVariant: const Color(0xFF475569),
-    );
-
-    final darkScheme = ColorScheme.fromSeed(
-      seedColor: brandTeal,
-      brightness: Brightness.dark,
-    ).copyWith(
-      primary: brandTeal,
-      secondary: const Color(0xFF60A5FA),
-      surface: const Color(0xFF090C12),
-      surfaceContainerLowest: const Color(0xFF101520),
-      surfaceContainerLow: const Color(0xFF151C2B),
-      surfaceContainer: const Color(0xFF1B2335),
-      surfaceContainerHigh: const Color(0xFF232D42),
-      outlineVariant: const Color(0xFF26324A),
-      onSurface: const Color(0xFFF1F5F9),
-      onSurfaceVariant: const Color(0xFF94A3B8),
-    );
-
-    return MaterialApp(
-      title: 'All Connect',
-      debugShowCheckedModeBanner: false,
-      themeMode: _themeMode,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: lightScheme,
-        scaffoldBackgroundColor: lightScheme.surface,
-        fontFamily: 'Segoe UI',
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: darkScheme,
-        scaffoldBackgroundColor: darkScheme.surface,
-        fontFamily: 'Segoe UI',
-      ),
-      home: PhoneLinkWorkspace(
-        themeMode: _themeMode,
-        onThemeChanged: _setThemeMode,
-      ),
+        return MaterialApp(
+          title: 'All Connect',
+          debugShowCheckedModeBanner: false,
+          themeMode: glassTheme.isLight ? ThemeMode.light : ThemeMode.dark,
+          theme: themeData,
+          darkTheme: themeData,
+          home: PhoneLinkWorkspace(
+            themeController: _themeController,
+          ),
+        );
+      },
     );
   }
 }
@@ -173,13 +158,11 @@ class CallLogEntry {
 }
 
 class PhoneLinkWorkspace extends StatefulWidget {
-  final ThemeMode themeMode;
-  final ValueChanged<ThemeMode> onThemeChanged;
+  final WindowsThemeController themeController;
 
   const PhoneLinkWorkspace({
     super.key,
-    required this.themeMode,
-    required this.onThemeChanged,
+    required this.themeController,
   });
 
   @override
@@ -206,9 +189,19 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   bool _serverOnline = false;
   bool _phoneConnected = false;
   String _connectionMode = 'offline';
-  String _pcName = 'AKSHAY';
+  String _pcName = Platform.localHostname;
   String _phoneName = 'Android Phone';
+  bool _engineLaunchAttempted = false;
+  bool _hasPairedDevices = false;
+  bool _btOnboardingVerified = false;
+  bool _initialStatusReceived = false;
+  bool _globalReady = false;
   String _localIp = '--';
+  bool _btConnected = false;
+  String _pcBtMac = '';
+  String _pcBtName = '';
+  String _phoneBtMac = '';
+  String _phoneBtName = '';
 
   // Live Phone Telemetry
   Uint8List? _phoneWallpaperBytes;
@@ -326,6 +319,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   @override
   void initState() {
     super.initState();
+    unawaited(_ensurePcEngineRunning());
     _pollServer();
     _pollCallsData();
     _ensureScreenViewerSocket();
@@ -563,6 +557,65 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
   // ==================== IPC POLLING ====================
 
+  Future<void> _ensurePcEngineRunning() async {
+    if (_engineLaunchAttempted) return;
+    _engineLaunchAttempted = true;
+    try {
+      final probe = await Socket.connect(
+        _ipcHost,
+        8765,
+        timeout: const Duration(milliseconds: 550),
+      );
+      await probe.close();
+      return;
+    } catch (_) {}
+
+    // Locate bundled pc_engine or dev pc_engine relative to executable
+    var dir = File(Platform.resolvedExecutable).parent;
+    for (var i = 0; i < 7; i++) {
+      final prodEngineExe = File('${dir.path}\\engine\\AllConnectEngine.exe');
+      if (await prodEngineExe.exists()) {
+        try {
+          await Process.start(
+            prodEngineExe.path,
+            const ['--mode', 'server'],
+            workingDirectory: prodEngineExe.parent.path,
+            mode: ProcessStartMode.detached,
+          );
+        } catch (_) {}
+        return;
+      }
+      final legacyBundledExe = File('${dir.path}\\pc_engine\\AllConnectEngine.exe');
+      if (await legacyBundledExe.exists()) {
+        try {
+          await Process.start(
+            legacyBundledExe.path,
+            const ['--mode', 'server'],
+            workingDirectory: legacyBundledExe.parent.path,
+            mode: ProcessStartMode.detached,
+          );
+        } catch (_) {}
+        return;
+      }
+      final devPyw = File('${dir.path}\\pc_engine\\venv\\Scripts\\pythonw.exe');
+      final devServer = File('${dir.path}\\pc_engine\\server.py');
+      if (await devPyw.exists() && await devServer.exists()) {
+        try {
+          await Process.start(
+            devPyw.path,
+            [devServer.path],
+            workingDirectory: devServer.parent.path,
+            mode: ProcessStartMode.detached,
+          );
+        } catch (_) {}
+        return;
+      }
+      final parent = dir.parent;
+      if (parent.path == dir.path) break;
+      dir = parent;
+    }
+  }
+
   Future<dynamic> _sendIpc(
     JsonMap payload, {
     Duration timeout = const Duration(milliseconds: 2500),
@@ -651,6 +704,17 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
       setState(() {
         _serverOnline = true;
+        _initialStatusReceived = true;
+        _hasPairedDevices =
+            status['has_paired_devices'] == true || devices.isNotEmpty;
+        _btOnboardingVerified = status['bt_onboarding_verified'] == true;
+        _btConnected = status['bt_connected'] == true;
+        _pcBtMac = (status['pc_bt_mac'] ?? '').toString();
+        _pcBtName = (status['pc_bt_name'] ?? '').toString();
+        _phoneBtMac = (status['phone_bt_mac'] ?? '').toString();
+        _phoneBtName = (status['phone_bt_name'] ?? '').toString();
+        _globalReady =
+            (status['global_ws_url'] ?? '').toString().trim().isNotEmpty;
         _phoneConnected = devices.isNotEmpty;
         _connectionMode = (status['connection_mode'] ?? 'offline').toString();
         _pcName = (status['pc_name'] ?? _pcName).toString();
@@ -1145,37 +1209,376 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     _dialFocusNode.requestFocus();
   }
 
+  void _selectTab(int idx) {
+    setState(() => _selectedTab = idx);
+    if (idx == 1) {
+      _pollCallsData();
+      Future<void>.delayed(const Duration(milliseconds: 120), () {
+        if (mounted) _dialFocusNode.requestFocus();
+      });
+    } else if (idx == 2) {
+      unawaited(_ensureScreenViewerSocket());
+    } else if (idx == 3) {
+      unawaited(_loadPhoneDirectory(_phoneFsPath));
+    } else if (idx == 4) {
+      unawaited(_loadSmsThreads());
+    } else if (idx == 5) {
+      unawaited(_loadPhoneApps());
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final glassTheme = widget.themeController.theme;
 
-    return Scaffold(
-      body: Column(
-        children: [
-          _buildTopCommandBar(cs, isDark),
-          _buildActiveCallBar(cs, isDark),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+    if (!_initialStatusReceived) {
+      final splashTheme =
+          WindowsGlassThemeData.forPreset(AppThemePreset.obsidianMinimal);
+      return Scaffold(
+        backgroundColor: Colors.transparent,
+        body: AuroraBackground(
+          theme: splashTheme,
+          child: Center(
+            child: GlassContainer(
+              theme: splashTheme,
+              strong: true,
+              borderRadius: 22,
+              padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 26),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  SizedBox(
-                    width: 344,
-                    child: _buildCompanionSidebar(cs, isDark),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: Image.asset(
+                      'assets/logo.png',
+                      width: 52,
+                      height: 52,
+                      fit: BoxFit.contain,
+                    ),
                   ),
-                  const SizedBox(width: 20),
-                  Expanded(
-                    child: _buildWorkspaceContainer(cs, isDark),
+                  const SizedBox(height: 16),
+                  Text(
+                    'All Connect',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                      color: splashTheme.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.2,
+                      color: splashTheme.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'Starting All Connect...',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: splashTheme.textSecondary,
+                    ),
                   ),
                 ],
               ),
             ),
           ),
-        ],
+        ),
+      );
+    }
+
+    if (!_hasPairedDevices || !_btOnboardingVerified) {
+      return OnboardingWizard(
+        sendIpc: _sendIpc,
+        pcName: _pcName,
+        localIp: _localIp,
+        globalReady: _globalReady,
+        bluetoothReady: _bluetoothConnected || _btCallAudioReady || _btConnected,
+        phoneConnected: _phoneConnected,
+        connectedPhoneName: _phoneName,
+        btConnected: _btConnected || _btCallAudioReady,
+        pcBtMac: _pcBtMac,
+        pcBtName: _pcBtName,
+        phoneBtMac: _phoneBtMac,
+        phoneBtName: _phoneBtName,
+        btOnboardingVerified: _btOnboardingVerified,
+        onCompleted: () {
+          setState(() {
+            _hasPairedDevices = true;
+            _btOnboardingVerified = true;
+          });
+        },
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: AuroraBackground(
+        theme: glassTheme,
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 240),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          child: KeyedSubtree(
+            key: ValueKey(glassTheme.preset),
+            child: _buildThemedLayout(glassTheme, cs, isDark),
+          ),
+        ),
       ),
     );
+  }
+
+  Widget _buildThemedLayout(
+    WindowsGlassThemeData glassTheme,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    switch (glassTheme.layout) {
+      case WindowsLayoutStructure.topNavLeftPhone:
+        // 1. Nebula Glass: Top pill nav + Left phone + Right content
+        return Column(
+          children: [
+            _buildTopCommandBar(cs, isDark, glassTheme: glassTheme),
+            _buildActiveCallBar(cs, isDark),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      width: 340,
+                      child: _buildCompanionSidebar(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                      ),
+                    ),
+                    const SizedBox(width: 18),
+                    Expanded(
+                      child: _buildWorkspaceContainer(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+
+      case WindowsLayoutStructure.leftRailRightPhone:
+        // 2. Crystal Frost: Left slim vertical frosted nav rail + Center content + Right phone
+        return Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                width: 204,
+                child: _buildLeftNavRail(glassTheme, cs, isDark),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  children: [
+                    _buildActiveCallBar(cs, isDark),
+                    Expanded(
+                      child: _buildWorkspaceContainer(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 16),
+              SizedBox(
+                width: 332,
+                child: _buildCompanionSidebar(
+                  cs,
+                  isDark,
+                  glassTheme: glassTheme,
+                ),
+              ),
+            ],
+          ),
+        );
+
+      case WindowsLayoutStructure.topStripBottomDock:
+        // 3. Cyber Neon: Top horizontal status + quick strip + compact phone left + center canvas + bottom macOS dock
+        return Column(
+          children: [
+            _buildCompactTopStripHeader(glassTheme, cs, isDark),
+            _buildActiveCallBar(cs, isDark),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(18, 10, 18, 10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      width: 256,
+                      child: _buildCompanionSidebar(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                        includeQuickControls: false,
+                        includeWebcam: false,
+                      ),
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: _buildWorkspaceContainer(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 14),
+              child: Center(
+                child: _buildBottomFloatingDock(glassTheme, cs, isDark),
+              ),
+            ),
+          ],
+        );
+
+      case WindowsLayoutStructure.rightCommandCenter:
+        // 4. Aurora Emerald: Top compact bar + Left content w/ integrated tab strip + Right command center
+        return Column(
+          children: [
+            _buildTopCommandBar(
+              cs,
+              isDark,
+              glassTheme: glassTheme,
+              showNav: false,
+            ),
+            _buildActiveCallBar(cs, isDark),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: _buildWorkspaceContainer(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                        headerNav: _buildNavigationPill(
+                          cs,
+                          isDark,
+                          glassTheme: glassTheme,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 18),
+                    SizedBox(
+                      width: 344,
+                      child: _buildCompanionSidebar(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+
+      case WindowsLayoutStructure.bentoDeck:
+        // 5. Sunset Velvet: Split top Bento bar + Left phone/webcam + Right content
+        return Column(
+          children: [
+            _buildBentoTopDeck(glassTheme, cs, isDark),
+            _buildActiveCallBar(cs, isDark),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(18, 10, 18, 18),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      width: 312,
+                      child: _buildCompanionSidebar(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                        includeQuickControls: false,
+                        includeWebcam: true,
+                      ),
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: _buildWorkspaceContainer(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+
+      case WindowsLayoutStructure.studioBottomStrip:
+        // 6. Obsidian Minimal: Top nav + Middle (compact phone + wide content) + Full-width bottom command strip
+        return Column(
+          children: [
+            _buildTopCommandBar(cs, isDark, glassTheme: glassTheme),
+            _buildActiveCallBar(cs, isDark),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(18, 12, 18, 10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      width: 268,
+                      child: _buildCompanionSidebar(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                        includeQuickControls: false,
+                        includeWebcam: false,
+                      ),
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: _buildWorkspaceContainer(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 14),
+              child: _buildBottomStudioStrip(glassTheme, cs, isDark),
+            ),
+          ],
+        );
+    }
   }
 
   // ==================== TOP BAR ====================
@@ -1507,133 +1910,57 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
   // ==================== TOP BAR ====================
 
-  Widget _buildTopCommandBar(ColorScheme cs, bool isDark) {
+  Widget _buildStatusBadge(WindowsGlassThemeData glassTheme) {
     final statusColor = _phoneConnected
         ? (_connectionMode == 'global'
             ? const Color(0xFF8B5CF6)
-            : const Color(0xFF22C55E))
-        : (_serverOnline ? const Color(0xFFF59E0B) : const Color(0xFFEF4444));
+            : glassTheme.success)
+        : (_serverOnline ? glassTheme.warning : glassTheme.danger);
 
     final statusLabel = _phoneConnected
         ? (_connectionMode == 'global' ? 'Global Cloud' : 'Local Wi-Fi')
         : (_serverOnline ? 'Standby' : 'Engine Offline');
 
     return Container(
-      height: 60,
-      padding: const EdgeInsets.symmetric(horizontal: 22),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
       decoration: BoxDecoration(
-        color: cs.surfaceContainerLowest,
-        border: Border(
-          bottom: BorderSide(
-            color: cs.outlineVariant.withValues(alpha: isDark ? 0.5 : 0.7),
-          ),
+        color: statusColor.withValues(alpha: glassTheme.isLight ? 0.14 : 0.16),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: statusColor.withValues(alpha: 0.45),
         ),
+        boxShadow: [
+          if (_phoneConnected)
+            BoxShadow(
+              color: statusColor.withValues(alpha: 0.25),
+              blurRadius: 12,
+            ),
+        ],
       ),
       child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(9),
-            child: Image.asset(
-              'assets/logo.png',
-              width: 34,
-              height: 34,
-              fit: BoxFit.contain,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'All Connect',
-                style: TextStyle(
-                  fontSize: 15.5,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.2,
-                  color: cs.onSurface,
-                ),
-              ),
-              Text(
-                _pcName,
-                style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ),
-          const Spacer(),
-          _buildNavigationPill(cs, isDark),
-          const Spacer(),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+            width: 7,
+            height: 7,
             decoration: BoxDecoration(
-              color: statusColor.withValues(alpha: isDark ? 0.14 : 0.1),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: statusColor.withValues(alpha: 0.35),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    color: statusColor,
-                    shape: BoxShape.circle,
-                    boxShadow: [
-                      BoxShadow(
-                        color: statusColor.withValues(alpha: 0.6),
-                        blurRadius: 6,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 7),
-                Text(
-                  statusLabel,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
-                    color: statusColor,
-                  ),
+              color: statusColor,
+              shape: BoxShape.circle,
+              boxShadow: [
+                BoxShadow(
+                  color: statusColor.withValues(alpha: 0.7),
+                  blurRadius: 6,
                 ),
               ],
             ),
           ),
-          const SizedBox(width: 10),
-          Material(
-            color: _selectedTab == 6
-                ? cs.primary.withValues(alpha: 0.14)
-                : cs.surfaceContainer,
-            borderRadius: BorderRadius.circular(11),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(11),
-              onTap: () => setState(() => _selectedTab = 6),
-              child: Container(
-                width: 36,
-                height: 36,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(11),
-                  border: Border.all(
-                    color: _selectedTab == 6
-                        ? cs.primary.withValues(alpha: 0.5)
-                        : cs.outlineVariant.withValues(alpha: 0.45),
-                  ),
-                ),
-                child: Icon(
-                  _selectedTab == 6
-                      ? Icons.settings_rounded
-                      : Icons.settings_outlined,
-                  size: 18,
-                  color: _selectedTab == 6 ? cs.primary : cs.onSurfaceVariant,
-                ),
-              ),
+          const SizedBox(width: 7),
+          Text(
+            statusLabel,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: statusColor,
             ),
           ),
         ],
@@ -1641,123 +1968,148 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     );
   }
 
-  Widget _buildNavigationPill(ColorScheme cs, bool isDark) {
-    const items = [
-      (0, Icons.notifications_none_rounded, Icons.notifications_rounded, 'Notifications'),
-      (1, Icons.call_outlined, Icons.call_rounded, 'Calls'),
-      (2, Icons.smartphone_outlined, Icons.smartphone_rounded, 'Phone Screen'),
-      (3, Icons.folder_outlined, Icons.folder_rounded, 'Phone Files'),
-      (4, Icons.sms_outlined, Icons.sms_rounded, 'Messages'),
-      (5, Icons.apps_outlined, Icons.apps_rounded, 'Apps'),
-    ];
+  Widget _buildSettingsIconButton(WindowsGlassThemeData glassTheme) {
+    final selected = _selectedTab == 6;
+    return AnimatedGlassButton(
+      theme: glassTheme,
+      primary: selected,
+      padding: const EdgeInsets.all(9),
+      borderRadius: 11,
+      onPressed: () => setState(() => _selectedTab = 6),
+      child: Icon(
+        selected ? Icons.settings_rounded : Icons.settings_outlined,
+        size: 18,
+      ),
+    );
+  }
 
+  Widget _buildBrandHeader(WindowsGlassThemeData glassTheme) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(9),
+          child: Image.asset(
+            'assets/logo.png',
+            width: 34,
+            height: 34,
+            fit: BoxFit.contain,
+          ),
+        ),
+        const SizedBox(width: 11),
+        Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'All Connect',
+              style: TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -0.2,
+                color: glassTheme.textPrimary,
+              ),
+            ),
+            Text(
+              _pcName,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: glassTheme.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTopCommandBar(
+    ColorScheme cs,
+    bool isDark, {
+    required WindowsGlassThemeData glassTheme,
+    bool showNav = true,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 0),
+      child: GlassContainer(
+        theme: glassTheme,
+        strong: true,
+        borderRadius: 18,
+        height: 60,
+        padding: const EdgeInsets.symmetric(horizontal: 18),
+        child: Row(
+          children: [
+            _buildBrandHeader(glassTheme),
+            const SizedBox(width: 14),
+            if (showNav)
+              Expanded(
+                child: Center(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: _buildNavigationPill(
+                      cs,
+                      isDark,
+                      glassTheme: glassTheme,
+                    ),
+                  ),
+                ),
+              )
+            else
+              const Spacer(),
+            const SizedBox(width: 12),
+            _buildStatusBadge(glassTheme),
+            const SizedBox(width: 10),
+            _buildSettingsIconButton(glassTheme),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static const _navItems = [
+    (0, Icons.notifications_none_rounded, Icons.notifications_rounded, 'Notifications'),
+    (1, Icons.call_outlined, Icons.call_rounded, 'Calls'),
+    (2, Icons.smartphone_outlined, Icons.smartphone_rounded, 'Phone Screen'),
+    (3, Icons.folder_outlined, Icons.folder_rounded, 'Phone Files'),
+    (4, Icons.sms_outlined, Icons.sms_rounded, 'Messages'),
+    (5, Icons.apps_outlined, Icons.apps_rounded, 'Apps'),
+  ];
+
+  Widget _buildNavigationPill(
+    ColorScheme cs,
+    bool isDark, {
+    required WindowsGlassThemeData glassTheme,
+    bool compact = false,
+    bool includeSettings = false,
+  }) {
+    final items = [
+      ..._navItems,
+      if (includeSettings)
+        (6, Icons.settings_outlined, Icons.settings_rounded, 'Settings'),
+    ];
     return Container(
       padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
-        color: cs.surfaceContainer,
+        color: glassTheme.navPillFill,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.65),
-        ),
+        border: Border.all(color: glassTheme.glassBorder),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: items.map((item) {
           final selected = _selectedTab == item.$1;
+          final badge = item.$1 == 0 ? _notifications.length : 0;
           return Padding(
             padding: const EdgeInsets.symmetric(horizontal: 2),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(10),
-              onTap: () {
-                setState(() => _selectedTab = item.$1);
-                if (item.$1 == 1) {
-                  _pollCallsData();
-                  Future<void>.delayed(const Duration(milliseconds: 120), () {
-                    if (mounted) _dialFocusNode.requestFocus();
-                  });
-                } else if (item.$1 == 2) {
-                  unawaited(_ensureScreenViewerSocket());
-                } else if (item.$1 == 3) {
-                  unawaited(_loadPhoneDirectory(_phoneFsPath));
-                } else if (item.$1 == 4) {
-                  unawaited(_loadSmsThreads());
-                } else if (item.$1 == 5) {
-                  unawaited(_loadPhoneApps());
-                }
-              },
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
-                curve: Curves.easeOutCubic,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-                decoration: BoxDecoration(
-                  color: selected
-                      ? cs.surfaceContainerLowest
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(10),
-                  boxShadow: selected
-                      ? [
-                          BoxShadow(
-                            color: Colors.black
-                                .withValues(alpha: isDark ? 0.25 : 0.07),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
-                          ),
-                        ]
-                      : null,
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      selected ? item.$3 : item.$2,
-                      size: 16,
-                      color: selected ? cs.primary : cs.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      item.$4,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight:
-                            selected ? FontWeight.w700 : FontWeight.w600,
-                        color: selected ? cs.onSurface : cs.onSurfaceVariant,
-                      ),
-                    ),
-                    if (item.$1 == 0 && _notifications.isNotEmpty) ...[
-                      const SizedBox(width: 7),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 1.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: cs.primary,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          '${_notifications.length}',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w800,
-                            color: isDark ? const Color(0xFF061311) : Colors.white,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (item.$1 == 2 && _screenCastActive) ...[
-                      const SizedBox(width: 7),
-                      Container(
-                        width: 7,
-                        height: 7,
-                        decoration: const BoxDecoration(
-                          color: Color(0xFF22C55E),
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
+            child: GlassNavPill(
+              theme: glassTheme,
+              icon: selected ? item.$3 : item.$2,
+              label: item.$4,
+              selected: selected,
+              badgeCount: badge,
+              compact: compact,
+              onTap: () => _selectTab(item.$1),
             ),
           );
         }).toList(),
@@ -1765,25 +2117,395 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     );
   }
 
-  // ==================== LEFT COMPANION SIDEBAR ====================
-
-  Widget _buildCompanionSidebar(ColorScheme cs, bool isDark) {
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(
-          color: cs.outlineVariant.withValues(alpha: isDark ? 0.55 : 0.75),
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.26 : 0.04),
-            blurRadius: 22,
-            offset: const Offset(0, 8),
+  Widget _buildLeftNavRail(
+    WindowsGlassThemeData glassTheme,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    return GlassContainer(
+      theme: glassTheme,
+      strong: true,
+      borderRadius: 22,
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildBrandHeader(glassTheme),
+          const SizedBox(height: 14),
+          _buildStatusBadge(glassTheme),
+          const SizedBox(height: 18),
+          Expanded(
+            child: SingleChildScrollView(
+              child: Column(
+                children: _navItems.map((item) {
+                  final selected = _selectedTab == item.$1;
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: GlassNavPill(
+                      theme: glassTheme,
+                      icon: selected ? item.$3 : item.$2,
+                      label: item.$4,
+                      selected: selected,
+                      badgeCount: item.$1 == 0 ? _notifications.length : 0,
+                      verticalRail: true,
+                      onTap: () => _selectTab(item.$1),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
+          ),
+          const Divider(height: 18),
+          GlassNavPill(
+            theme: glassTheme,
+            icon: _selectedTab == 6
+                ? Icons.settings_rounded
+                : Icons.settings_outlined,
+            label: 'Settings',
+            selected: _selectedTab == 6,
+            verticalRail: true,
+            onTap: () => setState(() => _selectedTab = 6),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildCompactTopStripHeader(
+    WindowsGlassThemeData glassTheme,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 0),
+      child: GlassContainer(
+        theme: glassTheme,
+        strong: true,
+        borderRadius: 18,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        child: Row(
+          children: [
+            _buildBrandHeader(glassTheme),
+            const SizedBox(width: 14),
+            _buildStatusBadge(glassTheme),
+            const SizedBox(width: 14),
+            Expanded(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: _buildQuickControlsStrip(glassTheme, cs, isDark),
+              ),
+            ),
+            const SizedBox(width: 10),
+            _buildSettingsIconButton(glassTheme),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottomFloatingDock(
+    WindowsGlassThemeData glassTheme,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    return GlassContainer(
+      theme: glassTheme,
+      strong: true,
+      borderRadius: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: _buildNavigationPill(
+          cs,
+          isDark,
+          glassTheme: glassTheme,
+          includeSettings: true,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBentoTopDeck(
+    WindowsGlassThemeData glassTheme,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 0),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 5,
+            child: GlassContainer(
+              theme: glassTheme,
+              strong: true,
+              borderRadius: 18,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: Row(
+                children: [
+                  _buildBrandHeader(glassTheme),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: _buildNavigationPill(
+                        cs,
+                        isDark,
+                        glassTheme: glassTheme,
+                        compact: true,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 6,
+            child: GlassContainer(
+              theme: glassTheme,
+              strong: true,
+              borderRadius: 18,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: _buildQuickControlsStrip(
+                        glassTheme,
+                        cs,
+                        isDark,
+                        includeWebcam: false,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  _buildStatusBadge(glassTheme),
+                  const SizedBox(width: 8),
+                  _buildSettingsIconButton(glassTheme),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBottomStudioStrip(
+    WindowsGlassThemeData glassTheme,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    return GlassContainer(
+      theme: glassTheme,
+      strong: true,
+      borderRadius: 18,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: _buildQuickControlsStrip(glassTheme, cs, isDark),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQuickControlsStrip(
+    WindowsGlassThemeData glassTheme,
+    ColorScheme cs,
+    bool isDark, {
+    bool includeWebcam = true,
+  }) {
+    Widget chip({
+      required IconData icon,
+      required String label,
+      required bool active,
+      required Color accent,
+      required VoidCallback onTap,
+    }) {
+      return Padding(
+        padding: const EdgeInsets.only(right: 8),
+        child: AnimatedGlassButton(
+          theme: glassTheme,
+          primary: active,
+          accentColor: accent,
+          borderRadius: 11,
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+          onPressed: onTap,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15),
+              const SizedBox(width: 6),
+              Text(label, style: const TextStyle(fontSize: 11.5)),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final liveVcam =
+        _vcamStreamActive && _phoneConnected && _phoneCameraToggleEnabled;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        chip(
+          icon: _dndEnabled
+              ? Icons.do_not_disturb_on_rounded
+              : Icons.do_not_disturb_off_outlined,
+          label: 'DND',
+          active: _dndEnabled,
+          accent: const Color(0xFF8B5CF6),
+          onTap: _toggleDnd,
+        ),
+        chip(
+          icon: _isMuted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+          label: _isMuted ? 'Unmute' : 'Mute',
+          active: _isMuted,
+          accent: const Color(0xFFEF4444),
+          onTap: _toggleMute,
+        ),
+        chip(
+          icon: _isRinging
+              ? Icons.notifications_active_rounded
+              : Icons.ring_volume_outlined,
+          label: _isRinging ? 'Stop Ring' : 'Ring',
+          active: _isRinging,
+          accent: const Color(0xFFF59E0B),
+          onTap: _toggleRingPhone,
+        ),
+        chip(
+          icon: _audioOnLaptop
+              ? Icons.laptop_windows_rounded
+              : Icons.speaker_phone_rounded,
+          label: _audioOnLaptop ? 'Audio: PC' : 'Audio: Phone',
+          active: _audioOnLaptop,
+          accent: glassTheme.primary,
+          onTap: _toggleAudioRoute,
+        ),
+        chip(
+          icon: Icons.keyboard_alt_rounded,
+          label: 'Input (Ctrl+Alt+P)',
+          active: _universalInputActive,
+          accent: const Color(0xFF06B6D4),
+          onTap: _toggleUniversalInput,
+        ),
+        chip(
+          icon: Icons.document_scanner_rounded,
+          label: 'Scan (Ctrl+Alt+C)',
+          active: false,
+          accent: const Color(0xFF10B981),
+          onTap: _showDocScanChooser,
+        ),
+        if (includeWebcam) ...[
+          Container(
+            width: 1,
+            height: 24,
+            margin: const EdgeInsets.symmetric(horizontal: 6),
+            color: glassTheme.glassBorder,
+          ),
+          Container(
+            padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
+            decoration: BoxDecoration(
+              color: glassTheme.primary.withValues(
+                alpha: glassTheme.isLight ? 0.10 : 0.12,
+              ),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: glassTheme.primary.withValues(alpha: 0.42),
+                width: 1.05,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.videocam_rounded,
+                  size: 15,
+                  color: glassTheme.primary,
+                ),
+                const SizedBox(width: 6),
+                chip(
+                  icon: Icons.cameraswitch_rounded,
+                  label: _vcamLens == 'front' ? 'Cam: Front' : 'Cam: Back',
+                  active: liveVcam,
+                  accent: const Color(0xFF00D2B8),
+                  onTap: _phoneCameraToggleEnabled
+                      ? () => _updateVcamControl(
+                            lens: _vcamLens == 'back' ? 'front' : 'back',
+                            torch: false,
+                          )
+                      : () {},
+                ),
+                chip(
+                  icon: _vcamTorch
+                      ? Icons.flash_on_rounded
+                      : Icons.flash_off_rounded,
+                  label: 'Flash',
+                  active: _vcamTorch,
+                  accent: const Color(0xFFF59E0B),
+                  onTap: (_phoneCameraToggleEnabled && _vcamLens == 'back')
+                      ? () => _updateVcamControl(torch: !_vcamTorch)
+                      : () {},
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(right: 2),
+                  child: AnimatedGlassButton(
+                    theme: glassTheme,
+                    primary: _vcamRotation != 0,
+                    accentColor: glassTheme.secondary,
+                    borderRadius: 11,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 7,
+                    ),
+                    onPressed: _phoneCameraToggleEnabled
+                        ? () => _updateVcamControl(
+                              rotation: (_vcamRotation + 90) % 360,
+                            )
+                        : () {},
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.rotate_right_rounded, size: 15),
+                        const SizedBox(width: 6),
+                        Text(
+                          '$_vcamRotation°',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  // ==================== LEFT COMPANION SIDEBAR ====================
+
+  Widget _buildCompanionSidebar(
+    ColorScheme cs,
+    bool isDark, {
+    required WindowsGlassThemeData glassTheme,
+    bool includeQuickControls = true,
+    bool includeWebcam = true,
+  }) {
+    return GlassContainer(
+      theme: glassTheme,
+      strong: true,
+      borderRadius: 22,
+      padding: const EdgeInsets.all(16),
       child: Column(
         children: [
           Row(
@@ -1989,155 +2711,195 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                           ),
                         ),
                         Padding(
-                          padding: const EdgeInsets.fromLTRB(14, 28, 14, 14),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              if (_screenFrameBytes == null)
-                                Column(
-                                  children: [
-                                    Text(
-                                      _formattedClock(),
-                                      style: const TextStyle(
-                                        fontSize: 32,
-                                        fontWeight: FontWeight.w200,
-                                        color: Colors.white,
-                                        letterSpacing: 1.2,
-                                        height: 1.0,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      _formattedDate(),
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: Colors.white.withValues(alpha: 0.8),
-                                        letterSpacing: 0.4,
-                                      ),
-                                    ),
-                                    if (_dndEnabled || _isMuted || _isRinging) ...[
-                                      const SizedBox(height: 8),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 9,
-                                          vertical: 3.5,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: Colors.black.withValues(alpha: 0.55),
-                                          borderRadius: BorderRadius.circular(20),
-                                          border: Border.all(
-                                            color: Colors.white.withValues(alpha: 0.18),
-                                          ),
-                                        ),
-                                        child: Row(
+                          padding: const EdgeInsets.fromLTRB(12, 24, 12, 12),
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              return FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.center,
+                                child: SizedBox(
+                                  width: constraints.maxWidth > 40
+                                      ? constraints.maxWidth
+                                      : 180,
+                                  height: constraints.maxHeight > 220
+                                      ? constraints.maxHeight
+                                      : 220,
+                                  child: Column(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      if (_screenFrameBytes == null)
+                                        Column(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
-                                            Icon(
-                                              _isRinging
-                                                  ? Icons.notifications_active_rounded
-                                                  : (_dndEnabled
-                                                      ? Icons.do_not_disturb_on_rounded
-                                                      : Icons.volume_off_rounded),
-                                              size: 11,
-                                              color: _isRinging
-                                                  ? const Color(0xFFF59E0B)
-                                                  : (_dndEnabled
-                                                      ? const Color(0xFFA78BFA)
-                                                      : const Color(0xFFF87171)),
-                                            ),
-                                            const SizedBox(width: 5),
                                             Text(
-                                              _isRinging
-                                                  ? 'Ringing'
-                                                  : (_dndEnabled ? 'DND On' : 'Muted'),
+                                              _formattedClock(),
                                               style: const TextStyle(
-                                                fontSize: 10,
-                                                fontWeight: FontWeight.w600,
+                                                fontSize: 30,
+                                                fontWeight: FontWeight.w200,
                                                 color: Colors.white,
+                                                letterSpacing: 1.2,
+                                                height: 1.0,
                                               ),
                                             ),
+                                            const SizedBox(height: 4),
+                                            Text(
+                                              _formattedDate(),
+                                              style: TextStyle(
+                                                fontSize: 10.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: Colors.white
+                                                    .withValues(alpha: 0.8),
+                                                letterSpacing: 0.4,
+                                              ),
+                                            ),
+                                            if (_dndEnabled ||
+                                                _isMuted ||
+                                                _isRinging) ...[
+                                              const SizedBox(height: 8),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 9,
+                                                  vertical: 3.5,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.black
+                                                      .withValues(alpha: 0.55),
+                                                  borderRadius:
+                                                      BorderRadius.circular(20),
+                                                  border: Border.all(
+                                                    color: Colors.white
+                                                        .withValues(alpha: 0.18),
+                                                  ),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    Icon(
+                                                      _isRinging
+                                                          ? Icons
+                                                              .notifications_active_rounded
+                                                          : (_dndEnabled
+                                                              ? Icons
+                                                                  .do_not_disturb_on_rounded
+                                                              : Icons
+                                                                  .volume_off_rounded),
+                                                      size: 11,
+                                                      color: _isRinging
+                                                          ? const Color(
+                                                              0xFFF59E0B)
+                                                          : (_dndEnabled
+                                                              ? const Color(
+                                                                  0xFFA78BFA)
+                                                              : const Color(
+                                                                  0xFFF87171)),
+                                                    ),
+                                                    const SizedBox(width: 5),
+                                                    Text(
+                                                      _isRinging
+                                                          ? 'Ringing'
+                                                          : (_dndEnabled
+                                                              ? 'DND On'
+                                                              : 'Muted'),
+                                                      style: const TextStyle(
+                                                        fontSize: 10,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        color: Colors.white,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ],
                                           ],
+                                        )
+                                      else
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 9,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: Colors.black
+                                                .withValues(alpha: 0.6),
+                                            borderRadius:
+                                                BorderRadius.circular(20),
+                                          ),
+                                          child: const Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                Icons.fiber_manual_record_rounded,
+                                                size: 9,
+                                                color: Color(0xFF22C55E),
+                                              ),
+                                              SizedBox(width: 4),
+                                              Text(
+                                                'LIVE',
+                                                style: TextStyle(
+                                                  fontSize: 9.5,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: Colors.white,
+                                                  letterSpacing: 0.8,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
                                         ),
-                                      ),
-                                    ],
-                                  ],
-                                )
-                              else
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 9,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withValues(alpha: 0.6),
-                                    borderRadius: BorderRadius.circular(20),
-                                  ),
-                                  child: const Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.fiber_manual_record_rounded,
-                                        size: 9,
-                                        color: Color(0xFF22C55E),
-                                      ),
-                                      SizedBox(width: 4),
-                                      Text(
-                                        'LIVE',
-                                        style: TextStyle(
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.w800,
-                                          color: Colors.white,
-                                          letterSpacing: 0.8,
+                                      InkWell(
+                                        borderRadius: BorderRadius.circular(20),
+                                        onTap: () {
+                                          setState(() => _selectedTab = 2);
+                                          if (_phoneConnected &&
+                                              !_screenCastActive) {
+                                            unawaited(_startScreenMirror());
+                                          }
+                                        },
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 7,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: Colors.black
+                                                .withValues(alpha: 0.58),
+                                            borderRadius:
+                                                BorderRadius.circular(20),
+                                            border: Border.all(
+                                              color: Colors.white
+                                                  .withValues(alpha: 0.24),
+                                            ),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              const Icon(
+                                                Icons.cast_connected_rounded,
+                                                size: 13,
+                                                color: Colors.white,
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Text(
+                                                _screenCastActive
+                                                    ? 'Control Screen'
+                                                    : 'Mirror Screen',
+                                                style: const TextStyle(
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
                                         ),
                                       ),
                                     ],
                                   ),
                                 ),
-                              InkWell(
-                                borderRadius: BorderRadius.circular(20),
-                                onTap: () {
-                                  setState(() => _selectedTab = 2);
-                                  if (_phoneConnected && !_screenCastActive) {
-                                    unawaited(_startScreenMirror());
-                                  }
-                                },
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 7,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withValues(alpha: 0.58),
-                                    borderRadius: BorderRadius.circular(20),
-                                    border: Border.all(
-                                      color: Colors.white.withValues(alpha: 0.24),
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(
-                                        Icons.cast_connected_rounded,
-                                        size: 13,
-                                        color: Colors.white,
-                                      ),
-                                      const SizedBox(width: 6),
-                                      Text(
-                                        _screenCastActive
-                                            ? 'Control Screen'
-                                            : 'Mirror Screen',
-                                        style: const TextStyle(
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.w700,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
+                              );
+                            },
                           ),
                         ),
                       ],
@@ -2148,109 +2910,112 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
             ),
           ),
 
-          const SizedBox(height: 16),
-
-          Row(
-            children: [
-              Expanded(
-                child: _buildControlDeckTile(
-                  cs: cs,
-                  isDark: isDark,
-                  icon: _dndEnabled
-                      ? Icons.do_not_disturb_on_rounded
-                      : Icons.do_not_disturb_off_outlined,
-                  title: 'Do Not Disturb',
-                  subtitle: _dndEnabled ? 'Active' : 'Off',
-                  active: _dndEnabled,
-                  accent: const Color(0xFF8B5CF6),
-                  onTap: _toggleDnd,
+          if (includeQuickControls) ...[
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: _buildControlDeckTile(
+                    cs: cs,
+                    isDark: isDark,
+                    icon: _dndEnabled
+                        ? Icons.do_not_disturb_on_rounded
+                        : Icons.do_not_disturb_off_outlined,
+                    title: 'Do Not Disturb',
+                    subtitle: _dndEnabled ? 'Active' : 'Off',
+                    active: _dndEnabled,
+                    accent: const Color(0xFF8B5CF6),
+                    onTap: _toggleDnd,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _buildControlDeckTile(
-                  cs: cs,
-                  isDark: isDark,
-                  icon: _isMuted
-                      ? Icons.volume_off_rounded
-                      : Icons.volume_up_rounded,
-                  title: _isMuted ? 'Unmute' : 'Mute',
-                  subtitle: _isMuted ? 'Silent' : 'Sound On',
-                  active: _isMuted,
-                  accent: const Color(0xFFEF4444),
-                  onTap: _toggleMute,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildControlDeckTile(
+                    cs: cs,
+                    isDark: isDark,
+                    icon: _isMuted
+                        ? Icons.volume_off_rounded
+                        : Icons.volume_up_rounded,
+                    title: _isMuted ? 'Unmute' : 'Mute',
+                    subtitle: _isMuted ? 'Silent' : 'Sound On',
+                    active: _isMuted,
+                    accent: const Color(0xFFEF4444),
+                    onTap: _toggleMute,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: _buildControlDeckTile(
-                  cs: cs,
-                  isDark: isDark,
-                  icon: _isRinging
-                      ? Icons.notifications_active_rounded
-                      : Icons.ring_volume_outlined,
-                  title: _isRinging ? 'Stop Ring' : 'Ring Phone',
-                  subtitle: _isRinging ? 'Full Volume' : 'Find Device',
-                  active: _isRinging,
-                  accent: const Color(0xFFF59E0B),
-                  onTap: _toggleRingPhone,
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: _buildControlDeckTile(
+                    cs: cs,
+                    isDark: isDark,
+                    icon: _isRinging
+                        ? Icons.notifications_active_rounded
+                        : Icons.ring_volume_outlined,
+                    title: _isRinging ? 'Stop Ring' : 'Ring Phone',
+                    subtitle: _isRinging ? 'Full Volume' : 'Find Device',
+                    active: _isRinging,
+                    accent: const Color(0xFFF59E0B),
+                    onTap: _toggleRingPhone,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _buildControlDeckTile(
-                  cs: cs,
-                  isDark: isDark,
-                  icon: _audioOnLaptop
-                      ? Icons.laptop_windows_rounded
-                      : Icons.speaker_phone_rounded,
-                  title: 'Audio Route',
-                  subtitle: _audioOnLaptop ? 'On Laptop' : 'On Phone',
-                  active: _audioOnLaptop,
-                  accent: cs.primary,
-                  onTap: _toggleAudioRoute,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildControlDeckTile(
+                    cs: cs,
+                    isDark: isDark,
+                    icon: _audioOnLaptop
+                        ? Icons.laptop_windows_rounded
+                        : Icons.speaker_phone_rounded,
+                    title: 'Audio Route',
+                    subtitle: _audioOnLaptop ? 'On Laptop' : 'On Phone',
+                    active: _audioOnLaptop,
+                    accent: cs.primary,
+                    onTap: _toggleAudioRoute,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: _buildControlDeckTile(
-                  cs: cs,
-                  isDark: isDark,
-                  icon: Icons.keyboard_alt_rounded,
-                  title: 'Universal Input',
-                  subtitle: _universalInputActive
-                      ? 'Active (Phone)'
-                      : 'Ctrl+Alt+P',
-                  active: _universalInputActive,
-                  accent: const Color(0xFF06B6D4),
-                  onTap: _toggleUniversalInput,
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: _buildControlDeckTile(
+                    cs: cs,
+                    isDark: isDark,
+                    icon: Icons.keyboard_alt_rounded,
+                    title: 'Universal Input',
+                    subtitle: _universalInputActive
+                        ? 'Active (Phone)'
+                        : 'Ctrl+Alt+P',
+                    active: _universalInputActive,
+                    accent: const Color(0xFF06B6D4),
+                    onTap: _toggleUniversalInput,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _buildControlDeckTile(
-                  cs: cs,
-                  isDark: isDark,
-                  icon: Icons.document_scanner_rounded,
-                  title: 'Scan / Snap',
-                  subtitle: 'Ctrl+Alt+C',
-                  active: false,
-                  accent: const Color(0xFF10B981),
-                  onTap: _showDocScanChooser,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildControlDeckTile(
+                    cs: cs,
+                    isDark: isDark,
+                    icon: Icons.document_scanner_rounded,
+                    title: 'Scan / Snap',
+                    subtitle: 'Ctrl+Alt+C',
+                    active: false,
+                    accent: const Color(0xFF10B981),
+                    onTap: _showDocScanChooser,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          _buildVcamCompanionCard(cs, isDark),
+              ],
+            ),
+          ],
+          if (includeWebcam) ...[
+            const SizedBox(height: 10),
+            _buildVcamCompanionCard(cs, isDark),
+          ],
         ],
       ),
     );
@@ -2515,72 +3280,59 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     required Color accent,
     required VoidCallback onTap,
   }) {
-    return Material(
-      color: active
-          ? accent.withValues(alpha: isDark ? 0.18 : 0.12)
-          : cs.surfaceContainerLow,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
+    final glassTheme = widget.themeController.theme;
+    return GlassCard(
+      theme: glassTheme,
+      active: active,
+      accentColor: accent,
+      borderRadius: 14,
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+      onTap: onTap,
+      child: Row(
+        children: [
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
               color: active
-                  ? accent.withValues(alpha: 0.6)
-                  : cs.outlineVariant.withValues(alpha: 0.45),
+                  ? accent.withValues(alpha: 0.22)
+                  : glassTheme.navPillFill,
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Icon(
+              icon,
+              size: 16,
+              color: active ? accent : glassTheme.textSecondary,
             ),
           ),
-          child: Row(
-            children: [
-              Container(
-                width: 30,
-                height: 30,
-                decoration: BoxDecoration(
-                  color: active
-                      ? accent.withValues(alpha: 0.22)
-                      : cs.surfaceContainer,
-                  borderRadius: BorderRadius.circular(9),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: active ? accent : glassTheme.textPrimary,
+                  ),
                 ),
-                child: Icon(
-                  icon,
-                  size: 16,
-                  color: active ? accent : cs.onSurfaceVariant,
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10,
+                    color: glassTheme.textSecondary,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                        color: active ? accent : cs.onSurface,
-                      ),
-                    ),
-                    Text(
-                      subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 10,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -2604,32 +3356,62 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
   // ==================== RIGHT WORKSPACE ====================
 
-  Widget _buildWorkspaceContainer(ColorScheme cs, bool isDark) {
-    return Container(
+  Widget _buildWorkspaceContainer(
+    ColorScheme cs,
+    bool isDark, {
+    required WindowsGlassThemeData glassTheme,
+    Widget? headerNav,
+  }) {
+    final tabWidget = switch (_selectedTab) {
+      0 => _buildNotificationsWorkspace(cs, isDark),
+      1 => _buildCallsWorkspace(cs, isDark),
+      2 => _buildPhoneScreenWorkspace(cs, isDark),
+      3 => _buildPhoneFilesWorkspace(cs, isDark),
+      4 => _buildMessagesWorkspace(cs, isDark),
+      5 => _buildAppsWorkspace(cs, isDark),
+      _ => _buildSettingsWorkspace(cs, isDark),
+    };
+
+    return GlassContainer(
+      theme: glassTheme,
+      strong: true,
+      borderRadius: 22,
       padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(
-          color: cs.outlineVariant.withValues(alpha: isDark ? 0.55 : 0.75),
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.26 : 0.04),
-            blurRadius: 22,
-            offset: const Offset(0, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (headerNav != null) ...[
+            Center(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: headerNav,
+              ),
+            ),
+            const SizedBox(height: 16),
+          ],
+          Expanded(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 220),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, animation) {
+                final slide = Tween<Offset>(
+                  begin: const Offset(0, 0.025),
+                  end: Offset.zero,
+                ).animate(animation);
+                return FadeTransition(
+                  opacity: animation,
+                  child: SlideTransition(position: slide, child: child),
+                );
+              },
+              child: KeyedSubtree(
+                key: ValueKey(_selectedTab),
+                child: tabWidget,
+              ),
+            ),
           ),
         ],
       ),
-      child: switch (_selectedTab) {
-        0 => _buildNotificationsWorkspace(cs, isDark),
-        1 => _buildCallsWorkspace(cs, isDark),
-        2 => _buildPhoneScreenWorkspace(cs, isDark),
-        3 => _buildPhoneFilesWorkspace(cs, isDark),
-        4 => _buildMessagesWorkspace(cs, isDark),
-        5 => _buildAppsWorkspace(cs, isDark),
-        _ => _buildSettingsWorkspace(cs, isDark),
-      },
     );
   }
 
@@ -2802,7 +3584,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                 )
               : ListView.separated(
                   itemCount: visible.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
                   itemBuilder: (context, index) {
                     final item = visible[index];
                     final hasOtp = item.otp.isNotEmpty;
@@ -3326,7 +4108,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
     return ListView.separated(
       itemCount: logs.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 6),
+      separatorBuilder: (_, _) => const SizedBox(height: 6),
       itemBuilder: (context, index) {
         final item = logs[index];
         final displayName = item.name.isNotEmpty ? item.name : item.number;
@@ -3453,7 +4235,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
     return ListView.separated(
       itemCount: contacts.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 6),
+      separatorBuilder: (_, _) => const SizedBox(height: 6),
       itemBuilder: (context, index) {
         final contact = contacts[index];
         final initial = contact.name.isNotEmpty
@@ -5710,7 +6492,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         ),
         const SizedBox(height: 22),
         Text(
-          'APPEARANCE',
+          'APPEARANCE & LAYOUT THEMES',
           style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w800,
@@ -5718,45 +6500,38 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
             color: cs.onSurfaceVariant,
           ),
         ),
-        const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: _buildThemePreviewCard(
-                cs: cs,
-                mode: ThemeMode.system,
-                title: 'System',
-                subtitle: 'Matches Windows',
-                icon: Icons.brightness_auto_rounded,
-                previewBg: const Color(0xFF1E293B),
-                previewAccent: const Color(0xFFF8FAFC),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildThemePreviewCard(
-                cs: cs,
-                mode: ThemeMode.light,
-                title: 'Light',
-                subtitle: 'Clean Porcelain',
-                icon: Icons.light_mode_rounded,
-                previewBg: const Color(0xFFF1F5F9),
-                previewAccent: const Color(0xFF00897B),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildThemePreviewCard(
-                cs: cs,
-                mode: ThemeMode.dark,
-                title: 'Dark',
-                subtitle: 'Carbon Obsidian',
-                icon: Icons.dark_mode_rounded,
-                previewBg: const Color(0xFF090C12),
-                previewAccent: const Color(0xFF00D2B8),
-              ),
-            ),
-          ],
+        const SizedBox(height: 4),
+        Text(
+          'Each theme switches both glassmorphism palette and workspace layout structure.',
+          style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+        ),
+        const SizedBox(height: 12),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final currentTheme = widget.themeController.theme;
+            final cols = constraints.maxWidth >= 760
+                ? 3
+                : (constraints.maxWidth >= 460 ? 2 : 1);
+            final spacing = 12.0;
+            final cardW =
+                (constraints.maxWidth - spacing * (cols - 1)) / cols;
+            return Wrap(
+              spacing: spacing,
+              runSpacing: spacing,
+              children: AppThemePreset.values.map((preset) {
+                final presetTheme = WindowsGlassThemeData.forPreset(preset);
+                return SizedBox(
+                  width: cardW,
+                  child: ThemeMiniPreviewCard(
+                    presetTheme: presetTheme,
+                    currentTheme: currentTheme,
+                    selected: currentTheme.preset == preset,
+                    onSelect: () => widget.themeController.setPreset(preset),
+                  ),
+                );
+              }).toList(),
+            );
+          },
         ),
         const SizedBox(height: 24),
         Text(
@@ -5855,6 +6630,12 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               ),
             ],
           ),
+        ),
+        const SizedBox(height: 24),
+        WindowsSetupAndUnlockCards(
+          sendIpc: _sendIpc,
+          showBanner: _showBanner,
+          phoneConnected: _phoneConnected,
         ),
         const SizedBox(height: 24),
         Text(
@@ -6035,11 +6816,91 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         ),
         const SizedBox(height: 10),
         Material(
+          color: const Color(0xFFEF4444).withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(16),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(16),
+            onTap: () async {
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (dCtx) => AlertDialog(
+                  title: const Text('Unpair Phone?'),
+                  content: const Text(
+                    'This will disconnect your phone, clear pairing data, and restart All Connect to the setup guide.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(dCtx).pop(false),
+                      child: const Text('Cancel'),
+                    ),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFFDC2626),
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: () => Navigator.of(dCtx).pop(true),
+                      child: const Text('Unpair & Restart'),
+                    ),
+                  ],
+                ),
+              );
+              if (confirmed == true) {
+                await _handleUnpairAndRestart();
+              }
+            },
+            child: Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: const Color(0xFFEF4444).withValues(alpha: 0.45),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.link_off_rounded, color: Color(0xFFEF4444)),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Unpair Phone',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        Text(
+                          'Disconnect phone, clear pairing data, and restart setup guide',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(
+                    Icons.chevron_right_rounded,
+                    color: Color(0xFFEF4444),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Material(
           color: cs.surfaceContainerLow,
           borderRadius: BorderRadius.circular(16),
           child: InkWell(
             borderRadius: BorderRadius.circular(16),
-            onTap: () => showWindowsAboutDialog(context),
+            onTap: () => showWindowsAboutDialog(
+              context,
+              onUnpairPhone: _handleUnpairAndRestart,
+            ),
             child: Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
@@ -6098,117 +6959,22 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     );
   }
 
-  Widget _buildThemePreviewCard({
-    required ColorScheme cs,
-    required ThemeMode mode,
-    required String title,
-    required String subtitle,
-    required IconData icon,
-    required Color previewBg,
-    required Color previewAccent,
-  }) {
-    final selected = widget.themeMode == mode;
-    return Material(
-      color: cs.surfaceContainerLow,
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: () => widget.onThemeChanged(mode),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: selected
-                  ? cs.primary
-                  : cs.outlineVariant.withValues(alpha: 0.45),
-              width: selected ? 2 : 1,
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                height: 58,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: previewBg,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: Colors.grey.withValues(alpha: 0.25),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 18,
-                      decoration: BoxDecoration(
-                        color: previewAccent.withValues(alpha: 0.22),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Container(
-                            height: 6,
-                            width: 48,
-                            decoration: BoxDecoration(
-                              color: previewAccent,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Container(
-                            height: 5,
-                            width: double.infinity,
-                            decoration: BoxDecoration(
-                              color: Colors.grey.withValues(alpha: 0.35),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Icon(
-                    icon,
-                    size: 16,
-                    color: selected ? cs.primary : cs.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    title,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      color: cs.onSurface,
-                    ),
-                  ),
-                  const Spacer(),
-                  if (selected)
-                    Icon(Icons.check_circle_rounded, size: 17, color: cs.primary),
-                ],
-              ),
-              const SizedBox(height: 2),
-              Text(
-                subtitle,
-                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+  Future<void> _handleUnpairAndRestart() async {
+    try {
+      await _sendIpc(
+        {'action': 'unpair_phone'},
+        timeout: const Duration(seconds: 5),
+      );
+    } catch (_) {}
+    try {
+      await Process.start(
+        Platform.resolvedExecutable,
+        const [],
+        mode: ProcessStartMode.detached,
+      );
+    } catch (_) {}
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    exit(0);
   }
 
   Widget _buildInfoRow(ColorScheme cs, String label, String value) {

@@ -38,7 +38,7 @@ def _put_json_sync(url: str, payload: dict) -> bool:
 
 
 class FirebaseSyncManager:
-    """പുതിയ Global Tunnel ലിങ്കും Local IP-യും AES-256 എൻക്രിപ്റ്റ് ചെയ്ത് Firebase-ൽ സേവ് ചെയ്യുന്നു."""
+    """ Global Tunnel Local IP- AES-256 Firebase- ."""
 
     def __init__(self, db_url: str = "") -> None:
         self.db_url = normalize_firebase_db_url(db_url)
