@@ -3637,14 +3637,7 @@ class AllConnectServer:
                 print(f"Save Folder     : {self.transfer_server.save_dir}")
                 print("Press Ctrl + C to stop.")
 
-                if (
-                    force_open_qr or not self._has_paired_devices()
-                ) and sys.platform == "win32":
-                    try:
-                        os.startfile(str(self.last_qr_path))
-                    except OSError:
-                        pass
-
+                # Pairing QR is served in-memory (qr_png_b64) directly to the Windows app.
                 await asyncio.Future()
         finally:
             self._cancel_proximity_lock()

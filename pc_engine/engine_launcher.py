@@ -48,14 +48,38 @@ def main() -> int:
         notification_popup.run_cli_main()
         return 0
     if args.mode == "system-setup":
+        import traceback
         import system_setup
 
-        system_setup.main()
+        try:
+            system_setup.main()
+        except SystemExit:
+            raise
+        except Exception as exc:
+            system_setup._log_setup(
+                f"[FATAL] system-setup unhandled error:\n{traceback.format_exc()}"
+            )
+            print(f'{{"ok": false, "message": "{exc}"}}')
+            return 1
         return 0
     if args.mode == "unlock-setup":
+        import traceback
         import setup_unlock_admin
+        from app_paths import get_data_dir
 
-        return int(setup_unlock_admin.main() or 0)
+        try:
+            return int(setup_unlock_admin.main() or 0)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            try:
+                log_p = get_data_dir() / "system_setup.log"
+                log_p.parent.mkdir(parents=True, exist_ok=True)
+                with open(log_p, "a", encoding="utf-8") as fh:
+                    fh.write(f"[FATAL] unlock-setup error: {exc}\n{traceback.format_exc()}\n")
+            except Exception:
+                pass
+            return 1
 
     import server
 

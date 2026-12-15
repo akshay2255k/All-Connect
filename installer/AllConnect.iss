@@ -66,16 +66,27 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode system-setup --uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "AllConnectCleanUninstall"
 
 [Code]
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+procedure StopRunningAllConnectProcesses();
 var
   ResultCode: Integer;
 begin
-  Result := '';
   Exec('sc.exe', 'stop AllConnectUnlockService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnect.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM windows_app.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnectEngine.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnectServer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnectUnlockSvcHost.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(500);
+  Sleep(1200);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  StopRunningAllConnectProcesses();
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  StopRunningAllConnectProcesses();
 end;

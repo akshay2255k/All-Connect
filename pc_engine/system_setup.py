@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
+import traceback
 
 from app_paths import get_data_dir, get_engine_dir, get_programdata_dir, is_frozen
 from bt_audio import get_pc_bluetooth_info
@@ -28,6 +31,97 @@ DATA_DIR = get_data_dir()
 PROGRAMDATA_DIR = get_programdata_dir()
 UNLOCK_DIR = PROGRAMDATA_DIR / "unlock"
 STATUS_OUT_FILE = DATA_DIR / "system_setup_last_result.json"
+SETUP_LOG_FILE = DATA_DIR / "system_setup.log"
+
+
+def _log_setup(msg: str) -> None:
+    try:
+        SETUP_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(SETUP_LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _schedule_delete_on_reboot(path: Path) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        MOVEFILE_DELAY_UNTIL_REBOOT = 0x4
+        ctypes.windll.kernel32.MoveFileExW(str(path), None, MOVEFILE_DELAY_UNTIL_REBOOT)
+    except Exception:
+        pass
+
+
+def _stop_unlock_service_and_host(wait_seconds: float = 5.0) -> None:
+    _run_cmd(["sc", "stop", UNLOCK_SERVICE_NAME], timeout=15)
+    deadline = time.monotonic() + wait_seconds
+    host_still_alive = False
+    while time.monotonic() < deadline:
+        rc, out, _ = _run_cmd(
+            ["tasklist", "/FI", "IMAGENAME eq AllConnectUnlockSvcHost.exe", "/NH"],
+            timeout=5,
+        )
+        if rc == 0 and "allconnectunlocksvchost.exe" not in out.lower():
+            host_still_alive = False
+            break
+        host_still_alive = True
+        time.sleep(0.5)
+    if host_still_alive:
+        _run_cmd(["taskkill", "/F", "/IM", "AllConnectUnlockSvcHost.exe", "/T"], timeout=10)
+        time.sleep(0.5)
+
+
+def _safe_replace_file(src: Path, dst: Path) -> tuple[bool, str]:
+    """Replace dst with src safely on Windows even if dst is loaded in memory."""
+    try:
+        if src.resolve() == dst.resolve():
+            return True, "already in place"
+    except OSError:
+        pass
+
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _log_setup(f"[WARN] Could not prepare directory for {dst}: {exc}")
+        return False, f"directory error: {exc}"
+
+    if dst.is_file():
+        try:
+            if _sha256_file(src) == _sha256_file(dst):
+                return True, "unchanged"
+        except OSError:
+            pass
+
+    try:
+        shutil.copy2(src, dst)
+        return True, "copied"
+    except (PermissionError, OSError) as exc:
+        winerr = getattr(exc, "winerror", None)
+        _log_setup(f"[INFO] Direct copy to {dst} blocked (winerror={winerr}): {exc}")
+        if dst.is_file():
+            old_path = dst.with_name(f"{dst.name}.old.{int(time.time())}")
+            try:
+                dst.replace(old_path)
+                _schedule_delete_on_reboot(old_path)
+                shutil.copy2(src, dst)
+                _log_setup(f"[OK] Replaced locked {dst}; old renamed to {old_path}")
+                return True, "replaced via rename"
+            except (PermissionError, OSError) as rename_exc:
+                _log_setup(
+                    f"[WARN] Locked file retained at {dst}; rename/copy failed: {rename_exc}"
+                )
+                return False, f"locked by OS ({rename_exc}); existing file retained"
+        return False, f"copy failed: {exc}"
 
 UNLOCK_CLSID = "{A11C0002-7D2B-4E91-9A4C-AC0000000002}"
 TASK_NAME = "AllConnectServerAutoStart"
@@ -356,15 +450,20 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
         None,
     )
 
+    # Always stop AllConnectUnlockService & host process FIRST before touching any DLL/EXE
+    _stop_unlock_service_and_host(wait_seconds=5.0)
+
     notes: list[str] = []
     if dll_src is not None:
         dll_dst = PROGRAMDATA_DIR / "AllConnectUnlock.dll"
-        if dll_src.resolve() != dll_dst.resolve():
-            shutil.copy2(dll_src, dll_dst)
-        rc_reg, _, err_reg = _run_cmd(["regsvr32", "/s", str(dll_dst)])
-        if rc_reg != 0:
-            return False, f"Credential Provider regsvr32 failed: {err_reg}"
-        notes.append("Credential Provider registered")
+        ok_dll, dll_msg = _safe_replace_file(dll_src, dll_dst)
+        if not ok_dll:
+            notes.append(f"Unlock DLL note: {dll_msg}")
+        if dll_dst.is_file():
+            rc_reg, _, err_reg = _run_cmd(["regsvr32", "/s", str(dll_dst)])
+            if rc_reg != 0:
+                return False, f"Credential Provider regsvr32 failed: {err_reg}"
+            notes.append("Credential Provider registered")
     else:
         notes.append("AllConnectUnlock.dll not bundled")
 
@@ -372,8 +471,11 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
     use_frozen_svc = is_frozen() and frozen_engine.is_file()
     if host_src is not None and (use_frozen_svc or py_svc_src is not None):
         host_dst = UNLOCK_DIR / "AllConnectUnlockSvcHost.exe"
-        if host_src.resolve() != host_dst.resolve():
-            shutil.copy2(host_src, host_dst)
+        ok_host, host_msg = _safe_replace_file(host_src, host_dst)
+        if not ok_host and not host_dst.is_file():
+            return False, f"UnlockService host copy failed: {host_msg}"
+        if not ok_host:
+            notes.append(f"Unlock host note: {host_msg}")
 
         if use_frozen_svc:
             (UNLOCK_DIR / "service_host.cmd.txt").write_text(
@@ -382,15 +484,13 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
             )
         elif py_svc_src is not None:
             py_svc_dst = UNLOCK_DIR / "unlock_service.py"
-            if py_svc_src.resolve() != py_svc_dst.resolve():
-                shutil.copy2(py_svc_src, py_svc_dst)
+            _safe_replace_file(py_svc_src, py_svc_dst)
             py_exe = _find_python_console()
             (UNLOCK_DIR / "service_host.cmd.txt").write_text(
                 f'"{py_exe}" -u "{py_svc_dst}" --service\n',
                 encoding="utf-8",
             )
 
-        _run_cmd(["sc", "stop", UNLOCK_SERVICE_NAME])
         _run_cmd(["sc", "delete", UNLOCK_SERVICE_NAME])
         rc_create, _, err_create = _run_cmd(
             [
@@ -408,7 +508,24 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
             ]
         )
         if rc_create != 0:
-            return False, f"Service creation failed: {err_create}"
+            # Fallback: if SCM marked existing service for deletion, reconfigure it cleanly
+            rc_cfg, _, err_cfg = _run_cmd(
+                [
+                    "sc",
+                    "config",
+                    UNLOCK_SERVICE_NAME,
+                    "binPath=",
+                    f'"{host_dst}"',
+                    "start=",
+                    "auto",
+                    "obj=",
+                    "LocalSystem",
+                    "DisplayName=",
+                    "All Connect Biometric Unlock Service",
+                ]
+            )
+            if rc_cfg != 0:
+                return False, f"Service creation failed: {err_create or err_cfg}"
 
         _run_cmd(
             [
@@ -445,10 +562,12 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
     )
     if vcam_src is not None:
         vcam_dst = PROGRAMDATA_DIR / "AllConnectVCam.dll"
-        if vcam_src.resolve() != vcam_dst.resolve():
-            shutil.copy2(vcam_src, vcam_dst)
-        _run_cmd(["regsvr32", "/s", str(vcam_dst)])
-        notes.append("Virtual Camera DLL registered")
+        ok_vcam, vcam_msg = _safe_replace_file(vcam_src, vcam_dst)
+        if not ok_vcam:
+            notes.append(f"VCam DLL note: {vcam_msg}")
+        if vcam_dst.is_file():
+            _run_cmd(["regsvr32", "/s", str(vcam_dst)])
+            notes.append("Virtual Camera DLL registered")
 
     return True, ", ".join(notes)
 
@@ -517,8 +636,13 @@ def run_apply_all() -> dict:
         ("windows_hello_fix", _apply_windows_hello_fix),
         ("cloudflared", _ensure_cloudflared),
     ):
-        ok, msg = fn()
+        try:
+            ok, msg = fn()
+        except Exception as exc:
+            _log_setup(f"[ERROR] Step '{key}' raised exception:\n{traceback.format_exc()}")
+            ok, msg = False, f"{key} failed: {exc}"
         steps[key] = {"ok": bool(ok), "message": msg}
+        _log_setup(f"[STEP] {key}: ok={ok} msg={msg}")
 
     overall_ok = all(
         steps[k]["ok"] for k in ("firewall", "autostart", "unlock_service", "windows_hello_fix")
