@@ -2,6 +2,15 @@
 -keep class com.appu.allconnect.mobile_app.** { *; }
 -keepclassmembers class com.appu.allconnect.mobile_app.** { *; }
 
+# Keep manifest-referenced Android components & FileProvider intact under R8
+-keep class androidx.core.content.FileProvider { *; }
+-keep class * extends android.app.Application { *; }
+-keep class * extends android.app.Activity { *; }
+-keep class * extends android.app.Service { *; }
+-keep class * extends android.content.BroadcastReceiver { *; }
+-keep class * extends android.accessibilityservice.AccessibilityService { *; }
+-keep class * extends android.service.notification.NotificationListenerService { *; }
+
 # Keep Flutter Engine & Plugin MethodChannels
 -keep class io.flutter.app.** { *; }
 -keep class io.flutter.plugin.** { *; }

@@ -548,28 +548,27 @@ def _stop_other_allconnect_processes() -> None:
         "windows_app.exe",
         "allconnectunlocksvchost.exe",
     }
+    matched = []
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             pid = proc.info.get("pid")
             name = (proc.info.get("name") or "").lower()
             if pid and pid != my_pid and name in targets:
+                matched.append(proc)
                 proc.terminate()
-        except Exception:
-            pass
-    _, alive = psutil.wait_procs(
-        [
-            p
-            for p in psutil.process_iter(["pid", "name"])
-            if p.info.get("pid") != my_pid
-            and (p.info.get("name") or "").lower() in targets
-        ],
-        timeout=3,
-    )
+        except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError, OSError):
+            continue
+    if not matched:
+        return
+    try:
+        _, alive = psutil.wait_procs(matched, timeout=3)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError, OSError):
+        alive = []
     for proc in alive:
         try:
             proc.kill()
-        except Exception:
-            pass
+        except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError, OSError):
+            continue
 
 
 def _delete_reg_tree_if_exists(root: int, subkey: str) -> None:
@@ -592,12 +591,16 @@ def run_uninstall() -> dict:
     """Cleanly remove services, scheduled tasks, firewall rules, and COM DLL registrations."""
     steps: dict[str, str] = {}
 
+    # Always stop and delete the SYSTEM service BEFORE sweeping user-space processes
     _run_cmd(["sc", "stop", UNLOCK_SERVICE_NAME], timeout=15)
     rc_del, _, err_del = _run_cmd(["sc", "delete", UNLOCK_SERVICE_NAME], timeout=15)
     steps["unlock_service"] = "removed" if rc_del == 0 else (err_del or "not installed")
 
-    _stop_other_allconnect_processes()
-    steps["processes"] = "stopped"
+    try:
+        _stop_other_allconnect_processes()
+        steps["processes"] = "stopped"
+    except Exception as exc:
+        steps["processes"] = f"partial ({exc})"
 
     rc_task, _, _ = _run_cmd(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], timeout=15)
     steps["autostart_task"] = "removed" if rc_task == 0 else "not present"
