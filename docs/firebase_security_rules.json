@@ -1,0 +1,19 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "allconnect_sync": {
+      ".read": false,
+      ".write": false,
+      "$pcId": {
+        ".read": false,
+        ".write": false,
+        "$deviceId": {
+          ".read": true,
+          ".write": true,
+          ".validate": "newData.hasChildren(['packet', 'updated_at']) && newData.child('updated_at').isNumber() && newData.child('packet').hasChildren()"
+        }
+      }
+    }
+  }
+}
