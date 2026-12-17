@@ -10,6 +10,8 @@ pc_engine_build/
 windows_app/build/
 mobile_app/build/
 installer/Output/
+build/
+dist/
 
 # Tooling & Caches
 .dart_tool/
@@ -17,6 +19,8 @@ installer/Output/
 .flutter-plugins-dependencies
 **/__pycache__/
 *.pyc
+.venv/
+venv/
 pc_engine/venv/
 pc_engine/pairing_qr.png
 pc_engine/*.log
