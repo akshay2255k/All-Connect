@@ -3,22 +3,28 @@ import base64
 from collections import deque
 import ctypes
 import hashlib
+import hmac
 import io
 import json
+import mimetypes
 import os
 import queue
 import re
 import secrets
+import socket
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 from dataclasses import asdict
 from pathlib import Path
 
 import qrcode
 import websockets
+import websockets.asyncio.server
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -50,14 +56,17 @@ from controls import (
     set_mouse_button_abs,
     type_text,
 )
-from discovery import DEFAULT_WS_PORT, DiscoveryService, get_local_ip
+from discovery import DEFAULT_WS_PORT, DiscoveryService, get_all_local_ips, get_local_ip
 from file_transfer import (
     DEFAULT_TRANSFER_PORT,
     FileTransferServer,
     TransferKeyStore,
+    get_default_save_dir,
+    sanitize_filename,
+    unique_destination_path,
 )
 from firebase_sync import FirebaseSyncManager
-from global_tunnel import GlobalTunnelManager
+from global_tunnel import GlobalTunnelManager, find_cloudflared_executable
 from laser_overlay import LaserOverlayManager
 from notification_popup import NotificationPopupManager, extract_otp_code
 from pc_screen import capture_screen_jpeg
@@ -67,7 +76,9 @@ from security import (
     b64e,
     decrypt_payload,
     derive_shared_key,
+    effective_client_ip,
     encrypt_payload,
+    is_safe_pc_path,
 )
 from send_to_phone import _pick_files_dialog
 from system_info import get_laptop_battery_info, get_wallpaper_b64
@@ -212,9 +223,11 @@ class AllConnectServer:
         self._vcam_first_frame_logged: bool = False
         self._last_vlc_cinema_sig: tuple | None = None
         self._last_vlc_sync_ts: float = 0.0
+        self._last_published_ips: list[str] | None = None
         self.laser_overlay = LaserOverlayManager()
         self.vcam = VCamManager()
         self.vlc_cinema = VlcCinemaManager()
+        self.vlc_cinema.set_token_verifier(self.security.verify_scoped_token)
         self.universal_input = UniversalInputManager(
             is_allowed_fn=lambda: bool(self.connected_clients)
             and self._is_feature_enabled("universal_input")
@@ -329,8 +342,112 @@ class AllConnectServer:
                         return c_name
         return clean_name or clean_num or "Incoming Call"
 
+    def _collect_unlock_sync_meta(self, enabled: bool | None = None) -> dict:
+        fb_url = (
+            getattr(self.global_tunnel, "firebase_db_url", "")
+            or getattr(self.firebase_sync, "db_url", "")
+        )
+        return {
+            "remote_pc_unlock": (
+                self._is_feature_enabled("remote_pc_unlock")
+                if enabled is None
+                else bool(enabled)
+            ),
+            "pc_id": self.security.get_pc_id(),
+            "firebase_db_url": fb_url,
+            "cloudflared_exe": find_cloudflared_executable(get_engine_dir()) or "",
+            "hmac_devices": self.security.export_hmac_devices(),
+        }
+
+    def _write_unlock_sync_meta_file(self, enabled: bool | None = None) -> Path:
+        meta_path = BASE_DIR / f"unlock_sync_meta_{secrets.token_hex(4)}.json"
+        meta_path.write_text(
+            json.dumps(self._collect_unlock_sync_meta(enabled), indent=2),
+            encoding="utf-8",
+        )
+        return meta_path
+
+    def _sync_unlock_metadata_if_admin(self, enabled: bool | None = None) -> bool:
+        try:
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+        if not is_admin:
+            return False
+        try:
+            from setup_unlock_admin import save_config, sync_hmac_devices
+
+            meta = self._collect_unlock_sync_meta(enabled)
+            save_config(
+                bool(meta["remote_pc_unlock"]),
+                pc_id=str(meta["pc_id"]) or None,
+                firebase_db_url=str(meta["firebase_db_url"]) or None,
+                cloudflared_exe=str(meta["cloudflared_exe"]) or None,
+            )
+            if meta["hmac_devices"]:
+                sync_hmac_devices(meta["hmac_devices"])
+            return True
+        except Exception:
+            return False
+
+    def _sync_unlock_after_pairing(self) -> None:
+        if self._sync_unlock_metadata_if_admin():
+            return
+        vault_bin = get_programdata_dir() / "unlock" / "unlock_vault.bin"
+        try:
+            has_vault = vault_bin.is_file()
+        except OSError:
+            has_vault = False
+        if has_vault and not self._is_unlock_hmac_synced():
+            try:
+                meta_file = self._write_unlock_sync_meta_file()
+                launched = self._run_elevated_setup(f'--sync-meta "{meta_file}"')
+                if not launched:
+                    meta_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _is_unlock_hmac_synced(self) -> bool:
+        hmac_devs = self.security.export_hmac_devices()
+        if not hmac_devs:
+            return False
+        unlock_dir = get_programdata_dir() / "unlock"
+        cfg_file = unlock_dir / "unlock_config.json"
+        hmac_file = unlock_dir / "unlock_hmac_devices.json"
+        try:
+            if not cfg_file.is_file() or not hmac_file.is_file():
+                return False
+            cfg_j = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if not isinstance(cfg_j, dict):
+                return False
+            expected_pc_id = self.security.get_pc_id()
+            if expected_pc_id and str(cfg_j.get("pc_id", "")).strip() != expected_pc_id:
+                return False
+            expected_fb = (
+                getattr(self.global_tunnel, "firebase_db_url", "")
+                or getattr(self.firebase_sync, "db_url", "")
+            ).strip()
+            if expected_fb and not str(cfg_j.get("firebase_db_url", "")).strip():
+                return False
+
+            raw_h = json.loads(hmac_file.read_text(encoding="utf-8"))
+            if not isinstance(raw_h, dict):
+                return False
+            synced_map = (
+                raw_h["devices"] if isinstance(raw_h.get("devices"), dict) else raw_h
+            )
+            for dev_id, info in hmac_devs.items():
+                entry = synced_map.get(dev_id)
+                if not isinstance(entry, dict):
+                    return False
+                if str(entry.get("shared_key", "")) != str(info.get("shared_key", "")):
+                    return False
+            return True
+        except Exception:
+            return False
+
     def _get_unlock_status_summary(self) -> dict:
-        vault_dir = Path(r"C:\ProgramData\AllConnect\unlock")
+        vault_dir = get_programdata_dir() / "unlock"
         try:
             vault_ready = (vault_dir / "unlock_vault.bin").exists()
         except OSError:
@@ -343,6 +460,7 @@ class AllConnectServer:
             "enabled": self._is_feature_enabled("remote_pc_unlock"),
             "vault_ready": vault_ready,
             "staged": staged,
+            "hmac_synced": self._is_unlock_hmac_synced(),
         }
 
     def _run_elevated_setup(self, args_str: str) -> bool:
@@ -365,18 +483,17 @@ class AllConnectServer:
 
     def _sync_unlock_config_to_programdata(self, enabled: bool) -> None:
         flag = "true" if enabled else "false"
+        if self._sync_unlock_metadata_if_admin(enabled=enabled):
+            return
         try:
-            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+            meta_file = self._write_unlock_sync_meta_file(enabled=enabled)
+            launched = self._run_elevated_setup(
+                f'--set-enabled {flag} --sync-meta "{meta_file}"'
+            )
+            if not launched:
+                meta_file.unlink(missing_ok=True)
         except Exception:
-            is_admin = False
-        if is_admin:
-            try:
-                from setup_unlock_admin import save_config
-                save_config(enabled)
-                return
-            except Exception:
-                pass
-        self._run_elevated_setup(f"--set-enabled {flag}")
+            self._run_elevated_setup(f"--set-enabled {flag}")
 
     def _enroll_unlock_device_sync(
         self, device_id: str, phone_name: str, spki_b64: str
@@ -406,6 +523,15 @@ class AllConnectServer:
             if res != 6:  # IDYES
                 return False, "Enrollment declined on PC", False
 
+        hmac_devs = self.security.export_hmac_devices()
+        dev_shared_key = (hmac_devs.get(device_id) or {}).get("shared_key", "")
+        fb_url = (
+            getattr(self.global_tunnel, "firebase_db_url", "")
+            or getattr(self.firebase_sync, "db_url", "")
+        )
+        cf_exe = find_cloudflared_executable(get_engine_dir()) or ""
+        pc_id = self.security.get_pc_id()
+
         staging_path = BASE_DIR / "unlock_enrollment_staging.json"
         staging_path.write_text(
             json.dumps(
@@ -413,6 +539,11 @@ class AllConnectServer:
                     "device_id": device_id,
                     "device_name": phone_name,
                     "public_key_spki_b64": spki_b64,
+                    "shared_key_b64": dev_shared_key,
+                    "pc_id": pc_id,
+                    "firebase_db_url": fb_url,
+                    "cloudflared_exe": cf_exe,
+                    "hmac_devices": hmac_devs,
                 },
                 indent=2,
             ),
@@ -431,10 +562,22 @@ class AllConnectServer:
             is_admin = False
 
         if is_admin:
-            from setup_unlock_admin import apply_device_enrollment, save_config
-            apply_device_enrollment(device_id, phone_name, spki_b64)
+            from setup_unlock_admin import apply_device_enrollment, save_config, sync_hmac_devices
+            apply_device_enrollment(
+                device_id,
+                phone_name,
+                spki_b64,
+                shared_key_b64=dev_shared_key,
+            )
+            if hmac_devs:
+                sync_hmac_devices(hmac_devs)
             if self._is_feature_enabled("remote_pc_unlock"):
-                save_config(True)
+                save_config(
+                    True,
+                    pc_id=pc_id,
+                    firebase_db_url=fb_url,
+                    cloudflared_exe=cf_exe,
+                )
             return True, "Phone biometric key enrolled in Windows Unlock Vault!", vault_ready
 
         launched = self._run_elevated_setup(f'--apply-enroll "{staging_path}"')
@@ -506,6 +649,7 @@ class AllConnectServer:
         ip_to_use = host_ip or get_local_ip()
         session = self.security.create_pairing_session(host_ip=ip_to_use, port=self.port)
         session["local_ip"] = ip_to_use
+        session["local_ips"] = get_all_local_ips() or ([ip_to_use] if ip_to_use else [])
         global_url = getattr(getattr(self, "global_tunnel", None), "wss_url", "")
         if global_url:
             session["global_ws_url"] = global_url
@@ -1073,6 +1217,12 @@ class AllConnectServer:
                 is_global = self.client_modes.get(device_id, "local") == "global"
                 target_w = min(state["max_width"], 960) if is_global else state["max_width"]
                 target_q = min(state["quality"], 52) if is_global else state["quality"]
+                adaptive_delay = 0.12 if is_global else 0.06
+                last_rtt_ms = float(state.get("last_send_ms", 0.0))
+                if is_global and last_rtt_ms > 120.0:
+                    target_w = min(target_w, 720)
+                    target_q = min(target_q, 42)
+                    adaptive_delay = 0.18
 
                 jpg_b64, w, h, raw_bytes = await asyncio.to_thread(
                     capture_screen_jpeg,
@@ -1100,6 +1250,7 @@ class AllConnectServer:
                     last_digest = digest
                     last_sent_at = now
                     state["sent_seq"] += 1
+                    send_t0 = time.monotonic()
                     await self._send_encrypted(
                         websocket,
                         device_id,
@@ -1111,8 +1262,9 @@ class AllConnectServer:
                             "seq": state["sent_seq"],
                         },
                     )
+                    state["last_send_ms"] = (time.monotonic() - send_t0) * 1000.0
 
-                min_interval = 0.14 if is_global else 0.08
+                min_interval = adaptive_delay
                 elapsed = time.monotonic() - t0
                 if elapsed < min_interval:
                     await asyncio.sleep(min_interval - elapsed)
@@ -1128,35 +1280,56 @@ class AllConnectServer:
     async def _publish_firebase_endpoints(self, force: bool = False) -> None:
         if not self.firebase_sync.is_configured:
             return
-        local_ip = await asyncio.to_thread(get_local_ip)
+        local_ips = await asyncio.to_thread(get_all_local_ips)
+        local_ip = local_ips[0] if local_ips else await asyncio.to_thread(get_local_ip)
         global_url = self.global_tunnel.wss_url
+        pc_locked = await asyncio.to_thread(is_windows_workstation_locked)
+        prev_ips = getattr(self, "_last_published_ips", None)
+        prev_locked = getattr(self, "_last_published_locked", None)
+        ip_changed = prev_ips is not None and local_ips != prev_ips
+        locked_changed = prev_locked is not None and pc_locked != prev_locked
+        if ip_changed:
+            self.global_tunnel.notify_network_change()
         if (
             not force
+            and not ip_changed
+            and not locked_changed
             and local_ip == self._last_published_ip
             and global_url == self._last_published_global
         ):
             return
 
-        device_ids = self._get_all_paired_device_ids()
-        if not device_ids:
-            return
-
         pc_id = str(self.security.identity.get("device_id", ""))
-        count = await self.firebase_sync.publish_for_devices(
+        pc_name = str(self.security.identity.get("device_name", socket.gethostname()))
+        ok_gw = await self.firebase_sync.publish_gateway_metadata(
             pc_id=pc_id,
-            device_ids=device_ids,
-            encrypt_fn=self.security.encrypt_for_device,
-            local_ip=local_ip,
-            local_port=self.port,
+            pc_name=pc_name,
+            local_ips=local_ips,
+            port=self.port,
             global_ws_url=global_url,
+            pc_locked=pc_locked,
         )
-        if count > 0:
+
+        device_ids = self._get_all_paired_device_ids()
+        count = 0
+        if device_ids:
+            count = await self.firebase_sync.publish_for_devices(
+                pc_id=pc_id,
+                device_ids=device_ids,
+                encrypt_fn=self.security.encrypt_for_device,
+                local_ip=local_ip,
+                local_port=self.port,
+                global_ws_url=global_url,
+            )
+        if count > 0 or ok_gw:
             self._last_published_ip = local_ip
+            self._last_published_ips = list(local_ips)
             self._last_published_global = global_url
+            self._last_published_locked = pc_locked
 
     async def _network_sync_loop(self) -> None:
         while True:
-            await asyncio.sleep(30.0)
+            await asyncio.sleep(15.0)
             try:
                 await self._publish_firebase_endpoints(force=False)
             except asyncio.CancelledError:
@@ -1241,36 +1414,37 @@ class AllConnectServer:
             except Exception:
                 pass
 
-    async def _push_vlc_cinema_to_local_phones(self, payload: dict) -> None:
+    async def _push_vlc_cinema_to_phones(self, payload: dict) -> None:
         for dev_id, ws in list(self.connected_clients.items()):
-            if self.client_modes.get(dev_id) != "local":
-                continue
             try:
                 await self._send_encrypted(ws, dev_id, payload)
             except Exception:
                 pass
 
     async def _vlc_cinema_watcher_loop(self) -> None:
-        """Polls VLC HTTP API when a Local Wi-Fi phone is connected and pushes updates."""
+        """Polls VLC HTTP API when any phone is connected and pushes LAN/Cloud updates."""
         last_needs_restart_logged = False
         while True:
             await asyncio.sleep(0.5)
             try:
-                has_local = any(m == "local" for m in self.client_modes.values())
+                has_clients = bool(self.connected_clients)
                 enabled = self._is_feature_enabled("vlc_cinema_mode")
                 pc_locked = await asyncio.to_thread(is_windows_workstation_locked)
-                if not has_local or not enabled:
+                if not has_clients or not enabled:
                     await asyncio.to_thread(self.vlc_cinema.detach_phone)
-                    if self._last_vlc_cinema_sig is not None and self._last_vlc_cinema_sig[0]:
-                        self._last_vlc_cinema_sig = (False, "stopped", "", (), 0, False, pc_locked)
-                        await self._push_vlc_cinema_to_local_phones(
-                            {
-                                "action": "vlc_cinema_state",
-                                "active": False,
-                                "state": "stopped",
-                                "pc_locked": pc_locked,
-                            }
-                        )
+                    if self._last_vlc_cinema_sig is not None and (
+                        self._last_vlc_cinema_sig[0] or self._last_vlc_cinema_sig[-1] != pc_locked
+                    ):
+                        self._last_vlc_cinema_sig = (False, "stopped", "", "", (), 0, False, pc_locked)
+                        if has_clients:
+                            await self._push_vlc_cinema_to_phones(
+                                {
+                                    "action": "vlc_cinema_state",
+                                    "active": False,
+                                    "state": "stopped",
+                                    "pc_locked": pc_locked,
+                                }
+                            )
                     continue
 
                 await asyncio.to_thread(self.vlc_cinema.poll_vlc_sync)
@@ -1280,12 +1454,16 @@ class AllConnectServer:
                 elif not self.vlc_cinema.needs_vlc_restart:
                     last_needs_restart_logged = False
 
-                payload = self.vlc_cinema.build_state_payload(local_ip=get_local_ip())
+                payload = self.vlc_cinema.build_state_payload(
+                    local_ip=get_local_ip(),
+                    global_ws_url=getattr(self.global_tunnel, "wss_url", ""),
+                )
                 payload["pc_locked"] = pc_locked
                 sig = (
                     bool(payload.get("active", False)),
                     str(payload.get("state", "stopped")),
                     str(payload.get("stream_url", "")),
+                    str(payload.get("cloud_stream_url", "")),
                     tuple(s.get("url", "") for s in payload.get("subtitles", [])),
                     int(float(payload.get("duration_sec", 0) or 0)),
                     bool(payload.get("needs_vlc_restart", False)),
@@ -1298,7 +1476,7 @@ class AllConnectServer:
                         print(f"[VLC CINEMA] Ready: {payload.get('title')} ({payload.get('state')})")
                     self._last_vlc_cinema_sig = sig
                     self._last_vlc_sync_ts = now
-                    await self._push_vlc_cinema_to_local_phones(payload)
+                    await self._push_vlc_cinema_to_phones(payload)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1400,15 +1578,29 @@ class AllConnectServer:
                     self.phone_state.get("bt_call_audio_ready")
                     or self.phone_state.get("bt_pc_in_range")
                 )
+                unlock_summary = self._get_unlock_status_summary()
+                gw_mode = self._current_connection_mode()
+                cf_exe = getattr(self.global_tunnel, "cloudflared_exe", None)
+                tunnel_url = self.global_tunnel.wss_url
+                tunnel_health = (
+                    "connected"
+                    if tunnel_url
+                    else ("reconnecting" if cf_exe else "unavailable")
+                )
                 resp = {
                     "ok": True,
+                    "gateway_version": 2,
+                    "pc_id": self.security.get_pc_id(),
                     "pc_name": self.security.identity.get("device_name", "PC"),
                     "has_paired_devices": bool(self.security.paired_devices),
                     "connected_devices": list(self.connected_clients.keys()),
-                    "connection_mode": self._current_connection_mode(),
+                    "connection_mode": gw_mode,
+                    "security_mode": "Cloud TLS + HMAC" if gw_mode == "global" else "LAN Strict HMAC",
                     "local_ip": get_local_ip(),
                     "local_port": self.port,
-                    "global_ws_url": self.global_tunnel.wss_url,
+                    "global_ws_url": tunnel_url,
+                    "global_tunnel_health": tunnel_health,
+                    "boot_unlock_ready": bool(unlock_summary.get("vault_ready", False)),
                     "firebase_configured": self.firebase_sync.is_configured,
                     "save_dir": str(self.transfer_server.save_dir),
                     "toggles": asdict(self.settings.toggles),
@@ -1416,7 +1608,7 @@ class AllConnectServer:
                     "active_call": call_copy,
                     "vcam_status": self.vcam.status(),
                     "vlc_cinema": self.vlc_cinema.status_summary(),
-                    "unlock_status": self._get_unlock_status_summary(),
+                    "unlock_status": unlock_summary,
                     "bt_connected": bt_conn,
                     "pc_bt_mac": self._pc_bt_mac,
                     "pc_bt_name": self._pc_bt_name,
@@ -1424,6 +1616,12 @@ class AllConnectServer:
                     "phone_bt_name": str(self.phone_state.get("phone_bt_name", "") or ""),
                     "bt_onboarding_verified": bool(self._bt_onboarding_verified),
                 }
+            elif action == "reconnect_global_tunnel":
+                if getattr(self.global_tunnel, "cloudflared_exe", None):
+                    await asyncio.to_thread(self.global_tunnel.reconnect_now)
+                    resp = {"ok": True, "message": "Global Cloud tunnel reconnect triggered"}
+                else:
+                    resp = {"ok": False, "message": "cloudflared.exe not installed"}
             elif action == "cancel_proximity_lock":
                 self._prox_cooldown_until = time.monotonic() + 30.0
                 self._cancel_proximity_lock(reset_samples=True)
@@ -1611,8 +1809,8 @@ class AllConnectServer:
                         await self._forward_to_phone({"action": "vcam_control", "cmd": "stop"})
                     if feature == "vlc_cinema_mode" and not enabled:
                         await asyncio.to_thread(self.vlc_cinema.detach_phone)
-                        self._last_vlc_cinema_sig = (False, "stopped", "", (), 0, False)
-                        await self._push_vlc_cinema_to_local_phones(
+                        self._last_vlc_cinema_sig = (False, "stopped", "", "", (), 0, False, False)
+                        await self._push_vlc_cinema_to_phones(
                             {"action": "vlc_cinema_state", "active": False, "state": "stopped"}
                         )
                     if feature == "remote_pc_unlock":
@@ -1792,6 +1990,7 @@ class AllConnectServer:
                     "credential_provider_ready": bool(st.get("credential_provider", False)),
                     "windows_hello_ready": bool(st.get("windows_hello_ready", True)),
                     "phone_enrolled": phone_enrolled,
+                    "hmac_synced": self._is_unlock_hmac_synced(),
                 }
             elif action == "save_unlock_credentials":
                 import setup_unlock_admin
@@ -1838,8 +2037,10 @@ class AllConnectServer:
                                 uname,
                                 password,
                             )
-                            await asyncio.to_thread(setup_unlock_admin.save_config, True)
                             self.settings.set_feature("remote_pc_unlock", True)
+                            await asyncio.to_thread(
+                                self._sync_unlock_metadata_if_admin, True
+                            )
                             resp = {
                                 "ok": True,
                                 "message": "Credentials encrypted with Windows DPAPI — Ready for Fingerprint Unlock.",
@@ -1852,9 +2053,10 @@ class AllConnectServer:
                             dpapi_blob = await asyncio.to_thread(dpapi_protect_machine, payload_bytes)
                             tmp_blob = BASE_DIR / f"unlock_blob_{secrets.token_hex(6)}.bin"
                             tmp_blob.write_bytes(dpapi_blob)
+                            tmp_meta = self._write_unlock_sync_meta_file(enabled=True)
                             ok_uac = await asyncio.to_thread(
                                 self._run_elevated_setup,
-                                f'--install-vault-blob "{tmp_blob}"',
+                                f'--install-vault-blob "{tmp_blob}" --sync-meta "{tmp_meta}"',
                             )
                             if ok_uac:
                                 self.settings.set_feature("remote_pc_unlock", True)
@@ -1865,6 +2067,10 @@ class AllConnectServer:
                             else:
                                 try:
                                     tmp_blob.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+                                try:
+                                    tmp_meta.unlink(missing_ok=True)
                                 except Exception:
                                     pass
                                 resp = {
@@ -2944,6 +3150,8 @@ class AllConnectServer:
 
             cmd = str(payload.get("command", ""))
             ok, msg = await asyncio.to_thread(run_power_command, cmd)
+            if ok and cmd.strip().lower() in ("lock", "lock_display_off"):
+                asyncio.create_task(self._publish_firebase_endpoints(force=True))
             await self._send_encrypted(
                 websocket,
                 device_id,
@@ -3033,17 +3241,20 @@ class AllConnectServer:
                 return
             cmd = str(payload.get("cmd", "")).strip().lower()
             if cmd == "attach":
-                if self.client_modes.get(device_id) == "local":
-                    await asyncio.to_thread(self.vlc_cinema.attach_phone)
+                await asyncio.to_thread(self.vlc_cinema.attach_phone)
             elif cmd == "detach":
                 await asyncio.to_thread(self.vlc_cinema.detach_phone)
             elif cmd == "lock_pc":
                 self.vlc_cinema.set_keep_awake(True)
                 ok, msg = await asyncio.to_thread(run_power_command, "lock_display_off")
                 if ok:
-                    vlc_payload = self.vlc_cinema.build_state_payload(local_ip=get_local_ip())
+                    vlc_payload = self.vlc_cinema.build_state_payload(
+                        local_ip=get_local_ip(),
+                        global_ws_url=getattr(self.global_tunnel, "wss_url", ""),
+                    )
                     vlc_payload["pc_locked"] = True
-                    await self._push_vlc_cinema_to_local_phones(vlc_payload)
+                    await self._push_vlc_cinema_to_phones(vlc_payload)
+                    asyncio.create_task(self._publish_firebase_endpoints(force=True))
                 await self._send_encrypted(
                     websocket,
                     device_id,
@@ -3052,11 +3263,14 @@ class AllConnectServer:
             elif cmd in ("play", "pause", "toggle_pause", "seek", "stop"):
                 await asyncio.to_thread(self.vlc_cinema.send_command, cmd, payload.get("val"))
                 await asyncio.to_thread(self.vlc_cinema.poll_vlc_sync)
-                vlc_payload = self.vlc_cinema.build_state_payload(local_ip=get_local_ip())
+                vlc_payload = self.vlc_cinema.build_state_payload(
+                    local_ip=get_local_ip(),
+                    global_ws_url=getattr(self.global_tunnel, "wss_url", ""),
+                )
                 vlc_payload["pc_locked"] = await asyncio.to_thread(
                     is_windows_workstation_locked
                 )
-                await self._push_vlc_cinema_to_local_phones(vlc_payload)
+                await self._push_vlc_cinema_to_phones(vlc_payload)
             return
 
         if action == "pc_screen_ack":
@@ -3339,14 +3553,702 @@ class AllConnectServer:
             },
         )
 
-    async def _connection_handler(self, websocket: websockets.ServerConnection) -> None:
+    @staticmethod
+    async def _send_http_json_response(
+        write_fn,
+        status: int,
+        data: dict,
+        *,
+        keep_alive: bool = False,
+    ) -> None:
+        reason = {
+            200: "OK",
+            201: "Created",
+            400: "Bad Request",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            405: "Method Not Allowed",
+            409: "Conflict",
+            429: "Too Many Requests",
+            500: "Internal Server Error",
+            503: "Service Unavailable",
+        }.get(status, "OK")
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        conn_val = "keep-alive" if keep_alive else "close"
+        hdr = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Cache-Control: no-store\r\n"
+            f"Access-Control-Allow-Origin: *\r\n"
+            f"Connection: {conn_val}\r\n\r\n"
+        ).encode("ascii")
+        await write_fn(hdr + body)
+
+    def _authenticate_http_request(
+        self,
+        method: str,
+        path_only: str,
+        query: dict[str, list[str]],
+        headers: dict[str, str],
+        peer_ip: str,
+        required_scope: str = "",
+    ) -> tuple[bool, int, str, str]:
+        if headers.get("x-ac-device") or headers.get("x-ac-sig"):
+            eff_ip = effective_client_ip(peer_ip, headers)
+            ok, dev_id, msg = self.security.verify_http_hmac(
+                method, path_only, headers, peer_ip=eff_ip
+            )
+            if ok:
+                return True, 200, dev_id, "OK"
+            code = 429 if "rate limited" in msg.lower() else 401
+            return False, code, dev_id, msg
+
+        if required_scope:
+            tok = (query.get("token") or [""])[0]
+            if not tok:
+                return False, 401, "", "Missing authentication token or HMAC headers"
+            ok_tok, dev_id, msg = self.security.verify_scoped_token(tok, required_scope)
+            if ok_tok:
+                return True, 200, dev_id, "OK"
+            return False, 403, dev_id, msg
+
+        return False, 401, "", "Missing HMAC authentication headers"
+
+    @staticmethod
+    async def _read_http_body_bytes(
+        reader: asyncio.StreamReader,
+        headers: dict[str, str],
+        max_bytes: int = 262144,
+    ) -> bytes:
+        te = headers.get("transfer-encoding", "").lower()
+        if "chunked" in te:
+            buf = bytearray()
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+                if not line:
+                    break
+                sz_str = line.decode("ascii", errors="ignore").split(";", 1)[0].strip()
+                if not sz_str:
+                    continue
+                sz = int(sz_str, 16)
+                if sz == 0:
+                    # Consume trailing CRLF
+                    await asyncio.wait_for(reader.readline(), timeout=5.0)
+                    break
+                if len(buf) + sz > max_bytes:
+                    raise ValueError("Request body too large")
+                chunk = await asyncio.wait_for(reader.readexactly(sz), timeout=30.0)
+                buf.extend(chunk)
+                await asyncio.wait_for(reader.readline(), timeout=5.0)
+            return bytes(buf)
+
+        clen_raw = headers.get("content-length", "").strip()
+        if not clen_raw:
+            return b""
+        try:
+            clen = int(clen_raw)
+            if clen < 0:
+                raise ValueError("Invalid Content-Length header")
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if clen == 0:
+            return b""
+        if clen > max_bytes:
+            raise ValueError("Request body too large")
+        return await asyncio.wait_for(reader.readexactly(clen), timeout=30.0)
+
+    async def _handle_gateway_upload(
+        self,
+        raw_target: str,
+        headers: dict[str, str],
+        reader: asyncio.StreamReader,
+        write_fn,
+        peer_ip: str,
+        keep_alive: bool,
+        resume_read_fn=None,
+    ) -> bool:
+        parsed = urllib.parse.urlsplit(raw_target)
+        query = urllib.parse.parse_qs(parsed.query)
+        ok_auth, status_c, _, err_msg = self._authenticate_http_request(
+            headers.get(":method", "POST"),
+            parsed.path,
+            query,
+            headers,
+            peer_ip,
+            required_scope="files",
+        )
+        if not ok_auth:
+            await self._send_http_json_response(
+                write_fn, status_c, {"ok": False, "error": err_msg}, keep_alive=False
+            )
+            return False
+
+        if not self._is_feature_enabled("file_sharing"):
+            await self._send_http_json_response(
+                write_fn, 403, {"ok": False, "error": "File Sharing is OFF in Settings"}, keep_alive=keep_alive
+            )
+            return keep_alive
+
+        clen_raw = headers.get("content-length", "").strip()
+        clen = 0
+        if clen_raw:
+            try:
+                clen = int(clen_raw)
+                if clen < 0:
+                    raise ValueError("Negative Content-Length")
+            except ValueError:
+                await self._send_http_json_response(
+                    write_fn,
+                    400,
+                    {"ok": False, "error": "Invalid Content-Length header"},
+                    keep_alive=False,
+                )
+                return False
+
+        raw_q_name = (query.get("name") or [""])[0]
+        raw_hdr_name = headers.get("x-file-name", "")
+        raw_name = raw_q_name or (urllib.parse.unquote_plus(raw_hdr_name) if raw_hdr_name else "")
+        raw_dir = (query.get("dir") or [""])[0]
+        if raw_dir:
+            safe_ok, dir_path, path_err = is_safe_pc_path(raw_dir)
+            if not safe_ok or dir_path is None:
+                await self._send_http_json_response(
+                    write_fn, 403, {"ok": False, "error": path_err}, keep_alive=keep_alive
+                )
+                return keep_alive
+            dir_path.mkdir(parents=True, exist_ok=True)
+            save_dir = dir_path
+        else:
+            save_dir = get_default_save_dir()
+
+        if headers.get("expect", "").strip().lower() == "100-continue":
+            await write_fn(b"HTTP/1.1 100 Continue\r\n\r\n")
+
+        clean_name = sanitize_filename(raw_name, 1)
+        dest_path = unique_destination_path(save_dir, clean_name)
+        part_path = dest_path.with_name(dest_path.name + ".part")
+        written = 0
+        te = headers.get("transfer-encoding", "").lower()
+        t_start = time.perf_counter()
+
+        try:
+            with open(part_path, "wb") as fh:
+                if "chunked" in te:
+                    while True:
+                        line = await asyncio.wait_for(reader.readline(), timeout=30.0)
+                        if resume_read_fn is not None:
+                            resume_read_fn()
+                        if not line:
+                            break
+                        sz_str = line.decode("ascii", errors="ignore").split(";", 1)[0].strip()
+                        if not sz_str:
+                            continue
+                        sz = int(sz_str, 16)
+                        if sz == 0:
+                            await asyncio.wait_for(reader.readline(), timeout=5.0)
+                            if resume_read_fn is not None:
+                                resume_read_fn()
+                            break
+                        rem = sz
+                        while rem > 0:
+                            piece = await asyncio.wait_for(
+                                reader.read(min(512 * 1024, rem)), timeout=60.0
+                            )
+                            if resume_read_fn is not None:
+                                resume_read_fn()
+                            if not piece:
+                                raise EOFError("Unexpected EOF during chunked upload")
+                            await asyncio.to_thread(fh.write, piece)
+                            written += len(piece)
+                            rem -= len(piece)
+                        await asyncio.wait_for(reader.readline(), timeout=5.0)
+                        if resume_read_fn is not None:
+                            resume_read_fn()
+                elif clen > 0:
+                    rem = clen
+                    while rem > 0:
+                        piece = await asyncio.wait_for(
+                            reader.read(min(512 * 1024, rem)), timeout=60.0
+                        )
+                        if resume_read_fn is not None:
+                            resume_read_fn()
+                        if not piece:
+                            raise EOFError("Unexpected EOF during upload")
+                        await asyncio.to_thread(fh.write, piece)
+                        written += len(piece)
+                        rem -= len(piece)
+            os.replace(part_path, dest_path)
+        except Exception as exc:
+            try:
+                part_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                await self._send_http_json_response(
+                    write_fn, 500, {"ok": False, "error": f"Upload failed: {exc}"}, keep_alive=False
+                )
+            except Exception:
+                pass
+            return False
+        finally:
+            if resume_read_fn is not None:
+                try:
+                    resume_read_fn()
+                except Exception:
+                    pass
+
+        await self._send_http_json_response(
+            write_fn,
+            201,
+            {"ok": True, "path": str(dest_path), "name": dest_path.name, "size": written},
+            keep_alive=keep_alive,
+        )
+
+        # Non-blocking Windows notification + transfer popup completion feedback
+        try:
+            elapsed = max(0.001, time.perf_counter() - t_start)
+            avg_mbs = (written / (1024 * 1024)) / elapsed
+            via_cf = bool(headers.get("cf-connecting-ip") or headers.get("x-forwarded-for"))
+            ch_label = "Global Cloud (HTTPS)" if via_cf else "Local HTTP Gateway"
+            self.transfer_server.popup.finish_batch(
+                batch_id=f"gw-{int(time.time() * 1000)}",
+                files_received=1,
+                total_bytes=written,
+                avg_speed_mbs=avg_mbs,
+                save_dir=str(save_dir),
+                direction="receive",
+                channel_mode=ch_label,
+                elapsed_sec=elapsed,
+            )
+            size_lbl = (
+                f"{written / (1024 * 1024):.1f} MB"
+                if written >= 1024 * 1024
+                else f"{max(1, written // 1024)} KB"
+            )
+            self.notifications.show_notification(
+                app_name="File Transfer",
+                title=f"Received: {dest_path.name}",
+                text=f"Saved to {save_dir.name or str(save_dir)} ({size_lbl})",
+                can_reply=False,
+            )
+        except Exception:
+            pass
+        return keep_alive
+
+    async def _handle_gateway_unlock(
+        self,
+        method: str,
+        path_only: str,
+        headers: dict[str, str],
+        body_bytes: bytes,
+        peer_ip: str,
+        write_fn,
+        keep_alive: bool,
+    ) -> bool:
+        ok_auth, status_c, dev_id, err_msg = self._authenticate_http_request(
+            method, path_only, {}, headers, peer_ip, required_scope=""
+        )
+        if not ok_auth:
+            await self._send_http_json_response(
+                write_fn, status_c, {"ok": False, "error": err_msg}, keep_alive=False
+            )
+            return False
+
+        try:
+            body_json = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+            if not isinstance(body_json, dict):
+                body_json = {}
+        except Exception:
+            await self._send_http_json_response(
+                write_fn, 400, {"ok": False, "error": "Invalid JSON body"}, keep_alive=keep_alive
+            )
+            return keep_alive
+
+        # Proxy request to Session 0 AllConnectUnlockService on 127.0.0.1:8769 with fresh HMAC
+        key = self.security.get_hmac_key(dev_id)
+        if key is None:
+            await self._send_http_json_response(
+                write_fn, 401, {"ok": False, "error": "Device key unavailable"}, keep_alive=False
+            )
+            return False
+
+        def _forward_to_unlock_service() -> tuple[int, dict]:
+            from security import compute_hmac_sig_b64
+
+            fwd_ts = str(int(time.time()))
+            fwd_nonce = secrets.token_urlsafe(12)
+            fwd_sig = compute_hmac_sig_b64(key, "POST", "/unlock", dev_id, fwd_ts, fwd_nonce)
+            raw_body = json.dumps(body_json, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                "http://127.0.0.1:8769/unlock",
+                data=raw_body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-AC-Device": dev_id,
+                    "X-AC-Ts": fwd_ts,
+                    "X-AC-Nonce": fwd_nonce,
+                    "X-AC-Sig": fwd_sig,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                try:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+                except Exception:
+                    return e.code, {"ok": False, "error": str(e)}
+            except Exception as exc:
+                return 503, {"ok": False, "error": f"Unlock service unavailable: {exc}"}
+
+        st_code, unlock_resp = await asyncio.to_thread(_forward_to_unlock_service)
+        if st_code == 200 and unlock_resp.get("ok") and body_json.get("mode", "hmac_unlock") == "hmac_unlock":
+            await asyncio.sleep(0.25)
+        pc_locked = await asyncio.to_thread(is_windows_workstation_locked)
+        unlock_resp["pc_locked"] = pc_locked
+        await self._send_http_json_response(
+            write_fn, st_code, unlock_resp, keep_alive=keep_alive
+        )
+        return keep_alive
+
+    async def _handle_gateway_http(
+        self,
+        method: str,
+        raw_target: str,
+        headers: dict[str, str],
+        reader: asyncio.StreamReader,
+        write_fn,
+        peer_ip: str,
+        resume_read_fn=None,
+    ) -> bool:
+        keep_alive = headers.get("connection", "").lower() != "close"
+        parsed = urllib.parse.urlsplit(raw_target)
+        path_only = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if path_only in ("/files/upload", "/files/upload/"):
+            headers_with_method = dict(headers)
+            headers_with_method[":method"] = method
+            return await self._handle_gateway_upload(
+                raw_target,
+                headers_with_method,
+                reader,
+                write_fn,
+                peer_ip,
+                keep_alive,
+                resume_read_fn=resume_read_fn,
+            )
+
+        # Read request body cleanly for non-upload HTTP endpoints (POST /unlock, /auth/token, etc.)
+        try:
+            body_bytes = await self._read_http_body_bytes(reader, headers, max_bytes=262144)
+        except Exception as exc:
+            await self._send_http_json_response(
+                write_fn, 400, {"ok": False, "error": str(exc)}, keep_alive=False
+            )
+            return False
+
+        if method == "GET" and path_only == "/health":
+            pc_locked = await asyncio.to_thread(is_windows_workstation_locked)
+            await self._send_http_json_response(
+                write_fn,
+                200,
+                {
+                    "ok": True,
+                    "gateway": 2,
+                    "pc_id": self.security.get_pc_id(),
+                    "pc_name": str(self.security.identity.get("device_name", "")),
+                    "pc_locked": pc_locked,
+                },
+                keep_alive=keep_alive,
+            )
+            return keep_alive
+
+        if path_only == "/auth/token" and method == "POST":
+            ok_auth, status_c, dev_id, err_msg = self._authenticate_http_request(
+                method, path_only, query, headers, peer_ip, required_scope=""
+            )
+            if not ok_auth:
+                await self._send_http_json_response(
+                    write_fn, status_c, {"ok": False, "error": err_msg}, keep_alive=False
+                )
+                return False
+            try:
+                req_j = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+            except Exception:
+                req_j = {}
+            scope = str(req_j.get("scope", "cinema")).strip()
+            target = str(req_j.get("target", ""))
+            max_ttl = 14400 if scope.lower() == "cinema" else 3600
+            ttl = min(max_ttl, max(60, int(req_j.get("ttl", 900) or 900)))
+            tok = self.security.mint_scoped_token(dev_id, scope=scope, target=target, ttl_seconds=ttl)
+            await self._send_http_json_response(
+                write_fn, 200, {"ok": True, "token": tok, "expires_in": ttl}, keep_alive=keep_alive
+            )
+            return keep_alive
+
+        if path_only == "/unlock" and method == "POST":
+            return await self._handle_gateway_unlock(
+                method, path_only, headers, body_bytes, peer_ip, write_fn, keep_alive
+            )
+
+        if path_only.startswith("/cinema/"):
+            return await self.vlc_cinema.handle_ws_http_request(
+                method,
+                raw_target,
+                headers,
+                write_fn,
+                hmac_verifier=lambda m, p, h: self.security.verify_http_hmac(
+                    m, p, h, peer_ip=effective_client_ip(peer_ip, h)
+                )[0],
+                keep_alive=keep_alive,
+            )
+
+        if path_only.startswith("/files/"):
+            ok_auth, status_c, _, err_msg = self._authenticate_http_request(
+                method, path_only, query, headers, peer_ip, required_scope="files"
+            )
+            if not ok_auth:
+                await self._send_http_json_response(
+                    write_fn, status_c, {"ok": False, "error": err_msg}, keep_alive=False
+                )
+                return False
+            if not self._is_feature_enabled("file_sharing"):
+                await self._send_http_json_response(
+                    write_fn, 403, {"ok": False, "error": "File Sharing is OFF in Settings"}, keep_alive=keep_alive
+                )
+                return keep_alive
+
+            if path_only == "/files/roots" and method == "GET":
+                roots = await asyncio.to_thread(self._list_pc_roots)
+                await self._send_http_json_response(
+                    write_fn, 200, {"ok": True, "roots": roots}, keep_alive=keep_alive
+                )
+                return keep_alive
+
+            if path_only == "/files/list" and method == "GET":
+                raw_p = (query.get("path") or [""])[0]
+                if raw_p:
+                    safe_ok, resolved_p, p_err = is_safe_pc_path(raw_p)
+                    if not safe_ok or resolved_p is None:
+                        await self._send_http_json_response(
+                            write_fn, 403, {"ok": False, "error": p_err}, keep_alive=keep_alive
+                        )
+                        return keep_alive
+                    raw_p = str(resolved_p)
+                listing = await asyncio.to_thread(self._list_pc_directory, raw_p)
+                await self._send_http_json_response(
+                    write_fn, 200 if listing.get("ok") else 404, listing, keep_alive=keep_alive
+                )
+                return keep_alive
+
+            if path_only == "/files/download" and method in ("GET", "HEAD"):
+                raw_p = (query.get("path") or [""])[0]
+                safe_ok, resolved_p, p_err = is_safe_pc_path(raw_p)
+                if not safe_ok or resolved_p is None:
+                    await self._send_http_json_response(
+                        write_fn, 403, {"ok": False, "error": p_err}, keep_alive=keep_alive
+                    )
+                    return keep_alive
+                if not resolved_p.is_file():
+                    await self._send_http_json_response(
+                        write_fn, 404, {"ok": False, "error": "File not found"}, keep_alive=keep_alive
+                    )
+                    return keep_alive
+                return await self.vlc_cinema._serve_range_file(
+                    write_fn,
+                    resolved_p,
+                    method,
+                    headers.get("range", ""),
+                    is_video=False,
+                    keep_alive=keep_alive,
+                )
+
+        await self._send_http_json_response(
+            write_fn, 404, {"ok": False, "error": "Endpoint not found"}, keep_alive=False
+        )
+        return False
+
+    async def _authenticate_ws_stream(
+        self, websocket: websockets.ServerConnection, req_path: str
+    ) -> tuple[bool, str]:
+        parsed = urllib.parse.urlsplit(req_path)
+        query = urllib.parse.parse_qs(parsed.query)
         req = getattr(websocket, "request", None)
-        req_path = getattr(req, "path", "/") if req is not None else "/"
-        if str(req_path).startswith("/transfer"):
+        raw_hdrs = getattr(req, "headers", None) or {}
+        headers = {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+        if not headers.get("x-ac-device") and query.get("device_id"):
+            headers["x-ac-device"] = (query.get("device_id") or [""])[0]
+            headers["x-ac-ts"] = (query.get("ts") or [""])[0]
+            headers["x-ac-nonce"] = (query.get("nonce") or [""])[0]
+            headers["x-ac-sig"] = (query.get("sig") or [""])[0]
+        remote = getattr(websocket, "remote_address", None)
+        raw_ip = str(remote[0]) if isinstance(remote, tuple) and remote else ""
+        peer_ip = effective_client_ip(raw_ip, headers)
+        ok, _, dev_id, _ = self._authenticate_http_request(
+            "GET", parsed.path, query, headers, peer_ip, required_scope="stream"
+        )
+        return ok, dev_id
+
+    async def _handle_binary_mirror_ws(
+        self, websocket: websockets.ServerConnection, req_path: str
+    ) -> None:
+        ok, dev_id = await self._authenticate_ws_stream(websocket, req_path)
+        if not ok:
+            await websocket.close(code=4001, reason="Unauthorized stream")
+            return
+        if not self._is_feature_enabled("remote_pc_on_phone"):
+            await websocket.close(code=4003, reason="Feature disabled")
+            return
+
+        is_global = self._is_global_connection(websocket)
+        # Adaptive tiers: (max_width, jpeg_quality, min_interval_sec)
+        tiers = (
+            (1280, 62, 0.05),
+            (1024, 52, 0.08),
+            (854, 45, 0.11),
+            (640, 38, 0.15),
+        )
+        tier_idx = 1 if is_global else 0
+        last_digest = b""
+        last_sent_at = 0.0
+        prev_w, prev_h = 0, 0
+        send_times: deque[float] = deque()
+        ack_event = asyncio.Event()
+        max_inflight = 2
+        closed_by_reader = False
+
+        async def _ack_reader() -> None:
+            nonlocal tier_idx, closed_by_reader
+            try:
+                async for msg in websocket:
+                    if isinstance(msg, str) and msg == "a":
+                        if send_times:
+                            rtt_ms = (time.monotonic() - send_times.popleft()) * 1000.0
+                            if rtt_ms > 220.0 and tier_idx < len(tiers) - 1:
+                                tier_idx += 1
+                            elif rtt_ms < 95.0 and tier_idx > (1 if is_global else 0):
+                                tier_idx -= 1
+                        ack_event.set()
+            except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
+                pass
+            finally:
+                closed_by_reader = True
+                ack_event.set()
+
+        ack_task = asyncio.create_task(_ack_reader())
+        try:
+            while not closed_by_reader:
+                t0 = time.monotonic()
+                if len(send_times) >= max_inflight:
+                    oldest_age = time.monotonic() - send_times[0]
+                    if oldest_age >= 2.5:
+                        send_times.clear()
+                    else:
+                        ack_event.clear()
+                        wait_s = max(0.01, min(0.25, 2.5 - oldest_age))
+                        try:
+                            await asyncio.wait_for(ack_event.wait(), timeout=wait_s)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+
+                max_w, qual, min_int = tiers[tier_idx]
+                _, w, h, jpg_bytes = await asyncio.to_thread(
+                    capture_screen_jpeg, max_width=max_w, quality=qual
+                )
+                digest = hashlib.blake2b(jpg_bytes, digest_size=16).digest()
+                now = time.monotonic()
+                if digest != last_digest or (now - last_sent_at) >= 1.5:
+                    last_digest = digest
+                    last_sent_at = now
+                    if (w, h) != (prev_w, prev_h):
+                        prev_w, prev_h = w, h
+                        await websocket.send(json.dumps({"type": "mirror_meta", "w": w, "h": h}))
+                    send_times.append(time.monotonic())
+                    await websocket.send(jpg_bytes)
+                elapsed = time.monotonic() - t0
+                if elapsed < min_int:
+                    await asyncio.sleep(min_int - elapsed)
+        except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
+            pass
+        finally:
+            ack_task.cancel()
+            try:
+                await ack_task
+            except asyncio.CancelledError:
+                pass
+
+    async def _handle_binary_webcam_ws(
+        self, websocket: websockets.ServerConnection, req_path: str
+    ) -> None:
+        ok, dev_id = await self._authenticate_ws_stream(websocket, req_path)
+        if not ok:
+            await websocket.close(code=4001, reason="Unauthorized stream")
+            return
+        if not self._is_feature_enabled("phone_camera"):
+            await websocket.close(code=4003, reason="Feature disabled")
+            return
+
+        parsed_wc = urllib.parse.urlsplit(req_path)
+        wc_query = urllib.parse.parse_qs(parsed_wc.query)
+        try:
+            sensor_orient = int((wc_query.get("orient") or ["0"])[0] or 0)
+        except Exception:
+            sensor_orient = 0
+        self._vcam_phone_streaming = True
+        self.phone_state["vcam_active"] = True
+        try:
+            async for msg in websocket:
+                if isinstance(msg, str):
+                    try:
+                        ctrl = json.loads(msg)
+                        if isinstance(ctrl, dict) and "sensor_orientation" in ctrl:
+                            sensor_orient = int(ctrl.get("sensor_orientation", 0) or 0)
+                    except Exception:
+                        pass
+                elif isinstance(msg, bytes):
+                    if not msg:
+                        continue
+                    if not self._vcam_busy:
+                        self._vcam_busy = True
+                        try:
+                            await asyncio.to_thread(
+                                self.vcam.push_jpeg_frame, msg, sensor_orient
+                            )
+                        finally:
+                            self._vcam_busy = False
+                    try:
+                        await websocket.send("a")
+                    except Exception:
+                        pass
+        except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
+            pass
+        finally:
+            self._vcam_phone_streaming = False
+            self.phone_state["vcam_active"] = False
+
+    async def _connection_handler(self, websocket: websockets.ServerConnection) -> None:
+        if getattr(websocket, "_gw_mode", None) == "http":
+            return
+        req = getattr(websocket, "request", None)
+        req_path = str(getattr(req, "path", "/") if req is not None else "/")
+        raw_ws_hdrs = getattr(req, "headers", None) or {}
+        ws_headers = {str(k).lower(): str(v) for k, v in raw_ws_hdrs.items()}
+        if req_path.startswith("/transfer"):
             await self.transfer_server.handle_ws_transfer(websocket)
             return
-        if str(req_path).startswith("/screen_viewer"):
+        if req_path.startswith("/screen_viewer"):
             await self._handle_screen_viewer(websocket)
+            return
+        if req_path.startswith("/stream/mirror"):
+            await self._handle_binary_mirror_ws(websocket, req_path)
+            return
+        if req_path.startswith("/stream/webcam"):
+            await self._handle_binary_webcam_ws(websocket, req_path)
             return
 
         is_global = self._is_global_connection(websocket)
@@ -3387,6 +4289,15 @@ class AllConnectServer:
                     phone_pub = str(msg.get("public_key", ""))
                     token = str(msg.get("token", ""))
 
+                    remote = getattr(websocket, "remote_address", None)
+                    raw_ip = str(remote[0]) if isinstance(remote, tuple) and remote else ""
+                    peer_ip = effective_client_ip(raw_ip, ws_headers)
+                    blocked, rem = self.security.rate_limiter.is_blocked(peer_ip)
+                    if blocked:
+                        await websocket.send(
+                            json.dumps({"type": "pair_response", "ok": False, "message": f"Too many attempts. Retry in {rem}s"})
+                        )
+                        continue
                     ok, status_msg = self.security.complete_pairing(
                         phone_id=phone_id,
                         phone_name=phone_name,
@@ -3394,10 +4305,28 @@ class AllConnectServer:
                         submitted_token=token,
                     )
                     if not ok:
+                        self.security.rate_limiter.record_failure(peer_ip)
                         await websocket.send(
                             json.dumps({"type": "pair_response", "ok": False, "message": status_msg})
                         )
                         continue
+                    self.security.rate_limiter.clear(peer_ip)
+                    asyncio.create_task(
+                        asyncio.to_thread(self._sync_unlock_after_pairing)
+                    )
+                    try:
+                        st_p = BASE_DIR / "unlock_enrollment_staging.json"
+                        if st_p.is_file():
+                            st_j = json.loads(st_p.read_text(encoding="utf-8"))
+                            if isinstance(st_j, dict):
+                                meta = self._collect_unlock_sync_meta()
+                                st_j["pc_id"] = meta["pc_id"]
+                                st_j["firebase_db_url"] = meta["firebase_db_url"]
+                                st_j["cloudflared_exe"] = meta["cloudflared_exe"]
+                                st_j["hmac_devices"] = meta["hmac_devices"]
+                                st_p.write_text(json.dumps(st_j, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
 
                     authed_device_id = phone_id
                     old_ws = self.connected_clients.get(phone_id)
@@ -3415,6 +4344,7 @@ class AllConnectServer:
                     transfer_key = self.transfer_keys.get_or_create_key_b64(phone_id)
                     print(f"[PAIRED via {mode_tag}] {phone_name} ({phone_id}) connected!")
 
+                    pc_locked_now = await asyncio.to_thread(is_windows_workstation_locked)
                     welcome_packet = self.security.encrypt_for_device(
                         phone_id,
                         {
@@ -3426,6 +4356,7 @@ class AllConnectServer:
                             "pc_bt_mac": self._pc_bt_mac,
                             "pc_bt_name": self._pc_bt_name,
                             "laptop_battery": get_laptop_battery_info(),
+                            "pc_locked": pc_locked_now,
                             "toggles": asdict(self.settings.toggles),
                             "transfer_port": self.transfer_port,
                             "transfer_key": transfer_key,
@@ -3462,68 +4393,90 @@ class AllConnectServer:
                 if msg_type == "auth":
                     phone_id = str(msg.get("device_id", ""))
                     packet = msg.get("packet")
+                    remote = getattr(websocket, "remote_address", None)
+                    raw_ip = str(remote[0]) if isinstance(remote, tuple) and remote else ""
+                    peer_ip = effective_client_ip(raw_ip, ws_headers)
 
-                    if not self.security.is_trusted_device(phone_id) or not isinstance(packet, dict):
-                        await websocket.send(
-                            json.dumps({"type": "auth_response", "ok": False, "message": "Unauthorized device"})
-                        )
-                        continue
+                    for rk in (peer_ip, phone_id):
+                        blocked, rem = self.security.rate_limiter.is_blocked(rk)
+                        if blocked:
+                            await websocket.send(
+                                json.dumps({"type": "auth_response", "ok": False, "message": f"Rate limited. Retry in {rem}s"})
+                            )
+                            break
+                    else:
+                        if not self.security.is_trusted_device(phone_id) or not isinstance(packet, dict):
+                            self.security.rate_limiter.record_failure(peer_ip)
+                            await websocket.send(
+                                json.dumps({"type": "auth_response", "ok": False, "message": "Unauthorized device"})
+                            )
+                            continue
 
-                    try:
-                        hello = self.security.decrypt_from_device(phone_id, packet)
-                    except (InvalidTag, KeyError, ValueError):
-                        await websocket.send(
-                            json.dumps({"type": "auth_response", "ok": False, "message": "Encryption verification failed"})
-                        )
-                        continue
+                        try:
+                            hello = self.security.decrypt_from_device(phone_id, packet)
+                        except (InvalidTag, KeyError, ValueError):
+                            if peer_ip:
+                                self.security.rate_limiter.record_failure(peer_ip)
+                            elif phone_id:
+                                self.security.rate_limiter.record_failure(phone_id)
+                            await websocket.send(
+                                json.dumps({"type": "auth_response", "ok": False, "message": "Encryption verification failed"})
+                            )
+                            continue
 
-                    now = int(time.time())
-                    client_ts = int(hello.get("ts", 0))
-                    if hello.get("action") != "hello" or abs(now - client_ts) > 60:
-                        await websocket.send(
-                            json.dumps({"type": "auth_response", "ok": False, "message": "Expired authentication packet"})
-                        )
-                        continue
-
-                    authed_device_id = phone_id
-                    old_ws = self.connected_clients.get(phone_id)
-                    if old_ws is not None and old_ws is not websocket:
+                        now = int(time.time())
+                        client_ts = int(hello.get("ts", 0))
+                        if hello.get("action") != "hello" or abs(now - client_ts) > 90:
+                            self.security.rate_limiter.record_failure(peer_ip)
+                            await websocket.send(
+                                json.dumps({"type": "auth_response", "ok": False, "message": "Expired authentication packet"})
+                            )
+                            continue
+                        self.security.rate_limiter.clear(peer_ip)
+                        self.security.rate_limiter.clear(phone_id)
+                        authed_device_id = phone_id
+                        old_ws = self.connected_clients.get(phone_id)
+                        if old_ws is not None and old_ws is not websocket:
+                            asyncio.create_task(
+                                old_ws.close(code=4000, reason="Replaced by newer connection")
+                            )
+                        self.connected_clients[phone_id] = websocket
+                        self.client_modes[phone_id] = conn_mode
+                        self._vcam_last_start_ts = 0.0
+                        self.last_seen[phone_id] = now
+                        self._cancel_proximity_lock(reset_samples=True)
                         asyncio.create_task(
-                            old_ws.close(code=4000, reason="Replaced by newer connection")
+                            self.bt_audio.try_reconnect_profile(
+                                str(self.phone_state.get("phone_name", ""))
+                            )
                         )
-                    self.connected_clients[phone_id] = websocket
-                    self.client_modes[phone_id] = conn_mode
-                    self._vcam_last_start_ts = 0.0
-                    self.last_seen[phone_id] = now
-                    self._cancel_proximity_lock(reset_samples=True)
-                    asyncio.create_task(
-                        self.bt_audio.try_reconnect_profile(
-                            str(self.phone_state.get("phone_name", ""))
-                        )
-                    )
-                    transfer_key = self.transfer_keys.get_or_create_key_b64(phone_id)
-                    print(f"[ONLINE via {mode_tag}] Trusted device {phone_id} reconnected!")
+                        transfer_key = self.transfer_keys.get_or_create_key_b64(phone_id)
+                        pc_locked_now = await asyncio.to_thread(is_windows_workstation_locked)
+                        print(f"[ONLINE via {mode_tag}] Trusted device {phone_id} reconnected!")
 
-                    ack_packet = self.security.encrypt_for_device(
-                        phone_id,
-                        {
-                            "action": "auth_ok",
-                            "status": "online",
-                            "mode": conn_mode,
-                            "pc_name": self.security.identity["device_name"],
-                            "pc_bt_mac": self._pc_bt_mac,
-                            "pc_bt_name": self._pc_bt_name,
-                            "laptop_battery": get_laptop_battery_info(),
-                            "toggles": asdict(self.settings.toggles),
-                            "transfer_port": self.transfer_port,
-                            "transfer_key": transfer_key,
-                            "global_ws_url": self.global_tunnel.wss_url,
-                            "firebase_db_url": self.firebase_sync.db_url,
-                        },
-                    )
-                    await websocket.send(
-                        json.dumps({"type": "auth_response", "ok": True, "packet": ack_packet})
-                    )
+                        ack_packet = self.security.encrypt_for_device(
+                            phone_id,
+                            {
+                                "action": "auth_ok",
+                                "status": "online",
+                                "mode": conn_mode,
+                                "pc_id": self.security.get_pc_id(),
+                                "pc_name": self.security.identity["device_name"],
+                                "pc_bt_mac": self._pc_bt_mac,
+                                "pc_bt_name": self._pc_bt_name,
+                                "laptop_battery": get_laptop_battery_info(),
+                                "pc_locked": pc_locked_now,
+                                "toggles": asdict(self.settings.toggles),
+                                "transfer_port": self.transfer_port,
+                                "transfer_key": transfer_key,
+                                "global_ws_url": self.global_tunnel.wss_url,
+                                "firebase_db_url": self.firebase_sync.db_url,
+                            },
+                        )
+                        await websocket.send(
+                            json.dumps({"type": "auth_response", "ok": True, "packet": ack_packet})
+                        )
+                        continue
                     continue
 
                 if msg_type == "encrypted":
@@ -3574,7 +4527,7 @@ class AllConnectServer:
                     await asyncio.to_thread(self.call_audio.stop)
                     self.phone_state["call_audio_on_pc"] = False
                     self.active_call = self._default_active_call()
-                if not any(m == "local" for m in self.client_modes.values()):
+                if not self.connected_clients:
                     await asyncio.to_thread(self.vlc_cinema.detach_phone)
                 if conn_mode == "local" and not any(
                     m == "local" for m in self.client_modes.values()
@@ -3607,6 +4560,197 @@ class AllConnectServer:
         self._vlc_cinema_task = asyncio.create_task(self._vlc_cinema_watcher_loop())
         self._bt_reconnect_task = asyncio.create_task(self._bt_auto_reconnect_loop())
 
+        srv_ref = self
+
+        class _UnifiedGatewayConnection(websockets.asyncio.server.ServerConnection):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._sniff_buf = bytearray()
+                self._gw_mode: str | None = None
+                self._http_reader: asyncio.StreamReader | None = None
+                self._http_ready_evt: asyncio.Event | None = None
+
+            def connection_made(self, transport: asyncio.BaseTransport) -> None:
+                try:
+                    sock = transport.get_extra_info("socket")
+                    if sock is not None:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                except Exception:
+                    pass
+                self._http_ready_evt = asyncio.Event()
+                super().connection_made(transport)
+
+            def _maybe_pause_http_reading(self) -> None:
+                try:
+                    if (
+                        self.transport is not None
+                        and not self.transport.is_closing()
+                        and self._http_reader is not None
+                        and len(getattr(self._http_reader, "_buffer", b"")) > 4 * 1024 * 1024
+                    ):
+                        self.transport.pause_reading()
+                except Exception:
+                    pass
+
+            def data_received(self, data: bytes) -> None:
+                if self._gw_mode == "ws":
+                    super().data_received(data)
+                    return
+                if self._gw_mode == "http":
+                    if self._http_reader is not None:
+                        self._http_reader.feed_data(data)
+                        self._maybe_pause_http_reading()
+                    return
+
+                self._sniff_buf.extend(data)
+                if len(self._sniff_buf) > 32768:
+                    self._gw_mode = "ws"
+                    buf = bytes(self._sniff_buf)
+                    self._sniff_buf.clear()
+                    super().data_received(buf)
+                    if self._http_ready_evt is not None:
+                        self._http_ready_evt.set()
+                    return
+
+                hdr_end = self._sniff_buf.find(b"\r\n\r\n")
+                if hdr_end == -1:
+                    return
+
+                raw_hdr = bytes(self._sniff_buf[:hdr_end]).decode("iso-8859-1", errors="replace")
+                is_ws = False
+                for line in raw_hdr.split("\r\n")[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        if k.strip().lower() == "upgrade" and "websocket" in v.lower():
+                            is_ws = True
+                            break
+
+                buf = bytes(self._sniff_buf)
+                self._sniff_buf.clear()
+                if is_ws:
+                    self._gw_mode = "ws"
+                    super().data_received(buf)
+                    if self._http_ready_evt is not None:
+                        self._http_ready_evt.set()
+                else:
+                    self._gw_mode = "http"
+                    self._http_reader = asyncio.StreamReader()
+                    self._http_reader.feed_data(buf)
+                    self._maybe_pause_http_reading()
+                    if self._http_ready_evt is not None:
+                        self._http_ready_evt.set()
+
+            def eof_received(self) -> bool | None:
+                if self._gw_mode == "http" and self._http_reader is not None:
+                    self._http_reader.feed_eof()
+                    return False
+                return super().eof_received()
+
+            def connection_lost(self, exc: Exception | None) -> None:
+                if self._gw_mode == "http" and self._http_reader is not None:
+                    try:
+                        if getattr(self._http_reader, "_exception", None) is None:
+                            if exc is not None:
+                                self._http_reader.set_exception(exc)
+                            elif not getattr(self._http_reader, "_eof", False):
+                                self._http_reader.set_exception(
+                                    ConnectionResetError("Connection lost")
+                                )
+                            else:
+                                self._http_reader.feed_eof()
+                    except Exception:
+                        pass
+                super().connection_lost(exc)
+
+            async def handshake(
+                self,
+                process_request=None,
+                process_response=None,
+                server_header=websockets.asyncio.server.SERVER,
+            ) -> None:
+                evt = self._http_ready_evt or asyncio.Event()
+                wait_evt_task = asyncio.create_task(evt.wait())
+                try:
+                    await asyncio.wait_for(
+                        asyncio.wait(
+                            [wait_evt_task, self.connection_lost_waiter],
+                            return_when=asyncio.FIRST_COMPLETED,
+                        ),
+                        timeout=10.0,
+                    )
+                finally:
+                    if not wait_evt_task.done():
+                        wait_evt_task.cancel()
+
+                if self._gw_mode == "http" and self._http_reader is not None:
+                    peer = self.transport.get_extra_info("peername") if self.transport else None
+                    peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+
+                    async def write_fn(chunk: bytes) -> None:
+                        if self.transport is None or self.transport.is_closing():
+                            raise ConnectionResetError("Transport closing")
+                        self.transport.write(chunk)
+                        await self.drain()
+
+                    def resume_read_fn() -> None:
+                        try:
+                            if (
+                                self.transport is not None
+                                and not self.transport.is_closing()
+                                and self._http_reader is not None
+                                and len(getattr(self._http_reader, "_buffer", b"")) < 1 * 1024 * 1024
+                            ):
+                                self.transport.resume_reading()
+                        except Exception:
+                            pass
+
+                    try:
+                        while True:
+                            try:
+                                raw_head = await asyncio.wait_for(
+                                    self._http_reader.readuntil(b"\r\n\r\n"),
+                                    timeout=30.0,
+                                )
+                                resume_read_fn()
+                            except Exception:
+                                break
+                            head_text = raw_head[:-4].decode("iso-8859-1", errors="replace")
+                            lines = head_text.split("\r\n")
+                            req_parts = lines[0].split(" ")
+                            if len(req_parts) < 2:
+                                await srv_ref._send_http_json_response(
+                                    write_fn, 400, {"ok": False, "error": "Bad Request"}, keep_alive=False
+                                )
+                                break
+                            method = req_parts[0].upper()
+                            raw_target = req_parts[1]
+                            hdrs: dict[str, str] = {}
+                            for line in lines[1:]:
+                                if ":" in line:
+                                    k, v = line.split(":", 1)
+                                    hdrs[k.strip().lower()] = v.strip()
+
+                            keep = await srv_ref._handle_gateway_http(
+                                method,
+                                raw_target,
+                                hdrs,
+                                self._http_reader,
+                                write_fn,
+                                peer_ip,
+                                resume_read_fn=resume_read_fn,
+                            )
+                            if not keep:
+                                break
+                    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+                        pass
+                    finally:
+                        if self.transport is not None:
+                            self.transport.close()
+                    return
+
+                await super().handshake(process_request, process_response, server_header)
+
         try:
             async with websockets.serve(
                 self._connection_handler,
@@ -3615,6 +4759,8 @@ class AllConnectServer:
                 max_size=4 * 1024 * 1024,
                 ping_interval=15,
                 ping_timeout=15,
+                open_timeout=None,
+                create_connection=_UnifiedGatewayConnection,
             ):
                 if self.enable_global_tunnel:
                     await self.global_tunnel.start(

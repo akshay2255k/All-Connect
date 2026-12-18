@@ -618,12 +618,20 @@ Future<void> showPowerSheet(
                       physics: const NeverScrollableScrollPhysics(),
                       children: [
                         _PowerActionTile(
-                          icon: Icons.lock_rounded,
-                          label: 'Lock Screen',
+                          icon: connection.pcLocked
+                              ? Icons.lock_open_rounded
+                              : Icons.lock_rounded,
+                          label: connection.pcLocked
+                              ? 'Unlock Screen'
+                              : 'Lock Screen',
                           accent: const Color(0xFF00D2B8),
-                          onTap: () {
+                          onTap: () async {
                             Navigator.of(ctx).pop();
-                            connection.sendPowerCommand('lock');
+                            if (connection.pcLocked) {
+                              await connection.unlockPcWithBiometrics();
+                            } else {
+                              await connection.sendPowerCommand('lock');
+                            }
                           },
                         ),
                         _PowerActionTile(

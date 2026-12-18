@@ -115,7 +115,7 @@ const List<_FeatureItem> _allFeatures = [
   _FeatureItem(
     keyName: 'vlc_cinema_mode',
     title: 'VLC 4K Cinema Stream',
-    subtitle: 'Auto-stream original 4K video & audio when VLC plays on PC (Local Wi-Fi)',
+    subtitle: 'Auto-stream original 4K video & audio when VLC plays on PC (Local Wi-Fi & Global 5G Cloud)',
     icon: Icons.movie_filter_rounded,
   ),
   _FeatureItem(
@@ -1085,7 +1085,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      'All Connect • Version 1.0.0',
+                      'All Connect • Version 1.1.0',
                       style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],

@@ -45,6 +45,9 @@ data class TransferTargetConfig(
     val globalPort: Int,
     val deviceId: String,
     val transferKeyB64: String,
+    val sharedKeyB64: String = "",
+    val activeHttpBase: String = "",
+    val connectionMode: String = "local",
     val pcName: String
 )
 
@@ -141,6 +144,9 @@ object TurboTransferEngine {
             .putInt("global_port", config.globalPort)
             .putString("device_id", config.deviceId)
             .putString("transfer_key", config.transferKeyB64)
+            .putString("shared_key", config.sharedKeyB64)
+            .putString("active_http_base", config.activeHttpBase)
+            .putString("connection_mode", config.connectionMode)
             .putString("pc_name", config.pcName)
             .apply()
     }
@@ -159,6 +165,9 @@ object TurboTransferEngine {
         val globalPort = prefs.getInt("global_port", 8766)
         val deviceId = prefs.getString("device_id", "") ?: ""
         val keyB64 = prefs.getString("transfer_key", "") ?: ""
+        val sharedKeyB64 = prefs.getString("shared_key", "") ?: ""
+        val activeHttpBase = prefs.getString("active_http_base", "") ?: ""
+        val connectionMode = prefs.getString("connection_mode", "local") ?: "local"
         val pcName = prefs.getString("pc_name", "Laptop") ?: "Laptop"
 
         if (deviceId.isEmpty() || keyB64.isEmpty() ||
@@ -174,6 +183,9 @@ object TurboTransferEngine {
             globalPort = globalPort,
             deviceId = deviceId,
             transferKeyB64 = keyB64,
+            sharedKeyB64 = sharedKeyB64,
+            activeHttpBase = activeHttpBase,
+            connectionMode = connectionMode,
             pcName = pcName
         )
     }
@@ -754,10 +766,27 @@ object TurboTransferEngine {
                 )
             )
 
- // 1. Local Wi-Fi ( Direct TCP) 
-            val direct = tryOpenDirectTcpSocket(config)
+            // 1. Local Wi-Fi (Direct TCP) unless global mode is active
+            val direct = if (config.connectionMode.equals("global", ignoreCase = true)) {
+                null
+            } else {
+                tryOpenDirectTcpSocket(config)
+            }
             if (direct == null) {
- // 2. Global Cloud WSS !
+                // 2. Global Cloud streaming HTTP upload -> WSS /transfer fallback
+                if (config.sharedKeyB64.isNotBlank() &&
+                    (config.activeHttpBase.isNotBlank() || config.globalWsUrl.isNotBlank())
+                ) {
+                    val okHttp = GlobalWsTransfer.sendFilesHttp(
+                        context = context,
+                        config = config,
+                        files = files,
+                        totalBatchBytes = totalBatchBytes,
+                        batchId = batchId,
+                        onProgress = onProgress
+                    )
+                    if (okHttp) return
+                }
                 if (config.globalWsUrl.isNotBlank()) {
                     GlobalWsTransfer.sendFiles(
                         context = context,

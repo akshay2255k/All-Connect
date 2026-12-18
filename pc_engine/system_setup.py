@@ -543,6 +543,50 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
         if not running:
             return False, "AllConnectUnlockService installed but failed to reach RUNNING state"
         notes.append("UnlockService RUNNING")
+
+        # Sync PC ID, Firebase URL, cloudflared path, and paired HMAC keys into SYSTEM vault
+        try:
+            from setup_unlock_admin import save_config, sync_hmac_devices
+            from global_tunnel import find_cloudflared_executable
+
+            pc_id = ""
+            id_file = DATA_DIR / "pc_identity.json"
+            if id_file.is_file():
+                pc_id = str(json.loads(id_file.read_text(encoding="utf-8")).get("device_id", ""))
+            fb_url = ""
+            gt_file = DATA_DIR / "global_tunnel_config.json"
+            if gt_file.is_file():
+                fb_url = str(json.loads(gt_file.read_text(encoding="utf-8")).get("firebase_db_url", ""))
+            cf_path = find_cloudflared_executable(ENGINE_DIR) or ""
+
+            pd_file = DATA_DIR / "paired_devices.json"
+            hmac_devs: dict[str, dict[str, str]] = {}
+            if pd_file.is_file():
+                raw_pd = json.loads(pd_file.read_text(encoding="utf-8"))
+                if isinstance(raw_pd, dict):
+                    for dev_id, info in raw_pd.items():
+                        if isinstance(info, dict) and info.get("shared_key"):
+                            hmac_devs[str(dev_id)] = {
+                                "shared_key": str(info["shared_key"]),
+                                "device_name": str(info.get("device_name", "Android Phone")),
+                            }
+            if hmac_devs:
+                sync_hmac_devices(hmac_devs, UNLOCK_DIR)
+            cfg_cur = UNLOCK_DIR / "unlock_config.json"
+            cur_enabled = (UNLOCK_DIR / "unlock_vault.bin").is_file()
+            if cfg_cur.is_file():
+                raw_cfg = json.loads(cfg_cur.read_text(encoding="utf-8"))
+                if "remote_pc_unlock" in raw_cfg:
+                    cur_enabled = bool(raw_cfg.get("remote_pc_unlock", False))
+            save_config(
+                cur_enabled,
+                UNLOCK_DIR,
+                pc_id=pc_id or None,
+                firebase_db_url=fb_url or None,
+                cloudflared_exe=cf_path or None,
+            )
+        except Exception:
+            pass
     else:
         notes.append("UnlockService host binary not bundled")
 

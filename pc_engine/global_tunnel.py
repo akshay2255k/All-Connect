@@ -5,6 +5,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -12,19 +15,32 @@ from app_paths import get_engine_dir
 from firebase_sync import normalize_firebase_db_url
 
 _TRY_CF_RE = re.compile(r"https://([a-zA-Z0-9-]+\.trycloudflare\.com)")
+DEFAULT_FIREBASE_DB_URL = (
+    "https://all-connect2255-default-rtdb.asia-southeast1.firebasedatabase.app"
+)
 
 
-def find_cloudflared_executable(base_dir: Path) -> str | None:
-    """Locate cloudflared.exe in bundled engine dir, data dir, PATH, or WinGet."""
+def find_cloudflared_executable(base_dir: Path | None = None) -> str | None:
+    """Locate cloudflared.exe in bundled engine dir, installed Program Files, data dir, or PATH."""
     engine_dir = get_engine_dir()
     meipass = getattr(sys, "_MEIPASS", None)
+    prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     candidates: list[Path] = [
         engine_dir / "cloudflared.exe",
         engine_dir / "bin" / "cloudflared.exe",
         engine_dir / "_internal" / "cloudflared.exe",
-        base_dir / "cloudflared.exe",
-        base_dir / "bin" / "cloudflared.exe",
+        engine_dir.parent / "engine" / "cloudflared.exe",
+        Path(prog_files) / "All Connect" / "engine" / "cloudflared.exe",
+        Path(prog_x86) / "All Connect" / "engine" / "cloudflared.exe",
     ]
+    if base_dir is not None:
+        candidates.extend(
+            [
+                base_dir / "cloudflared.exe",
+                base_dir / "bin" / "cloudflared.exe",
+            ]
+        )
     if meipass:
         candidates.insert(2, Path(meipass) / "cloudflared.exe")
     for path in candidates:
@@ -73,14 +89,20 @@ class GlobalTunnelManager:
         self.firebase_db_url: str = ""
         self._proc: subprocess.Popen[str] | None = None
         self._supervisor_task: asyncio.Task | None = None
+        self._watchdog_task: asyncio.Task | None = None
         self._url_ready = asyncio.Event()
+        self._restart_requested = asyncio.Event()
         self._stopping = False
         self._on_url_ready: Callable[[str], Awaitable[None]] | None = None
+        self._last_cmd: list[str] = []
+        self._is_named: bool = False
+        self._consecutive_failures: int = 0
+        self._force_restart_now: bool = False
 
     def load_config(self) -> dict:
         default_cfg = {
             "enabled": True,
-            "firebase_db_url": "",
+            "firebase_db_url": DEFAULT_FIREBASE_DB_URL,
             "named_tunnel_token": "",
             "custom_wss_url": "",
         }
@@ -110,7 +132,7 @@ class GlobalTunnelManager:
                 pass
 
         self.firebase_db_url = normalize_firebase_db_url(
-            str(cfg.get("firebase_db_url", ""))
+            str(cfg.get("firebase_db_url", "")).strip() or DEFAULT_FIREBASE_DB_URL
         )
         return cfg
 
@@ -164,9 +186,12 @@ class GlobalTunnelManager:
             ]
             is_named = False
 
+        self._last_cmd = cmd
+        self._is_named = is_named
         self._supervisor_task = asyncio.create_task(
             self._supervisor_loop(cmd, is_named)
         )
+        self._watchdog_task = asyncio.create_task(self._health_watchdog_loop())
 
         if not self._url_ready.is_set():
             print("[GLOBAL] Starting Cloudflare Global Tunnel...")
@@ -180,6 +205,90 @@ class GlobalTunnelManager:
 
         return self.wss_url
 
+    def notify_network_change(self) -> None:
+        """Signals watchdog to re-verify tunnel health immediately after network switches."""
+        self._restart_requested.set()
+
+    def reconnect_now(self) -> None:
+        """Triggers an immediate cloudflared restart with reset backoff."""
+        self._consecutive_failures = 0
+        self._force_restart_now = True
+        self._restart_requested.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                self._kill_proc(proc)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _kill_proc(proc: subprocess.Popen[str] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.5)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _probe_tunnel_health_sync(wss_url: str) -> bool:
+        if not wss_url:
+            return False
+        https_url = wss_url
+        if https_url.startswith("wss://"):
+            https_url = "https://" + https_url[6:]
+        elif https_url.startswith("ws://"):
+            https_url = "http://" + https_url[5:]
+        req = urllib.request.Request(
+            f"{https_url.rstrip('/')}/health",
+            method="GET",
+            headers={"User-Agent": "AllConnect-Watchdog"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                return 200 <= resp.status < 300
+        except Exception:
+            return False
+
+    async def _health_watchdog_loop(self) -> None:
+        """Monitors cloudflared process + public /health reachability every 30s."""
+        while not self._stopping:
+            try:
+                try:
+                    await asyncio.wait_for(self._restart_requested.wait(), timeout=30.0)
+                    self._restart_requested.clear()
+                    await asyncio.sleep(1.5)
+                except TimeoutError:
+                    pass
+
+                if self._stopping:
+                    break
+                proc = self._proc
+                if proc is None or proc.poll() is not None:
+                    continue
+                if not self.wss_url:
+                    continue
+
+                ok = await asyncio.to_thread(self._probe_tunnel_health_sync, self.wss_url)
+                if ok:
+                    self._consecutive_failures = 0
+                    continue
+
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= 2:
+                    print("[GLOBAL WATCHDOG] Tunnel stalled — restarting cloudflared cleanly...")
+                    self._consecutive_failures = 0
+                    await asyncio.to_thread(self._kill_proc, proc)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(5.0)
+
     async def _supervisor_loop(self, cmd: list[str], is_named: bool) -> None:
         kwargs: dict = {
             "stdout": subprocess.PIPE,
@@ -192,14 +301,20 @@ class GlobalTunnelManager:
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
+        backoff_steps = (2.0, 5.0, 10.0, 20.0, 30.0)
+        attempt = 0
+
         while not self._stopping:
             if not is_named:
                 self.wss_url = ""
+            self._consecutive_failures = 0
             try:
                 self._proc = subprocess.Popen(cmd, **kwargs)
             except Exception as exc:
                 print(f"[GLOBAL] Failed to launch cloudflared: {exc}")
-                await asyncio.sleep(8.0)
+                delay = backoff_steps[min(attempt, len(backoff_steps) - 1)]
+                attempt += 1
+                await asyncio.sleep(delay)
                 continue
 
             proc = self._proc
@@ -214,6 +329,7 @@ class GlobalTunnelManager:
                             match = _TRY_CF_RE.search(line)
                             if match:
                                 announced_this_run = True
+                                attempt = 0
                                 self.wss_url = f"wss://{match.group(1)}"
                                 self._url_ready.set()
                                 print(f"[GLOBAL READY] {self.wss_url}")
@@ -227,29 +343,35 @@ class GlobalTunnelManager:
             except Exception:
                 pass
             finally:
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                await asyncio.to_thread(self._kill_proc, proc)
 
             if self._stopping:
                 break
 
-            print("[GLOBAL] Tunnel disconnected — restarting automatically in 5s...")
-            await asyncio.sleep(5.0)
+            if self._force_restart_now:
+                self._force_restart_now = False
+                attempt = 0
+                print("[GLOBAL] Manual tunnel reconnect requested...")
+                await asyncio.sleep(0.35)
+                continue
+
+            delay = backoff_steps[min(attempt, len(backoff_steps) - 1)]
+            attempt += 1
+            print(f"[GLOBAL] Tunnel disconnected — restarting automatically in {int(delay)}s...")
+            await asyncio.sleep(delay)
 
     async def stop(self) -> None:
         self._stopping = True
-        if self._proc is not None:
+        self._restart_requested.set()
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
             try:
-                self._proc.terminate()
-                await asyncio.to_thread(self._proc.wait, 3)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
+                await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
+            self._watchdog_task = None
+        if self._proc is not None:
+            await asyncio.to_thread(self._kill_proc, self._proc)
             self._proc = None
 
         if self._supervisor_task is not None:

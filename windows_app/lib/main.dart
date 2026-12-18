@@ -196,6 +196,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   bool _btOnboardingVerified = false;
   bool _initialStatusReceived = false;
   bool _globalReady = false;
+  int _gatewayVersion = 0;
+  String _pcId = '';
+  String _globalTunnelHealth = 'unavailable';
+  bool _bootUnlockReady = false;
+  String _securityMode = 'LAN Strict HMAC';
   String _localIp = '--';
   bool _btConnected = false;
   String _pcBtMac = '';
@@ -715,6 +720,14 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         _phoneBtName = (status['phone_bt_name'] ?? '').toString();
         _globalReady =
             (status['global_ws_url'] ?? '').toString().trim().isNotEmpty;
+        _gatewayVersion = (status['gateway_version'] as num?)?.toInt() ?? 0;
+        _pcId = (status['pc_id'] ?? '').toString().trim();
+        _globalTunnelHealth =
+            (status['global_tunnel_health'] ?? (_globalReady ? 'connected' : 'unavailable'))
+                .toString();
+        _bootUnlockReady = status['boot_unlock_ready'] == true;
+        _securityMode =
+            (status['security_mode'] ?? 'LAN Strict HMAC').toString();
         _phoneConnected = devices.isNotEmpty;
         _connectionMode = (status['connection_mode'] ?? 'offline').toString();
         _pcName = (status['pc_name'] ?? _pcName).toString();
@@ -1918,8 +1931,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         : (_serverOnline ? glassTheme.warning : glassTheme.danger);
 
     final statusLabel = _phoneConnected
-        ? (_connectionMode == 'global' ? 'Global Cloud' : 'Local Wi-Fi')
-        : (_serverOnline ? 'Standby' : 'Engine Offline');
+        ? (_connectionMode == 'global' ? 'Cloud • TLS+HMAC' : 'LAN • HMAC')
+        : (_serverOnline ? 'Gateway v${_gatewayVersion >= 2 ? _gatewayVersion : 1}' : 'Engine Offline');
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
@@ -6558,6 +6571,23 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
             children: [
               _buildInfoRow(cs, 'Paired Phone', _phoneName),
               const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'Unified Gateway & Security',
+                'v${_gatewayVersion >= 2 ? _gatewayVersion : 1} • $_securityMode'
+                    '${_pcId.isNotEmpty ? " (${_pcId.length > 12 ? _pcId.substring(0, 12) : _pcId})" : ""}',
+              ),
+              const Divider(height: 20),
+              _buildInfoRow(
+                cs,
+                'Global Cloud Tunnel',
+                _globalReady
+                    ? 'Connected (Self-Healing Watchdog Active)'
+                    : (_globalTunnelHealth == 'reconnecting'
+                        ? 'Auto-Healing / Connecting...'
+                        : 'Unavailable (cloudflared.exe missing)'),
+              ),
+              const Divider(height: 20),
               _buildInfoRow(cs, 'PC Host', '$_pcName ($_localIp)'),
               const Divider(height: 20),
               _buildInfoRow(
@@ -6611,7 +6641,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                         ? 'Restart VLC once to enable HTTP bridge'
                         : (_vlcCinemaActive
                             ? 'Streaming: ${_vlcCinemaTitle.isNotEmpty ? _vlcCinemaTitle : "VLC Media"}'
-                            : 'Ready (Local Wi-Fi • Port 8768)')),
+                            : 'Ready (LAN + Global Cloud HTTP 206)')),
               ),
               const Divider(height: 20),
               _buildInfoRow(
@@ -6619,9 +6649,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                 'Biometric Boot/Lock Unlock',
                 !_remoteUnlockToggleEnabled
                     ? 'Disabled on Mobile App'
-                    : (_remoteUnlockVaultReady
-                        ? 'Active (Session 0 Service • Port 8769)'
-                        : 'Run install_unlock_admin.bat & setup_unlock_admin.py as Admin'),
+                    : (_bootUnlockReady || _remoteUnlockVaultReady
+                        ? 'Boot Unlock Ready (LAN :8769 + Global Cloud)'
+                        : 'Configure Windows Password & Admin Setup below'),
               ),
               const SizedBox(height: 10),
               Text(

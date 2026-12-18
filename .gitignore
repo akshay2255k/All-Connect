@@ -30,6 +30,7 @@ pc_engine/unlock_enrollment_staging.json
 # Private pairing keys, logs & cache (do not upload to GitHub)
 pc_engine/__pycache__/
 pc_engine/server.log
+pc_engine/pc_identity.json
 pc_engine/paired_devices.json
 pc_engine/transfer_keys.json
 pc_engine/unlock_enrollment_staging.json

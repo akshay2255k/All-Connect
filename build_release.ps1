@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$Version = "1.0.0"
+$Version = "1.1.0"
 $Root = $PSScriptRoot
 $ReleaseDir = Join-Path $Root "release\v$Version"
 $PyInstaller = Join-Path $Root "pc_engine\venv\Scripts\pyinstaller.exe"

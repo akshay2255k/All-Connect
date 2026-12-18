@@ -43,7 +43,7 @@ class UpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.0.0';
+  static const String currentVersion = '1.1.0';
 
   static String get latestReleaseEndpoint =>
       'https://api.github.com/repos/$githubOwner/$githubRepo/releases/latest';

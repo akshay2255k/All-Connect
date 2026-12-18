@@ -22,12 +22,12 @@ def normalize_firebase_db_url(raw: str) -> str:
     return clean
 
 
-def _put_json_sync(url: str, payload: dict) -> bool:
+def _send_json_sync(url: str, payload: dict, method: str = "PUT") -> bool:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=body,
-        method="PUT",
+        method=method,
         headers={"Content-Type": "application/json"},
     )
     try:
@@ -37,8 +37,41 @@ def _put_json_sync(url: str, payload: dict) -> bool:
         return False
 
 
+def _put_json_sync(url: str, payload: dict) -> bool:
+    return _send_json_sync(url, payload, method="PUT")
+
+
+def publish_boot_status(
+    db_url: str,
+    pc_id: str,
+    pc_name: str,
+    boot_unlock_url: str,
+    boot_mode: bool,
+    local_ips: list[str] | None = None,
+) -> bool:
+    """Synchronous helper used by Session 0 unlock_service to publish/clear boot tunnel."""
+    norm = normalize_firebase_db_url(db_url)
+    if not norm or not pc_id:
+        return False
+    safe_pc = safe_firebase_key(pc_id)
+    now = int(time.time())
+    payload: dict = {
+        "pc_id": pc_id,
+        "pc_name": pc_name,
+        "port": 8765,
+        "boot_unlock_url": boot_unlock_url,
+        "boot_mode": bool(boot_mode),
+        "pc_locked": True if boot_mode else False,
+        "gateway_version": 2,
+        "updated_at": now,
+    }
+    if local_ips is not None:
+        payload["local_ips"] = local_ips
+    return _send_json_sync(f"{norm}/devices/{safe_pc}.json", payload, method="PATCH")
+
+
 class FirebaseSyncManager:
-    """ Global Tunnel Local IP- AES-256 Firebase- ."""
+    """Multi-user isolated Firebase RTDB endpoint & encrypted discovery sync."""
 
     def __init__(self, db_url: str = "") -> None:
         self.db_url = normalize_firebase_db_url(db_url)
@@ -49,6 +82,38 @@ class FirebaseSyncManager:
     @property
     def is_configured(self) -> bool:
         return bool(self.db_url)
+
+    async def publish_gateway_metadata(
+        self,
+        pc_id: str,
+        pc_name: str,
+        local_ips: list[str],
+        port: int,
+        global_ws_url: str,
+        pc_locked: bool = False,
+    ) -> bool:
+        if not self.db_url or not pc_id:
+            return False
+        safe_pc = safe_firebase_key(pc_id)
+        now = int(time.time())
+        payload = {
+            "pc_id": pc_id,
+            "pc_name": pc_name,
+            "local_ips": local_ips,
+            "port": int(port),
+            "global_url": global_ws_url,
+            "boot_unlock_url": "",
+            "boot_mode": False,
+            "pc_locked": bool(pc_locked),
+            "gateway_version": 2,
+            "updated_at": now,
+        }
+        return await asyncio.to_thread(
+            _send_json_sync,
+            f"{self.db_url}/devices/{safe_pc}.json",
+            payload,
+            "PATCH",
+        )
 
     async def publish_for_devices(
         self,

@@ -57,6 +57,7 @@ class KeepAliveService : Service() {
         const val ACTION_SYNC_CLIPBOARD = "all_connect.ACTION_SYNC_CLIPBOARD"
         const val ACTION_SEND_FILES = "all_connect.ACTION_SEND_FILES"
         const val ACTION_RECEIVE_FILES = "all_connect.ACTION_RECEIVE_FILES"
+        const val ACTION_DOWNLOAD_FILES_HTTP = "all_connect.ACTION_DOWNLOAD_FILES_HTTP"
         const val ACTION_CANCEL_TRANSFER = "all_connect.ACTION_CANCEL_TRANSFER"
         const val ACTION_HANDOFF_LINK = "all_connect.ACTION_HANDOFF_LINK"
 
@@ -64,6 +65,11 @@ class KeepAliveService : Service() {
         const val EXTRA_FILE_URIS = "file_uris"
         const val EXTRA_BATCH_ID = "batch_id"
         const val EXTRA_HANDOFF_URL = "handoff_url"
+        const val EXTRA_PATHS = "paths"
+        const val EXTRA_BASE_URL = "base_url"
+        const val EXTRA_DEVICE_ID = "device_id"
+        const val EXTRA_SHARED_KEY = "shared_key"
+        const val EXTRA_PC_NAME = "pc_name"
 
         @Volatile
         var onClipboardCaptured: ((String) -> Unit)? = null
@@ -578,6 +584,18 @@ class KeepAliveService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_DOWNLOAD_FILES_HTTP -> {
+                if (!isForegroundStarted) startAsForeground(currentStatus)
+                val paths = intent.getStringArrayListExtra(EXTRA_PATHS) ?: arrayListOf()
+                val baseUrl = intent.getStringExtra(EXTRA_BASE_URL) ?: ""
+                val devId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: ""
+                val sharedKey = intent.getStringExtra(EXTRA_SHARED_KEY) ?: ""
+                val pcName = intent.getStringExtra(EXTRA_PC_NAME) ?: "PC"
+                if (paths.isNotEmpty() && baseUrl.isNotBlank() && sharedKey.isNotBlank()) {
+                    enqueueFileDownloadHttp(baseUrl, devId, sharedKey, pcName, paths)
+                }
+                return START_STICKY
+            }
             ACTION_UPDATE -> {
                 currentStatus = intent.getStringExtra(EXTRA_STATUS) ?: currentStatus
                 if (isForegroundStarted) {
@@ -637,6 +655,32 @@ class KeepAliveService : Service() {
             val wakeLock = acquireTransferWakeLock()
             try {
                 TurboTransferEngine.receiveFiles(applicationContext, batchId) { event ->
+                    handleTransferEvent(event)
+                }
+            } finally {
+                releaseWakeLock(wakeLock)
+            }
+        }
+    }
+
+    private fun enqueueFileDownloadHttp(
+        baseUrl: String,
+        deviceId: String,
+        sharedKeyB64: String,
+        pcName: String,
+        paths: List<String>
+    ) {
+        transferExecutor.execute {
+            val wakeLock = acquireTransferWakeLock()
+            try {
+                GlobalWsTransfer.downloadFilesHttp(
+                    context = applicationContext,
+                    baseUrl = baseUrl,
+                    deviceId = deviceId,
+                    sharedKeyB64 = sharedKeyB64,
+                    pcName = pcName,
+                    paths = paths
+                ) { event ->
                     handleTransferEvent(event)
                 }
             } finally {

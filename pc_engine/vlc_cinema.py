@@ -1,10 +1,11 @@
 """
-VLC Direct 4K Cinema Stream Manager (Local Wi-Fi / LAN Only).
+VLC Direct 4K Cinema Stream Manager (Local Wi-Fi + Global Cloud Tunnel).
 
 1. Auto-configures VLC HTTP interface (127.0.0.1:8089 + random password in vlcrc).
 2. Polls VLC playback status & active playlist file URI.
 3. Streams original 4K/HDR media + sidecar subtitles (.srt/.ass/.vtt) via secure
-   token-gated async HTTP 206 Partial Content server on port 8768.
+   token-gated async HTTP 206 Partial Content on both LAN port 8768 and unified
+   Cloudflare-tunneled port 8765 (/cinema/stream/<media_id>?token=...).
 4. Auto-mutes laptop VLC while streaming to phone and safely restores volume.
 5. Supports two-way playback controls (play/pause/toggle_pause/seek/stop).
 """
@@ -14,18 +15,20 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import hashlib
 import hmac
 import json
 import mimetypes
 import os
 from pathlib import Path
 import secrets
+import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import psutil
 
@@ -37,7 +40,7 @@ VLC_CONFIG_FILE = BASE_DIR / "vlc_cinema_config.json"
 
 DEFAULT_VLC_HTTP_PORT = 8089
 DEFAULT_STREAM_PORT = 8768
-CHUNK_SIZE = 1024 * 1024  # 1 MB chunks for smooth 4K LAN streaming
+CHUNK_SIZE = 512 * 1024  # 512 KB chunks for fast HTTP/2 & LAN saturation
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 
@@ -158,9 +161,12 @@ class VlcCinemaManager:
 
         self._http_server: Optional[asyncio.AbstractServer] = None
         self._token: str = ""
+        self._media_id: str = ""
         self._current_file: Optional[Path] = None
         self._current_uri: str = ""
         self._subtitles: list[Path] = []
+        self._stream_generation: int = 0
+        self._active_video_tasks: dict[int, set[asyncio.Task[Any]]] = {}
 
         self._state: str = "stopped"  # playing | paused | stopped
         self._title: str = ""
@@ -168,9 +174,14 @@ class VlcCinemaManager:
         self._duration_sec: float = 0.0
         self._file_size: int = 0
         self._last_vlc_volume: int = 256
-
         self._phone_attached: bool = False
         self._saved_volume: Optional[int] = None
+        self._token_verifier: Optional[Callable[[str, str, str], tuple[bool, str, str]]] = None
+
+    def set_token_verifier(
+        self, verifier: Optional[Callable[[str, str, str], tuple[bool, str, str]]]
+    ) -> None:
+        self._token_verifier = verifier
 
     def _load_or_create_password(self) -> str:
         try:
@@ -336,6 +347,7 @@ class VlcCinemaManager:
 
     def _reset_media(self) -> None:
         self._token = ""
+        self._media_id = ""
         self._current_file = None
         self._current_uri = ""
         self._subtitles = []
@@ -407,6 +419,9 @@ class VlcCinemaManager:
         # Issue new session token only when the active media file changes
         if self._current_file != media_path or not self._token:
             self._token = secrets.token_urlsafe(24)
+            self._media_id = hashlib.sha256(
+                str(media_path).encode("utf-8", errors="ignore")
+            ).hexdigest()[:12]
             self._current_file = media_path
             self._current_uri = active_uri
             self._subtitles = _discover_subtitles(media_path)
@@ -561,20 +576,36 @@ class VlcCinemaManager:
             return res
         return False
 
-    def build_state_payload(self, local_ip: str) -> dict:
+    def build_state_payload(self, local_ip: str, global_ws_url: str = "") -> dict:
         is_active = bool(
             self._current_file is not None
             and self._token
             and self._state in ("playing", "paused")
         )
-        base_url = f"http://{local_ip}:{self.stream_port}" if local_ip else ""
+        lan_base = f"http://{local_ip}:{self.stream_port}" if local_ip else ""
+        cloud_base = ""
+        if global_ws_url:
+            clean_g = global_ws_url.strip().rstrip("/")
+            if clean_g.startswith("wss://"):
+                cloud_base = "https://" + clean_g[6:]
+            elif clean_g.startswith("ws://"):
+                cloud_base = "http://" + clean_g[5:]
+            elif clean_g.startswith(("https://", "http://")):
+                cloud_base = clean_g
+
+        media_id = self._media_id or "active"
+        media_rel = f"/cinema/stream/{media_id}?token={self._token}" if is_active else ""
+
         subs = []
-        if is_active and base_url:
+        if is_active and (lan_base or cloud_base):
             for idx, sub_path in enumerate(self._subtitles):
+                sub_rel = f"/cinema/sub/{idx}?token={self._token}"
                 subs.append(
                     {
                         "name": sub_path.name,
-                        "url": f"{base_url}/sub/{idx}?token={self._token}",
+                        "url": f"{lan_base}/sub/{idx}?token={self._token}" if lan_base else "",
+                        "cloud_url": f"{cloud_base}{sub_rel}" if cloud_base else "",
+                        "path": sub_rel,
                     }
                 )
         return {
@@ -582,8 +613,13 @@ class VlcCinemaManager:
             "active": is_active,
             "state": self._state if is_active else "stopped",
             "title": self._title if is_active else "",
+            "media_id": media_id if is_active else "",
+            "stream_path": media_rel,
             "stream_url": (
-                f"{base_url}/stream?token={self._token}" if (is_active and base_url) else ""
+                f"{lan_base}/stream?token={self._token}" if (is_active and lan_base) else ""
+            ),
+            "cloud_stream_url": (
+                f"{cloud_base}{media_rel}" if (is_active and cloud_base) else ""
             ),
             "subtitles": subs,
             "time_sec": self._time_sec if is_active else 0.0,
@@ -606,32 +642,67 @@ class VlcCinemaManager:
             "stream_port": self.stream_port,
         }
 
-    # ------------------------------------------------------------
-    # Token-Gated Async HTTP Range Server (Port 8768)
-    # ------------------------------------------------------------
+    @staticmethod
+    def _enable_tcp_nodelay(transport: Any) -> None:
+        if transport is None:
+            return
+        try:
+            sock = transport.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
+    async def handle_ws_http_request(
+        self,
+        method: str,
+        raw_target: str,
+        headers: dict[str, str],
+        write_fn: Callable[[bytes], Awaitable[None]],
+        hmac_verifier: Optional[Callable[[str, str, dict[str, str]], bool]] = None,
+        keep_alive: bool = False,
+    ) -> bool:
+        """Serves /cinema/stream/... and /cinema/sub/... over port 8765 / cloudflared."""
+        try:
+            return await self._dispatch_cinema_http(
+                method,
+                raw_target,
+                headers,
+                write_fn,
+                hmac_verifier=hmac_verifier,
+                keep_alive=keep_alive,
+            )
+        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+            return False
+
     async def _handle_http_client(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        self._enable_tcp_nodelay(writer.transport)
         try:
             raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
         except Exception:
             writer.close()
             return
 
+        async def write_fn(data: bytes) -> None:
+            writer.write(data)
+            await writer.drain()
+
         try:
             head_text = raw_head.decode("iso-8859-1", errors="replace")
             lines = head_text.split("\r\n")
             req_parts = lines[0].split(" ")
             if len(req_parts) < 2:
-                await self._send_http_error(writer, 400, "Bad Request")
+                await self._send_http_error(write_fn, 400, "Bad Request")
                 return
 
             method = req_parts[0].upper()
             target = req_parts[1]
             if method not in ("GET", "HEAD"):
-                await self._send_http_error(writer, 405, "Method Not Allowed")
+                await self._send_http_error(write_fn, 405, "Method Not Allowed")
                 return
 
             headers: dict[str, str] = {}
@@ -640,48 +711,12 @@ class VlcCinemaManager:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
-            parsed = urllib.parse.urlsplit(target)
-            query = urllib.parse.parse_qs(parsed.query)
-            token = (query.get("token") or [""])[0]
-
-            expected_token = self._token
-            active_file = self._current_file
-            if (
-                not expected_token
-                or not active_file
-                or not active_file.is_file()
-                or not hmac.compare_digest(token, expected_token)
-            ):
-                await self._send_http_error(writer, 403, "Forbidden")
-                return
-
-            if parsed.path == "/stream":
-                await self._serve_range_file(writer, active_file, method, headers.get("range", ""))
-                return
-
-            if parsed.path.startswith("/sub/"):
-                idx_str = parsed.path[len("/sub/"):]
-                try:
-                    sub_idx = int(idx_str)
-                except ValueError:
-                    await self._send_http_error(writer, 404, "Not Found")
-                    return
-                if sub_idx < 0 or sub_idx >= len(self._subtitles):
-                    await self._send_http_error(writer, 404, "Subtitle Not Found")
-                    return
-                sub_file = self._subtitles[sub_idx]
-                if not sub_file.is_file():
-                    await self._send_http_error(writer, 404, "Subtitle Missing")
-                    return
-                await self._serve_range_file(writer, sub_file, method, headers.get("range", ""))
-                return
-
-            await self._send_http_error(writer, 404, "Not Found")
+            await self._dispatch_cinema_http(method, target, headers, write_fn)
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             pass
         except Exception:
             try:
-                await self._send_http_error(writer, 500, "Internal Server Error")
+                await self._send_http_error(write_fn, 500, "Internal Server Error")
             except Exception:
                 pass
         finally:
@@ -690,9 +725,124 @@ class VlcCinemaManager:
             except Exception:
                 pass
 
+    def _is_authorized_cinema_token(
+        self,
+        token: str,
+        target_id: str,
+        method: str,
+        path_only: str,
+        headers: dict[str, str],
+        hmac_verifier: Optional[Callable[[str, str, dict[str, str]], bool]] = None,
+    ) -> tuple[bool, int]:
+        if hmac_verifier is not None and headers.get("x-ac-device") and headers.get("x-ac-sig"):
+            if hmac_verifier(method, path_only, headers):
+                return True, 200
+            return False, 403
+
+        if not token:
+            return False, 401
+
+        expected_token = self._token
+        if expected_token and hmac.compare_digest(token, expected_token):
+            return True, 200
+
+        if self._token_verifier is not None:
+            ok, _, _ = self._token_verifier(token, "cinema", target_id)
+            if ok:
+                return True, 200
+
+        return False, 403
+
+    async def _dispatch_cinema_http(
+        self,
+        method: str,
+        target: str,
+        headers: dict[str, str],
+        write_fn: Callable[[bytes], Awaitable[None]],
+        hmac_verifier: Optional[Callable[[str, str, dict[str, str]], bool]] = None,
+        keep_alive: bool = False,
+    ) -> bool:
+        parsed = urllib.parse.urlsplit(target)
+        query = urllib.parse.parse_qs(parsed.query)
+        token = (query.get("token") or [""])[0]
+        path_clean = parsed.path
+
+        is_video_path = (
+            path_clean == "/stream"
+            or path_clean == "/cinema/stream"
+            or path_clean.startswith("/cinema/stream/")
+        )
+        req_mid = ""
+        if path_clean.startswith("/cinema/stream/"):
+            req_mid = path_clean[len("/cinema/stream/") :].strip("/")
+
+        auth_ok, auth_code = self._is_authorized_cinema_token(
+            token,
+            req_mid or self._media_id or "active",
+            method,
+            path_clean,
+            headers,
+            hmac_verifier=hmac_verifier,
+        )
+        if not auth_ok:
+            reason = "Unauthorized" if auth_code == 401 else "Forbidden"
+            await self._send_http_error(write_fn, auth_code, reason)
+            return False
+
+        active_file = self._current_file
+        if not active_file or not active_file.is_file():
+            await self._send_http_error(write_fn, 404, "No Active Media")
+            return False
+
+        range_hdr = headers.get("range", "")
+
+        if is_video_path:
+            if req_mid and self._media_id and not hmac.compare_digest(req_mid, self._media_id):
+                await self._send_http_error(write_fn, 404, "Media Expired")
+                return False
+            return await self._serve_range_file(
+                write_fn,
+                active_file,
+                method,
+                range_hdr,
+                is_video=True,
+                keep_alive=keep_alive,
+            )
+
+        sub_idx_str = None
+        if path_clean.startswith("/sub/"):
+            sub_idx_str = path_clean[len("/sub/") :]
+        elif path_clean.startswith("/cinema/sub/"):
+            sub_idx_str = path_clean[len("/cinema/sub/") :]
+
+        if sub_idx_str is not None:
+            try:
+                sub_idx = int(sub_idx_str)
+            except ValueError:
+                await self._send_http_error(write_fn, 404, "Not Found")
+                return False
+            if sub_idx < 0 or sub_idx >= len(self._subtitles):
+                await self._send_http_error(write_fn, 404, "Subtitle Not Found")
+                return False
+            sub_file = self._subtitles[sub_idx]
+            if not sub_file.is_file():
+                await self._send_http_error(write_fn, 404, "Subtitle Missing")
+                return False
+            return await self._serve_range_file(
+                write_fn,
+                sub_file,
+                method,
+                range_hdr,
+                is_video=False,
+                keep_alive=keep_alive,
+            )
+
+        await self._send_http_error(write_fn, 404, "Not Found")
+        return False
+
     async def _send_http_error(
         self,
-        writer: asyncio.StreamWriter,
+        write_fn: Callable[[bytes], Awaitable[None]],
         code: int,
         reason: str,
     ) -> None:
@@ -703,16 +853,18 @@ class VlcCinemaManager:
             f"Content-Length: {len(body)}\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
-        writer.write(hdr + body)
-        await writer.drain()
+        await write_fn(hdr + body)
 
     async def _serve_range_file(
         self,
-        writer: asyncio.StreamWriter,
+        write_fn: Callable[[bytes], Awaitable[None]],
         file_path: Path,
         method: str,
         range_header: str,
-    ) -> None:
+        *,
+        is_video: bool = False,
+        keep_alive: bool = False,
+    ) -> bool:
         file_size = file_path.stat().st_size
         ext = file_path.suffix.lower()
         content_type = (
@@ -729,17 +881,16 @@ class VlcCinemaManager:
         if range_header and file_size > 0:
             rh = range_header.strip().lower()
             if not rh.startswith("bytes="):
-                writer.write(
+                await write_fn(
                     f"HTTP/1.1 416 Range Not Satisfiable\r\n"
                     f"Content-Range: bytes */{file_size}\r\n"
                     f"Connection: close\r\n\r\n".encode("ascii")
                 )
-                await writer.drain()
-                return
+                return False
             spec = rh[6:].split(",")[0].strip()
             if "-" not in spec:
-                await self._send_http_error(writer, 416, "Range Not Satisfiable")
-                return
+                await self._send_http_error(write_fn, 416, "Range Not Satisfiable")
+                return False
             s_part, e_part = spec.split("-", 1)
             try:
                 if s_part == "":
@@ -750,22 +901,22 @@ class VlcCinemaManager:
                     start = int(s_part)
                     end = int(e_part) if e_part else file_size - 1
             except ValueError:
-                await self._send_http_error(writer, 416, "Range Not Satisfiable")
-                return
+                await self._send_http_error(write_fn, 416, "Range Not Satisfiable")
+                return False
 
             end = min(end, file_size - 1)
             if start < 0 or start >= file_size or start > end:
-                writer.write(
+                await write_fn(
                     f"HTTP/1.1 416 Range Not Satisfiable\r\n"
                     f"Content-Range: bytes */{file_size}\r\n"
                     f"Connection: close\r\n\r\n".encode("ascii")
                 )
-                await writer.drain()
-                return
+                return False
 
             status_line = "HTTP/1.1 206 Partial Content"
             extra_headers = f"Content-Range: bytes {start}-{end}/{file_size}\r\n"
 
+        conn_hdr = "keep-alive" if keep_alive else "close"
         content_len = (end - start + 1) if file_size > 0 else 0
         resp_hdr = (
             f"{status_line}\r\n"
@@ -773,23 +924,50 @@ class VlcCinemaManager:
             f"Accept-Ranges: bytes\r\n"
             f"{extra_headers}"
             f"Content-Length: {content_len}\r\n"
+            f"Cache-Control: no-store\r\n"
             f"Access-Control-Allow-Origin: *\r\n"
-            f"Connection: close\r\n\r\n"
+            f"Connection: {conn_hdr}\r\n\r\n"
         ).encode("ascii")
-        writer.write(resp_hdr)
-        await writer.drain()
+        await write_fn(resp_hdr)
 
         if method == "HEAD" or content_len == 0:
-            return
+            return keep_alive
 
-        with open(file_path, "rb") as f:
-            f.seek(start)
-            remaining = content_len
-            while remaining > 0:
-                to_read = min(CHUNK_SIZE, remaining)
-                chunk = await asyncio.to_thread(f.read, to_read)
-                if not chunk:
-                    break
-                writer.write(chunk)
-                await writer.drain()
-                remaining -= len(chunk)
+        is_long_video_stream = is_video and content_len > 8 * 1024 * 1024
+        my_gen = self._stream_generation
+        cur_task = asyncio.current_task()
+        if is_long_video_stream:
+            self._stream_generation += 1
+            my_gen = self._stream_generation
+            for old_gen, tasks in list(self._active_video_tasks.items()):
+                if old_gen < my_gen:
+                    for t in list(tasks):
+                        if t is not cur_task and not t.done():
+                            t.cancel()
+            if cur_task is not None:
+                self._active_video_tasks.setdefault(my_gen, set()).add(cur_task)
+
+        completed_full = True
+        try:
+            with open(file_path, "rb") as f:
+                f.seek(start)
+                remaining = content_len
+                while remaining > 0:
+                    if is_long_video_stream and my_gen != self._stream_generation:
+                        completed_full = False
+                        break
+                    to_read = min(CHUNK_SIZE, remaining)
+                    chunk = await asyncio.to_thread(f.read, to_read)
+                    if not chunk:
+                        completed_full = False
+                        break
+                    await write_fn(chunk)
+                    remaining -= len(chunk)
+        finally:
+            if is_long_video_stream and cur_task is not None:
+                bucket = self._active_video_tasks.get(my_gen)
+                if bucket is not None:
+                    bucket.discard(cur_task)
+                    if not bucket:
+                        self._active_video_tasks.pop(my_gen, None)
+        return bool(keep_alive and completed_full)

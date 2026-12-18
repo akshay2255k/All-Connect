@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpClient, Socket;
+import 'dart:io' show HttpClient, HttpHeaders, Socket, WebSocket;
 import 'dart:ui' show AppLifecycleState;
 
 import 'package:flutter/foundation.dart';
@@ -153,8 +153,20 @@ class ConnectionService extends ChangeNotifier {
   bool _isAppInForeground = true;
   bool _handlingNetworkSwitch = false;
   bool _syncingCallsData = false;
-  bool _sendingScreenFrame = false;
-  bool _sendingCameraFrame = false;
+  Map<String, dynamic>? _latestScreenArgs;
+  bool _screenSendLoopRunning = false;
+  int _screenSlowStreak = 0;
+  Uint8List? _latestWebcamBytes;
+  int _latestWebcamOrient = 0;
+  bool _webcamSendLoopRunning = false;
+  int _webcamSlowStreak = 0;
+  WebSocket? _mirrorSocket;
+  StreamSubscription<dynamic>? _mirrorSub;
+  WebSocket? _webcamSocket;
+  StreamSubscription<dynamic>? _webcamSub;
+  int _webcamStreamOrient = -1;
+  int _webcamInFlight = 0;
+  final List<DateTime> _webcamSendTimes = <DateTime>[];
   bool _pendingRemoteDocScan = false;
   bool _laserSending = false;
   double? _pendingLaserNx;
@@ -213,15 +225,29 @@ class ConnectionService extends ChangeNotifier {
   String _vlcCinemaState = 'stopped';
   String _vlcCinemaTitle = '';
   String _vlcCinemaStreamUrl = '';
+  String _vlcCinemaCloudStreamUrl = '';
   List<Map<String, String>> _vlcCinemaSubtitles = const [];
   double _vlcCinemaTimeSec = 0.0;
   double _vlcCinemaDurationSec = 0.0;
   int _vlcCinemaFileSize = 0;
   bool _vlcNeedsRestart = false;
+  String _vlcCinemaMediaId = '';
+  String _scopedCinemaToken = '';
+  String _scopedCinemaMediaId = '';
+  String _scopedCinemaBaseUrl = '';
+  DateTime? _scopedCinemaExpiresAt;
   bool _unlockEnrolled = false;
   bool _pcLocked = false;
   bool _unlockPortReachable = false;
   bool _probingUnlockPort = false;
+  String _activeLanIp = '';
+  String _bootUnlockUrl = '';
+  bool _bootMode = false;
+  int _reconnectAttempts = 0;
+  HttpClient? _firebaseSseClient;
+  StreamSubscription<String>? _firebaseSseSub;
+  Timer? _firebaseSseReconnectTimer;
+  Timer? _bootPollTimer;
   String _pcBtMac = '';
   String _pcBtName = '';
   bool _pcBtBonded = false;
@@ -292,17 +318,46 @@ class ConnectionService extends ChangeNotifier {
   String get vlcCinemaState => _vlcCinemaState;
   String get vlcCinemaTitle => _vlcCinemaTitle;
   String get vlcCinemaStreamUrl => _vlcCinemaStreamUrl;
+  String get vlcCinemaCloudStreamUrl => _vlcCinemaCloudStreamUrl;
+  String get activeVlcCinemaStreamUrl {
+    if (_connectionMode == 'global' && _vlcCinemaCloudStreamUrl.isNotEmpty) {
+      return _vlcCinemaCloudStreamUrl;
+    }
+    return _vlcCinemaStreamUrl.isNotEmpty
+        ? _vlcCinemaStreamUrl
+        : _vlcCinemaCloudStreamUrl;
+  }
+
   List<Map<String, String>> get vlcCinemaSubtitles =>
       List.unmodifiable(_vlcCinemaSubtitles);
   double get vlcCinemaTimeSec => _vlcCinemaTimeSec;
   double get vlcCinemaDurationSec => _vlcCinemaDurationSec;
   int get vlcCinemaFileSize => _vlcCinemaFileSize;
   bool get vlcNeedsRestart => _vlcNeedsRestart;
+  String get vlcCinemaMediaId => _vlcCinemaMediaId;
   bool get unlockEnrolled => _unlockEnrolled;
   bool get pcLocked => _pcLocked;
   bool get unlockPortReachable => _unlockPortReachable;
+  String get bootUnlockUrl => _bootUnlockUrl;
+  bool get bootMode => _bootMode;
+  bool get bootUnlockReady =>
+      _pairedPc != null &&
+      !isOnline &&
+      (_bootMode || _bootUnlockUrl.isNotEmpty || _unlockPortReachable);
   bool get shouldShowHomeUnlockButton =>
-      _pairedPc != null && (isOnline ? _pcLocked : _unlockPortReachable);
+      _pairedPc != null &&
+      (isOnline ? _pcLocked : (_bootMode || _bootUnlockUrl.isNotEmpty || _unlockPortReachable));
+  String get activeHttpBaseUrl {
+    if (_connectionMode == 'global' && _globalWsUrl.isNotEmpty) {
+      return _httpsBaseFromWsUrl(_globalWsUrl);
+    }
+    final ip = _activeLanIp.isNotEmpty ? _activeLanIp : (_pairedPc?.ip ?? '');
+    final port = _pairedPc?.port ?? 8765;
+    if (ip.isEmpty) {
+      return _httpsBaseFromWsUrl(_globalWsUrl);
+    }
+    return 'http://$ip:$port';
+  }
   String get pcBtMac => _pcBtMac;
   String get pcBtName => _pcBtName;
   bool get pcBtBonded => _pcBtBonded;
@@ -370,6 +425,7 @@ class ConnectionService extends ChangeNotifier {
 
       if (_pairedPc != null) {
         _sharedKeyBytes = base64Decode(_pairedPc!.sharedKeyB64);
+        _activeLanIp = _pairedPc!.ip;
       }
 
       if (!_appServiceEnabled) {
@@ -396,6 +452,7 @@ class ConnectionService extends ChangeNotifier {
         unawaited(
           _startKeepAliveService('Connecting to ${_pairedPc!.pcName}...'),
         );
+        _startFirebaseDeviceWatch();
         await connectToSavedPc();
       } else {
         notifyListeners();
@@ -749,6 +806,9 @@ class ConnectionService extends ChangeNotifier {
       _globalWsUrl = _normalizeWsUrl(
         (await _prefsStorage.read(key: 'global_ws_url')) ?? '',
       );
+      _bootUnlockUrl = _normalizeHttpBaseUrl(
+        (await _prefsStorage.read(key: 'boot_unlock_url')) ?? '',
+      );
       final savedFb = (await _prefsStorage.read(key: 'firebase_db_url')) ?? '';
       _firebaseDbUrl = _normalizeFirebaseUrl(
         savedFb.isNotEmpty ? savedFb : _defaultFirebaseDbUrl,
@@ -918,29 +978,26 @@ class ConnectionService extends ChangeNotifier {
   Future<void> _probeUnlockPort8769() async {
     if (_probingUnlockPort) return;
     final pc = _pairedPc;
-    if (pc == null || pc.ip.trim().isEmpty || isOnline) {
+    if (pc == null || isOnline) {
       if (_unlockPortReachable) {
         _unlockPortReachable = false;
         notifyListeners();
       }
       return;
     }
+    final ips = _candidateLanIps(pc);
+    if (ips.isEmpty) return;
     _probingUnlockPort = true;
-    Socket? sock;
     var reachable = false;
     try {
-      sock = await Socket.connect(
-        pc.ip.trim(),
-        8769,
-        timeout: const Duration(milliseconds: 900),
-      );
-      reachable = true;
-    } catch (_) {
-      reachable = false;
+      for (final ip in ips.take(4)) {
+        final ok = await _probeHttpHealthUrl('http://$ip:8769/health');
+        if (ok) {
+          reachable = true;
+          break;
+        }
+      }
     } finally {
-      try {
-        sock?.destroy();
-      } catch (_) {}
       _probingUnlockPort = false;
     }
     if (reachable != _unlockPortReachable) {
@@ -1086,6 +1143,354 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
+  String _httpsBaseFromWsUrl(String rawWs) {
+    final clean = _normalizeWsUrl(rawWs);
+    if (clean.isEmpty) return '';
+    if (clean.startsWith('wss://')) return 'https://${clean.substring(6)}';
+    if (clean.startsWith('ws://')) return 'http://${clean.substring(5)}';
+    if (clean.startsWith('https://') || clean.startsWith('http://')) {
+      return clean;
+    }
+    return '';
+  }
+
+  String _normalizeHttpBaseUrl(String raw) {
+    var clean = raw.trim();
+    while (clean.endsWith('/')) {
+      clean = clean.substring(0, clean.length - 1);
+    }
+    if (clean.isEmpty) return '';
+    if (clean.toLowerCase().startsWith('wss://')) {
+      return 'https://${clean.substring(6)}';
+    }
+    if (clean.toLowerCase().startsWith('ws://')) {
+      return 'http://${clean.substring(5)}';
+    }
+    if (!clean.toLowerCase().startsWith('https://') &&
+        !clean.toLowerCase().startsWith('http://')) {
+      return 'https://$clean';
+    }
+    return clean;
+  }
+
+  String _wsWithPath(String rawWsUrl, String suffixPath) {
+    final norm = _normalizeWsUrl(rawWsUrl);
+    if (norm.isEmpty) return '';
+    final cleanSuffix =
+        suffixPath.startsWith('/') ? suffixPath : '/$suffixPath';
+    if (norm.endsWith(cleanSuffix)) return norm;
+    return '$norm$cleanSuffix';
+  }
+
+  List<String> _candidateLanIps(PairedPcInfo pc) {
+    final out = <String>[];
+    void addIp(String ip) {
+      final t = ip.trim();
+      if (t.isNotEmpty && !out.contains(t)) {
+        out.add(t);
+      }
+    }
+
+    addIp(_activeLanIp);
+    addIp(pc.ip);
+    for (final ip in pc.localIps) {
+      addIp(ip);
+    }
+    return out;
+  }
+
+  Future<bool> _probeHttpHealthUrl(
+    String urlStr, {
+    String? expectedPcId,
+    Duration timeout = const Duration(milliseconds: 1200),
+  }) async {
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = timeout;
+      final req = await client.getUrl(Uri.parse(urlStr)).timeout(timeout);
+      final resp = await req.close().timeout(timeout);
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        return false;
+      }
+      final body = await resp.transform(utf8.decoder).join().timeout(timeout);
+      final decoded = jsonDecode(body);
+      if (decoded is! Map || decoded['ok'] != true) {
+        return false;
+      }
+      final remotePcId = (decoded['pc_id'] ?? '').toString().trim();
+      if (expectedPcId != null &&
+          expectedPcId.isNotEmpty &&
+          remotePcId.isNotEmpty &&
+          remotePcId != expectedPcId) {
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
+  Future<String?> _raceLocalHealth(
+    PairedPcInfo pc, {
+    Duration timeout = const Duration(milliseconds: 1200),
+  }) async {
+    final candidates = _candidateLanIps(pc);
+    if (candidates.isEmpty) return null;
+    final completer = Completer<String?>();
+    var remaining = candidates.length;
+
+    for (final ip in candidates) {
+      unawaited(
+        _probeHttpHealthUrl(
+          'http://$ip:${pc.port}/health',
+          expectedPcId: pc.pcId,
+          timeout: timeout,
+        ).then((ok) {
+          if (ok && !completer.isCompleted) {
+            completer.complete(ip);
+          } else {
+            remaining--;
+            if (remaining <= 0 && !completer.isCompleted) {
+              completer.complete(null);
+            }
+          }
+        }),
+      );
+    }
+
+    return completer.future.timeout(
+      timeout + const Duration(milliseconds: 250),
+      onTimeout: () => null,
+    );
+  }
+
+  Future<String?> _raceUnlockLanHealth(
+    List<String> candidates, {
+    Duration timeout = const Duration(milliseconds: 900),
+  }) async {
+    if (candidates.isEmpty) return null;
+    final completer = Completer<String?>();
+    var remaining = candidates.length;
+
+    for (final ip in candidates) {
+      unawaited(
+        _probeHttpHealthUrl(
+          'http://$ip:8769/health',
+          timeout: timeout,
+        ).then((ok) {
+          if (ok && !completer.isCompleted) {
+            completer.complete(ip);
+          } else {
+            remaining--;
+            if (remaining <= 0 && !completer.isCompleted) {
+              completer.complete(null);
+            }
+          }
+        }),
+      );
+    }
+
+    return completer.future.timeout(
+      timeout,
+      onTimeout: () => null,
+    );
+  }
+
+  Future<bool> _applyDeviceGatewayMetadata(
+    JsonMap data, {
+    bool triggerConnectIfBootEnded = false,
+  }) async {
+    final pc = _pairedPc;
+    if (pc == null) return false;
+    var updated = false;
+    final prevBoot = _bootMode;
+
+    final rawIps = data['local_ips'];
+    final nextIps = <String>[];
+    if (rawIps is List) {
+      for (final item in rawIps) {
+        final s = item.toString().trim();
+        if (s.isNotEmpty && !nextIps.contains(s)) nextIps.add(s);
+      }
+    }
+    final newPort =
+        (data['port'] is num && (data['port'] as num).toInt() > 0)
+            ? (data['port'] as num).toInt()
+            : pc.port;
+    final primaryIp = nextIps.isNotEmpty ? nextIps.first : pc.ip;
+    final ipsDiffer = nextIps.isNotEmpty &&
+        (nextIps.length != pc.localIps.length ||
+            !listEquals(nextIps, pc.localIps) ||
+            primaryIp != pc.ip ||
+            newPort != pc.port);
+    if (ipsDiffer) {
+      _pairedPc = PairedPcInfo(
+        pcId: pc.pcId,
+        pcName: (data['pc_name'] ?? pc.pcName).toString(),
+        ip: primaryIp,
+        localIps: nextIps,
+        port: newPort,
+        fingerprint: pc.fingerprint,
+        sharedKeyB64: pc.sharedKeyB64,
+      );
+      await _security.savePairedPc(_pairedPc!);
+      updated = true;
+    }
+
+    var globalUrlChanged = false;
+    final rawGlobal = (data['global_url'] ?? '').toString().trim();
+    if (rawGlobal.isNotEmpty) {
+      final normG = _normalizeWsUrl(rawGlobal);
+      if (normG.isNotEmpty && normG != _globalWsUrl) {
+        _globalWsUrl = normG;
+        await _prefsStorage.write(key: 'global_ws_url', value: _globalWsUrl);
+        updated = true;
+        globalUrlChanged = true;
+      }
+    }
+
+    if (data.containsKey('boot_unlock_url')) {
+      final normBoot =
+          _normalizeHttpBaseUrl((data['boot_unlock_url'] ?? '').toString());
+      if (normBoot != _bootUnlockUrl) {
+        _bootUnlockUrl = normBoot;
+        await _prefsStorage.write(
+          key: 'boot_unlock_url',
+          value: _bootUnlockUrl,
+        );
+        updated = true;
+      }
+    }
+
+    if (data.containsKey('boot_mode')) {
+      final bm = data['boot_mode'] == true;
+      if (bm != _bootMode) {
+        _bootMode = bm;
+        updated = true;
+      }
+    }
+
+    if (data.containsKey('pc_locked')) {
+      final locked = data['pc_locked'] == true;
+      if (locked != _pcLocked) {
+        _pcLocked = locked;
+        updated = true;
+      }
+    }
+
+    if (updated) {
+      await _syncNativeTransferConfig();
+      notifyListeners();
+    }
+
+    if ((globalUrlChanged ||
+            (triggerConnectIfBootEnded && prevBoot && !_bootMode)) &&
+        !isOnline &&
+        !_isConnecting &&
+        !_manualDisconnect &&
+        _appServiceEnabled) {
+      _reconnectTimer?.cancel();
+      _reconnectAttempts = 0;
+      unawaited(connectToSavedPc());
+    }
+    return updated;
+  }
+
+  void _startFirebaseDeviceWatch() {
+    _stopFirebaseDeviceWatch();
+    final pc = _pairedPc;
+    if (!_appServiceEnabled ||
+        !_isAppInForeground ||
+        pc == null ||
+        pc.pcId.isEmpty ||
+        _firebaseDbUrl.isEmpty) {
+      return;
+    }
+
+    final safePc = _safeFirebaseKey(pc.pcId);
+    final uri = Uri.parse('$_firebaseDbUrl/devices/$safePc.json');
+    unawaited(() async {
+      HttpClient? client;
+      try {
+        client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+        _firebaseSseClient = client;
+        final req = await client.getUrl(uri).timeout(const Duration(seconds: 6));
+        req.headers.set('Accept', 'text/event-stream');
+        final resp = await req.close().timeout(const Duration(seconds: 8));
+        if (resp.statusCode != 200 || !identical(_firebaseSseClient, client)) {
+          client.close(force: true);
+          return;
+        }
+        String eventName = '';
+        _firebaseSseSub =
+            resp.transform(utf8.decoder).transform(const LineSplitter()).listen(
+          (line) {
+            if (line.startsWith('event:')) {
+              eventName = line.substring(6).trim();
+            } else if (line.startsWith('data:')) {
+              final rawJson = line.substring(5).trim();
+              if (rawJson.isEmpty || rawJson == 'null') return;
+              if (eventName != 'put' && eventName != 'patch') return;
+              try {
+                final outer = jsonDecode(rawJson);
+                if (outer is! Map) return;
+                final path = (outer['path'] ?? '/').toString();
+                final d = outer['data'];
+                if (path == '/' && d is Map) {
+                  unawaited(
+                    _applyDeviceGatewayMetadata(
+                      Map<String, dynamic>.from(d),
+                      triggerConnectIfBootEnded: true,
+                    ),
+                  );
+                } else if (path.startsWith('/') && path.length > 1) {
+                  final key = path.substring(1).split('/').first;
+                  if (key.isNotEmpty) {
+                    unawaited(
+                      _applyDeviceGatewayMetadata(
+                        {key: d},
+                        triggerConnectIfBootEnded: true,
+                      ),
+                    );
+                  }
+                }
+              } catch (_) {}
+            }
+          },
+          onError: (_) => _scheduleFirebaseWatchRestart(),
+          onDone: () => _scheduleFirebaseWatchRestart(),
+          cancelOnError: true,
+        );
+      } catch (_) {
+        client?.close(force: true);
+        _scheduleFirebaseWatchRestart();
+      }
+    }());
+  }
+
+  void _scheduleFirebaseWatchRestart() {
+    _firebaseSseReconnectTimer?.cancel();
+    if (!_appServiceEnabled || !_isAppInForeground || _pairedPc == null) {
+      return;
+    }
+    _firebaseSseReconnectTimer = Timer(const Duration(seconds: 5), () {
+      _startFirebaseDeviceWatch();
+    });
+  }
+
+  void _stopFirebaseDeviceWatch() {
+    _firebaseSseReconnectTimer?.cancel();
+    _firebaseSseReconnectTimer = null;
+    _firebaseSseSub?.cancel();
+    _firebaseSseSub = null;
+    try {
+      _firebaseSseClient?.close(force: true);
+    } catch (_) {}
+    _firebaseSseClient = null;
+  }
+
   Future<void> _applyFirebaseUrl(Object? raw) async {
     if (raw is String && raw.trim().isNotEmpty) {
       final normalized = _normalizeFirebaseUrl(raw);
@@ -1114,69 +1519,87 @@ class ConnectionService extends ChangeNotifier {
     final now = DateTime.now();
     if (!force &&
         _lastFirebaseFetch != null &&
-        now.difference(_lastFirebaseFetch!).inSeconds < 8) {
+        now.difference(_lastFirebaseFetch!).inSeconds < 5) {
       return false;
     }
     _lastFirebaseFetch = now;
 
     HttpClient? client;
+    var gotEndpoint = false;
     try {
       final safePc = _safeFirebaseKey(pc.pcId);
       final safeDev = _safeFirebaseKey(devId);
-      final uri = Uri.parse(
-        '$_firebaseDbUrl/allconnect_sync/$safePc/$safeDev.json',
-      );
-
       client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 5));
-      final resp = await req.close().timeout(const Duration(seconds: 5));
-      if (resp.statusCode != 200) {
-        return false;
-      }
 
-      final body = await resp.transform(utf8.decoder).join();
-      final decoded = jsonDecode(body);
-      if (decoded is! JsonMap) {
-        return false;
-      }
-      final packet = decoded['packet'];
-      if (packet is! JsonMap) {
-        return false;
-      }
-
-      final payload = await _security.decryptPayload(
-        aesKeyBytes: keyBytes,
-        packet: packet,
-        aadText: devId,
-      );
-
-      bool gotEndpoint = false;
-      final newIp = (payload['local_ip'] as String?)?.trim() ?? '';
-      final newPort = (payload['port'] as num?)?.toInt() ?? pc.port;
-      final newGlobal = _normalizeWsUrl(
-        (payload['global_ws_url'] as String?) ?? '',
-      );
-
-      if (newIp.isNotEmpty && (newIp != pc.ip || newPort != pc.port)) {
-        _pairedPc = PairedPcInfo(
-          pcId: pc.pcId,
-          pcName: pc.pcName,
-          ip: newIp,
-          port: newPort,
-          fingerprint: pc.fingerprint,
-          sharedKeyB64: pc.sharedKeyB64,
-        );
-        await _security.savePairedPc(_pairedPc!);
-        gotEndpoint = true;
-      }
-
-      if (newGlobal.isNotEmpty) {
-        if (newGlobal != _globalWsUrl) {
-          _globalWsUrl = newGlobal;
-          await _prefsStorage.write(key: 'global_ws_url', value: _globalWsUrl);
+      // 1. Primary Stage 1 multi-user gateway metadata (/devices/<pc_id>.json)
+      try {
+        final devUri = Uri.parse('$_firebaseDbUrl/devices/$safePc.json');
+        final reqGw = await client.getUrl(devUri).timeout(const Duration(seconds: 4));
+        final respGw = await reqGw.close().timeout(const Duration(seconds: 4));
+        if (respGw.statusCode == 200) {
+          final rawGw = await respGw.transform(utf8.decoder).join();
+          final decGw = jsonDecode(rawGw);
+          if (decGw is Map) {
+            gotEndpoint = await _applyDeviceGatewayMetadata(
+                  Map<String, dynamic>.from(decGw),
+                ) ||
+                decGw['local_ips'] != null ||
+                (decGw['global_url'] ?? '').toString().isNotEmpty ||
+                (decGw['boot_unlock_url'] ?? '').toString().isNotEmpty;
+          }
         }
-        gotEndpoint = true;
-      }
+      } catch (_) {}
+
+      // 2. Legacy encrypted sync node fallback
+      try {
+        final uri = Uri.parse(
+          '$_firebaseDbUrl/allconnect_sync/$safePc/$safeDev.json',
+        );
+        final req = await client.getUrl(uri).timeout(const Duration(seconds: 4));
+        final resp = await req.close().timeout(const Duration(seconds: 4));
+        if (resp.statusCode == 200) {
+          final body = await resp.transform(utf8.decoder).join();
+          final decoded = jsonDecode(body);
+          if (decoded is JsonMap && decoded['packet'] is JsonMap) {
+            final payload = await _security.decryptPayload(
+              aesKeyBytes: keyBytes,
+              packet: decoded['packet'] as JsonMap,
+              aadText: devId,
+            );
+            final newIp = (payload['local_ip'] as String?)?.trim() ?? '';
+            final newPort = (payload['port'] as num?)?.toInt() ?? pc.port;
+            final newGlobal = _normalizeWsUrl(
+              (payload['global_ws_url'] as String?) ?? '',
+            );
+            final curPc = _pairedPc ?? pc;
+            if (newIp.isNotEmpty && (newIp != curPc.ip || newPort != curPc.port)) {
+              final mergedIps = <String>[newIp, ...curPc.localIps]
+                  .where((e) => e.trim().isNotEmpty)
+                  .toSet()
+                  .toList();
+              _pairedPc = PairedPcInfo(
+                pcId: curPc.pcId,
+                pcName: curPc.pcName,
+                ip: newIp,
+                localIps: mergedIps,
+                port: newPort,
+                fingerprint: curPc.fingerprint,
+                sharedKeyB64: curPc.sharedKeyB64,
+              );
+              await _security.savePairedPc(_pairedPc!);
+              gotEndpoint = true;
+            }
+            if (newGlobal.isNotEmpty && newGlobal != _globalWsUrl) {
+              _globalWsUrl = newGlobal;
+              await _prefsStorage.write(
+                key: 'global_ws_url',
+                value: _globalWsUrl,
+              );
+              gotEndpoint = true;
+            }
+          }
+        }
+      } catch (_) {}
 
       if (gotEndpoint) {
         await _syncNativeTransferConfig();
@@ -1184,7 +1607,7 @@ class ConnectionService extends ChangeNotifier {
       }
       return gotEndpoint;
     } catch (_) {
-      return false;
+      return gotEndpoint;
     } finally {
       client?.close(force: true);
     }
@@ -1198,13 +1621,16 @@ class ConnectionService extends ChangeNotifier {
     }
     try {
       await _nativeChannel.invokeMethod<bool>('saveTransferConfig', {
-        'localIp': pc.ip,
+        'localIp': _activeLanIp.isNotEmpty ? _activeLanIp : pc.ip,
         'localPort': _transferPort,
         'globalWsUrl': _globalWsUrl,
         'globalHost': _globalHost,
         'globalPort': _globalPort,
         'deviceId': devId,
         'transferKey': _transferKeyB64,
+        'sharedKey': pc.sharedKeyB64,
+        'activeHttpBase': activeHttpBaseUrl,
+        'connectionMode': _connectionMode,
         'pcName': pc.pcName,
       });
     } catch (_) {}
@@ -1272,22 +1698,10 @@ class ConnectionService extends ChangeNotifier {
     }
     if (call.method == 'onScreenFrame') {
       final args = call.arguments;
-      if (args is Map && isOnline && !_sendingScreenFrame) {
-        final jpgB64 = (args['jpg_b64'] as String?) ?? '';
-        final w = (args['w'] as num?)?.toInt() ?? 0;
-        final h = (args['h'] as num?)?.toInt() ?? 0;
-        if (jpgB64.isNotEmpty) {
-          _sendingScreenFrame = true;
-          try {
-            await _sendEncrypted({
-              'action': 'screen_frame',
-              'jpg_b64': jpgB64,
-              'w': w,
-              'h': h,
-            });
-          } finally {
-            _sendingScreenFrame = false;
-          }
+      if (args is Map && isOnline && _appServiceEnabled) {
+        _latestScreenArgs = Map<String, dynamic>.from(args);
+        if (!_screenSendLoopRunning) {
+          unawaited(_flushScreenFrames());
         }
       }
     } else if (call.method == 'onScreenCastStatus') {
@@ -1305,24 +1719,23 @@ class ConnectionService extends ChangeNotifier {
       final args = call.arguments;
       if (args is Map &&
           isOnline &&
-          !_sendingCameraFrame &&
+          _appServiceEnabled &&
           _toggles['phone_camera'] != false) {
-        final b64 = (args['frame_b64'] as String?) ?? '';
-        final w = (args['w'] as num?)?.toInt() ?? 1280;
-        final h = (args['h'] as num?)?.toInt() ?? 720;
-        final orient = (args['sensor_orientation'] as num?)?.toInt() ?? 90;
-        if (b64.isNotEmpty) {
-          _sendingCameraFrame = true;
-          try {
-            await _sendEncrypted({
-              'action': 'vcam_frame',
-              'frame_b64': b64,
-              'w': w,
-              'h': h,
-              'sensor_orientation': orient,
-            });
-          } finally {
-            _sendingCameraFrame = false;
+        final rawBytes = args['frame_bytes'];
+        Uint8List? bytes;
+        if (rawBytes is Uint8List && rawBytes.isNotEmpty) {
+          bytes = rawBytes;
+        } else {
+          final b64 = (args['frame_b64'] as String?) ?? '';
+          if (b64.isNotEmpty) {
+            bytes = base64Decode(b64);
+          }
+        }
+        if (bytes != null && bytes.isNotEmpty) {
+          _latestWebcamBytes = bytes;
+          _latestWebcamOrient = (args['sensor_orientation'] as num?)?.toInt() ?? 90;
+          if (!_webcamSendLoopRunning) {
+            unawaited(_flushWebcamFrames());
           }
         }
       }
@@ -1336,6 +1749,10 @@ class ConnectionService extends ChangeNotifier {
         }
         _phoneCameraTorch = args['torch'] == true;
         _phoneCameraMessage = (args['message'] ?? '').toString();
+        if (!_phoneCameraActive) {
+          _latestWebcamBytes = null;
+          unawaited(_closeWebcamSocket());
+        }
         notifyListeners();
         if (!_phoneCameraActive &&
             _phoneCameraMessage.toLowerCase().contains('permission')) {
@@ -1519,19 +1936,256 @@ class ConnectionService extends ChangeNotifier {
     return null;
   }
 
-  Future<bool> _isLocalReachable(PairedPcInfo pc) async {
-    if (pc.ip.isEmpty) return false;
+  Future<void> _flushScreenFrames() async {
+    if (_screenSendLoopRunning) return;
+    _screenSendLoopRunning = true;
     try {
-      final probe = await Socket.connect(
-        pc.ip,
-        pc.port,
-        timeout: const Duration(milliseconds: 900),
-      );
-      probe.destroy();
-      return true;
-    } catch (_) {
-      return false;
+      while (_latestScreenArgs != null && isOnline && _appServiceEnabled) {
+        final args = _latestScreenArgs!;
+        _latestScreenArgs = null;
+        final jpgB64 = (args['jpg_b64'] as String?) ?? '';
+        final w = (args['w'] as num?)?.toInt() ?? 0;
+        final h = (args['h'] as num?)?.toInt() ?? 0;
+        if (jpgB64.isEmpty) continue;
+        final sw = Stopwatch()..start();
+        await _sendEncrypted({
+          'action': 'screen_frame',
+          'jpg_b64': jpgB64,
+          'w': w,
+          'h': h,
+        });
+        sw.stop();
+        if (_connectionMode == 'global') {
+          if (sw.elapsedMilliseconds > 220) {
+            _screenSlowStreak++;
+            if (_screenSlowStreak == 3) {
+              unawaited(
+                _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+                  'kind': 'screen',
+                  'slow': true,
+                }).catchError((_) => false),
+              );
+            }
+          } else if (sw.elapsedMilliseconds < 95 && _screenSlowStreak > 0) {
+            _screenSlowStreak = 0;
+            unawaited(
+              _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+                'kind': 'screen',
+                'slow': false,
+              }).catchError((_) => false),
+            );
+          }
+        }
+      }
+    } finally {
+      _screenSendLoopRunning = false;
     }
+  }
+
+  Future<WebSocket?> _ensureWebcamBinarySocket(int orient) async {
+    final cur = _webcamSocket;
+    if (cur != null && cur.readyState == WebSocket.open) {
+      if (orient != _webcamStreamOrient) {
+        _webcamStreamOrient = orient;
+        try {
+          cur.add(jsonEncode({'sensor_orientation': orient}));
+        } catch (_) {}
+      }
+      return cur;
+    }
+    if (_connectionMode != 'global' ||
+        _globalWsUrl.isEmpty ||
+        _deviceId == null ||
+        _sharedKeyBytes == null) {
+      return null;
+    }
+    try {
+      final hmacHeaders = await _security.buildHmacHeaders(
+        method: 'GET',
+        pathOnly: '/stream/webcam',
+        deviceId: _deviceId!,
+        sharedKeyBytes: _sharedKeyBytes!,
+      );
+      final q = {
+        'device_id': hmacHeaders['X-AC-Device']!,
+        'ts': hmacHeaders['X-AC-Ts']!,
+        'nonce': hmacHeaders['X-AC-Nonce']!,
+        'sig': hmacHeaders['X-AC-Sig']!,
+        'orient': orient.toString(),
+      };
+      final baseWs = _wsWithPath(_globalWsUrl, '/stream/webcam');
+      final uri = Uri.parse(baseWs).replace(queryParameters: q);
+      final sock = await WebSocket.connect(uri.toString(), headers: hmacHeaders)
+          .timeout(const Duration(seconds: 6));
+      sock.pingInterval = const Duration(seconds: 15);
+      _webcamSocket = sock;
+      _webcamStreamOrient = orient;
+      _webcamInFlight = 0;
+      _webcamSendTimes.clear();
+      _webcamSub?.cancel();
+      _webcamSub = sock.listen(
+        (data) {
+          if (data == 'a') {
+            if (_webcamInFlight > 0) _webcamInFlight--;
+            if (_webcamSendTimes.isNotEmpty) {
+              final sentAt = _webcamSendTimes.removeAt(0);
+              final rttMs = DateTime.now().difference(sentAt).inMilliseconds;
+              if (rttMs > 220) {
+                _webcamSlowStreak++;
+                if (_webcamSlowStreak >= 3) {
+                  unawaited(
+                    _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+                      'kind': 'webcam',
+                      'slow': true,
+                    }).catchError((_) => false),
+                  );
+                }
+              } else if (rttMs < 95 && _webcamSlowStreak > 0) {
+                _webcamSlowStreak = 0;
+                unawaited(
+                  _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+                    'kind': 'webcam',
+                    'slow': false,
+                  }).catchError((_) => false),
+                );
+              }
+            }
+            if (_latestWebcamBytes != null && !_webcamSendLoopRunning) {
+              unawaited(_flushWebcamFrames());
+            }
+          }
+        },
+        onDone: () {
+          unawaited(_closeWebcamSocket());
+        },
+        onError: (_) {
+          unawaited(_closeWebcamSocket());
+        },
+        cancelOnError: true,
+      );
+      return sock;
+    } catch (_) {
+      await _closeWebcamSocket();
+      return null;
+    }
+  }
+
+  Future<void> _closeWebcamSocket() async {
+    final sub = _webcamSub;
+    _webcamSub = null;
+    final s = _webcamSocket;
+    _webcamSocket = null;
+    _webcamStreamOrient = -1;
+    _webcamInFlight = 0;
+    _webcamSendTimes.clear();
+    _webcamSlowStreak = 0;
+    if (sub != null) {
+      try {
+        await sub.cancel();
+      } catch (_) {}
+    }
+    if (s != null) {
+      try {
+        await s.close().timeout(const Duration(milliseconds: 300));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _flushWebcamFrames() async {
+    if (_webcamSendLoopRunning) return;
+    _webcamSendLoopRunning = true;
+    try {
+      while (_latestWebcamBytes != null &&
+          isOnline &&
+          _appServiceEnabled &&
+          _toggles['phone_camera'] != false) {
+        if (_connectionMode == 'global' && _globalWsUrl.isNotEmpty) {
+          if (_webcamInFlight >= 2) {
+            if (_webcamSendTimes.isNotEmpty &&
+                DateTime.now().difference(_webcamSendTimes.first).inMilliseconds >
+                    2500) {
+              await _closeWebcamSocket();
+            } else {
+              break;
+            }
+          }
+          final bytes = _latestWebcamBytes!;
+          final orient = _latestWebcamOrient;
+          _latestWebcamBytes = null;
+          final sock = await _ensureWebcamBinarySocket(orient);
+          if (sock != null && sock.readyState == WebSocket.open) {
+            try {
+              _webcamInFlight++;
+              _webcamSendTimes.add(DateTime.now());
+              sock.add(bytes);
+            } catch (_) {
+              await _closeWebcamSocket();
+            }
+          } else {
+            final sw = Stopwatch()..start();
+            await _sendEncrypted({
+              'action': 'vcam_frame',
+              'frame_b64': base64Encode(bytes),
+              'w': 1280,
+              'h': 720,
+              'sensor_orientation': orient,
+            });
+            sw.stop();
+            _recordLegacyWebcamLatency(sw.elapsedMilliseconds);
+          }
+        } else {
+          final bytes = _latestWebcamBytes!;
+          final orient = _latestWebcamOrient;
+          _latestWebcamBytes = null;
+          final sw = Stopwatch()..start();
+          await _sendEncrypted({
+            'action': 'vcam_frame',
+            'frame_b64': base64Encode(bytes),
+            'w': 1280,
+            'h': 720,
+            'sensor_orientation': orient,
+          });
+          sw.stop();
+          _recordLegacyWebcamLatency(sw.elapsedMilliseconds);
+        }
+      }
+    } finally {
+      _webcamSendLoopRunning = false;
+    }
+  }
+
+  void _recordLegacyWebcamLatency(int elapsedMs) {
+    if (elapsedMs > 180) {
+      _webcamSlowStreak++;
+      if (_webcamSlowStreak == 3) {
+        unawaited(
+          _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+            'kind': 'webcam',
+            'slow': true,
+          }).catchError((_) => false),
+        );
+      }
+    } else if (elapsedMs < 75 && _webcamSlowStreak > 0) {
+      _webcamSlowStreak = 0;
+      unawaited(
+        _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+          'kind': 'webcam',
+          'slow': false,
+        }).catchError((_) => false),
+      );
+    }
+  }
+
+  Future<bool> _isLocalReachable(PairedPcInfo pc) async {
+    final hit = await _raceLocalHealth(
+      pc,
+      timeout: const Duration(milliseconds: 1100),
+    );
+    if (hit != null) {
+      _activeLanIp = hit;
+      return true;
+    }
+    return false;
   }
 
   Future<void> _handleNetworkSwitch() async {
@@ -1545,6 +2199,7 @@ class ConnectionService extends ChangeNotifier {
       return;
     }
     _handlingNetworkSwitch = true;
+    _reconnectAttempts = 0;
 
     try {
       final pc = _pairedPc!;
@@ -1616,9 +2271,12 @@ class ConnectionService extends ChangeNotifier {
       if (!_appServiceEnabled) {
         return;
       }
+      _startFirebaseDeviceWatch();
       unawaited(_syncLastTransferState());
       if (_pairedPc != null && !_manualDisconnect && !isOnline) {
         _reconnectTimer?.cancel();
+        _reconnectAttempts = 0;
+        unawaited(_fetchEndpointsFromFirebase(force: true));
         unawaited(connectToSavedPc());
       } else if (isOnline) {
         unawaited(_handleNetworkSwitch());
@@ -1632,6 +2290,8 @@ class ConnectionService extends ChangeNotifier {
           () => syncPhoneClipboardNow(),
         );
       }
+    } else {
+      _stopFirebaseDeviceWatch();
     }
   }
 
@@ -1772,6 +2432,16 @@ class ConnectionService extends ChangeNotifier {
           (decoded['ip'] ?? decoded['local_ip'] ?? decoded['host'] ?? '')
               .toString()
               .trim();
+      final qrLocalIps = <String>[];
+      if (decoded['local_ips'] is List) {
+        for (final item in decoded['local_ips'] as List) {
+          final s = item.toString().trim();
+          if (s.isNotEmpty && !qrLocalIps.contains(s)) qrLocalIps.add(s);
+        }
+      }
+      if (ip.isNotEmpty && !qrLocalIps.contains(ip)) {
+        qrLocalIps.insert(0, ip);
+      }
       final port = decoded['port'] is num ? (decoded['port'] as num).toInt() : 8765;
       final token =
           (decoded['token'] ?? decoded['pairing_token'] ?? decoded['secret'] ?? '')
@@ -1804,6 +2474,9 @@ class ConnectionService extends ChangeNotifier {
           value: _firebaseDbUrl,
         );
       }
+      _bootMode = false;
+      _bootUnlockUrl = '';
+      await _prefsStorage.delete(key: 'boot_unlock_url');
 
       _deviceId ??= await _security.getOrCreateDeviceId();
       final myKeyPair = await _security.generatePairingKeyPair();
@@ -1818,16 +2491,18 @@ class ConnectionService extends ChangeNotifier {
         pcId: pcId,
         pcName: pcName,
         ip: ip,
+        localIps: qrLocalIps,
         port: port,
         fingerprint: fingerprint,
         sharedKeyB64: base64Encode(sharedKey),
       );
+      _activeLanIp = ip;
       _pendingSharedKey = sharedKey;
 
       unawaited(_startKeepAliveService('Pairing with $pcName...'));
 
       bool opened = await _openSocketUri(
-        Uri.parse('ws://$ip:$port'),
+        Uri.parse('ws://$ip:$port/ws'),
         'Pairing with laptop (Local Wi-Fi)...',
         timeout: const Duration(seconds: 5),
       );
@@ -1835,7 +2510,7 @@ class ConnectionService extends ChangeNotifier {
 
       if (!opened && _globalWsUrl.isNotEmpty) {
         opened = await _openSocketUri(
-          Uri.parse(_globalWsUrl),
+          Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
           'Pairing via Global Cloud...',
           timeout: const Duration(seconds: 6),
         );
@@ -1891,6 +2566,7 @@ class ConnectionService extends ChangeNotifier {
 
     if (userInitiated) {
       _manualDisconnect = false;
+      _reconnectAttempts = 0;
     }
 
     if (_manualDisconnect || _isConnecting || isOnline) {
@@ -1907,20 +2583,26 @@ class ConnectionService extends ChangeNotifier {
 
       unawaited(_startKeepAliveService('Connecting to ${pc.pcName}...'));
 
-      final oldIp = pc.ip;
       final oldGlobal = _globalWsUrl;
-      bool opened = await _openSocketUri(
-        Uri.parse('ws://${pc.ip}:${pc.port}'),
-        'Connecting to ${pc.pcName}...',
-        timeout: const Duration(milliseconds: 2500),
-      );
+      bool opened = false;
       String attemptedMode = 'local';
+
+      final winningLanIp = await _raceLocalHealth(pc);
+      if (winningLanIp != null) {
+        _activeLanIp = winningLanIp;
+        opened = await _openSocketUri(
+          Uri.parse('ws://$winningLanIp:${pc.port}/ws'),
+          'Connecting via Local LAN...',
+          timeout: const Duration(milliseconds: 2200),
+        );
+        attemptedMode = 'local';
+      }
 
       if (!opened && _globalWsUrl.isNotEmpty) {
         opened = await _openSocketUri(
-          Uri.parse(_globalWsUrl),
+          Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
           'Connecting via Global Cloud...',
-          timeout: const Duration(seconds: 5),
+          timeout: const Duration(milliseconds: 3500),
         );
         attemptedMode = 'global';
       }
@@ -1930,14 +2612,16 @@ class ConnectionService extends ChangeNotifier {
         _statusMessage = 'Syncing latest cloud address...';
         notifyListeners();
 
-        final fetched = await _fetchEndpointsFromFirebase(force: userInitiated);
+        final fetched = await _fetchEndpointsFromFirebase(force: true);
         if (fetched && _pairedPc != null) {
           pc = _pairedPc!;
-          if (pc.ip.isNotEmpty && pc.ip != oldIp) {
+          final newLanIp = await _raceLocalHealth(pc);
+          if (newLanIp != null) {
+            _activeLanIp = newLanIp;
             opened = await _openSocketUri(
-              Uri.parse('ws://${pc.ip}:${pc.port}'),
-              'Connecting to ${pc.pcName}...',
-              timeout: const Duration(milliseconds: 2500),
+              Uri.parse('ws://$newLanIp:${pc.port}/ws'),
+              'Connecting via Local LAN...',
+              timeout: const Duration(milliseconds: 2200),
             );
             attemptedMode = 'local';
           }
@@ -1945,9 +2629,9 @@ class ConnectionService extends ChangeNotifier {
               _globalWsUrl.isNotEmpty &&
               _globalWsUrl != oldGlobal) {
             opened = await _openSocketUri(
-              Uri.parse(_globalWsUrl),
+              Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
               'Connecting via Global Cloud...',
-              timeout: const Duration(seconds: 6),
+              timeout: const Duration(seconds: 5),
             );
             attemptedMode = 'global';
           }
@@ -2002,6 +2686,7 @@ class ConnectionService extends ChangeNotifier {
           !isOnline ||
           _connectionMode != 'global' ||
           _transferState.active ||
+          _vlcCinemaActive ||
           _isConnecting) {
         return;
       }
@@ -2025,10 +2710,17 @@ class ConnectionService extends ChangeNotifier {
     _reconnectTimer?.cancel();
     unawaited(
       _updateKeepAliveNotification(
-        'Reconnecting to ${_pairedPc!.pcName}...',
+        _bootMode
+            ? '${_pairedPc!.pcName} at Login Screen'
+            : 'Reconnecting to ${_pairedPc!.pcName}...',
       ),
     );
-    _reconnectTimer = Timer(const Duration(seconds: 2), () {
+    const backoffSeconds = [1, 2, 4, 8, 10];
+    final delaySec = backoffSeconds[_reconnectAttempts.clamp(0, backoffSeconds.length - 1)];
+    if (_reconnectAttempts < backoffSeconds.length - 1) {
+      _reconnectAttempts++;
+    }
+    _reconnectTimer = Timer(Duration(seconds: delaySec), () {
       if (_appServiceEnabled &&
           !_manualDisconnect &&
           !isOnline &&
@@ -2276,6 +2968,99 @@ class ConnectionService extends ChangeNotifier {
     return true;
   }
 
+  Future<void> _closeMirrorSocket() async {
+    await _mirrorSub?.cancel();
+    _mirrorSub = null;
+    final sock = _mirrorSocket;
+    _mirrorSocket = null;
+    if (sock != null) {
+      try {
+        await sock.close().timeout(const Duration(milliseconds: 300));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _startBinaryMirrorStream() async {
+    await _closeMirrorSocket();
+    final key = _sharedKeyBytes;
+    final devId = _deviceId;
+    if (_globalWsUrl.isEmpty || key == null || devId == null) return;
+    try {
+      final hmacHeaders = await _security.buildHmacHeaders(
+        method: 'GET',
+        pathOnly: '/stream/mirror',
+        deviceId: devId,
+        sharedKeyBytes: key,
+      );
+      final q = {
+        'device_id': hmacHeaders['X-AC-Device']!,
+        'ts': hmacHeaders['X-AC-Ts']!,
+        'nonce': hmacHeaders['X-AC-Nonce']!,
+        'sig': hmacHeaders['X-AC-Sig']!,
+      };
+      final uri =
+          Uri.parse(_wsWithPath(_globalWsUrl, '/stream/mirror')).replace(
+        queryParameters: q,
+      );
+      final sock =
+          await WebSocket.connect(uri.toString(), headers: hmacHeaders)
+              .timeout(const Duration(seconds: 7));
+      sock.pingInterval = const Duration(seconds: 15);
+      _mirrorSocket = sock;
+      _pcScreenActive = true;
+      _pcScreenStatusMessage = 'Live (Cloud Binary)';
+      notifyListeners();
+
+      _mirrorSub = sock.listen(
+        (data) {
+          if (data is String) {
+            try {
+              final decoded = jsonDecode(data);
+              if (decoded is Map && decoded['type'] == 'mirror_meta') {
+                final w = (decoded['w'] as num?)?.toInt() ?? 0;
+                final h = (decoded['h'] as num?)?.toInt() ?? 0;
+                if (w > 0 && h > 0) {
+                  _pcScreenWidth = w;
+                  _pcScreenHeight = h;
+                  notifyListeners();
+                }
+              }
+            } catch (_) {}
+          } else if (data is List<int> && data.isNotEmpty) {
+            final wasActive = _pcScreenActive;
+            _pcScreenActive = true;
+            pcScreenFrameNotifier.value =
+                data is Uint8List ? data : Uint8List.fromList(data);
+            try {
+              _mirrorSocket?.add('a');
+            } catch (_) {}
+            if (!wasActive) {
+              notifyListeners();
+            }
+          }
+        },
+        onError: (_) {
+          _pcScreenActive = false;
+          _pcScreenStatusMessage = 'Mirror stream interrupted';
+          notifyListeners();
+        },
+        onDone: () {
+          if (_mirrorSocket != null) {
+            _pcScreenActive = false;
+            notifyListeners();
+          }
+        },
+      );
+    } catch (_) {
+      _pcScreenStatusMessage = 'Mirror connection failed — retrying via WS';
+      await _sendEncrypted({
+        'action': 'pc_screen_start',
+        'max_width': 1024,
+        'quality': 52,
+      });
+    }
+  }
+
   Future<void> startPcScreenStream({
     int maxWidth = 1280,
     int quality = 60,
@@ -2296,6 +3081,13 @@ class ConnectionService extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    if (_connectionMode == 'global' && _globalWsUrl.isNotEmpty) {
+      _pcScreenStatusMessage = 'Starting Cloud 5G mirror stream...';
+      notifyListeners();
+      await _startBinaryMirrorStream();
+      return;
+    }
+    await _closeMirrorSocket();
     _pcScreenStatusMessage = 'Starting PC screen stream...';
     notifyListeners();
     await _sendEncrypted({
@@ -2309,6 +3101,7 @@ class ConnectionService extends ChangeNotifier {
     _pcScreenActive = false;
     pcScreenFrameNotifier.value = null;
     notifyListeners();
+    await _closeMirrorSocket();
     if (isOnline) {
       await _sendEncrypted({'action': 'pc_screen_stop'});
     }
@@ -2322,14 +3115,99 @@ class ConnectionService extends ChangeNotifier {
     });
   }
 
+  Future<(int, JsonMap?)> _signedHttpJson({
+    required String baseUrl,
+    required String method,
+    required String pathOnly,
+    Map<String, String>? query,
+    JsonMap? body,
+    Duration timeout = const Duration(seconds: 7),
+  }) async {
+    final key = _sharedKeyBytes;
+    final devId = _deviceId;
+    if (baseUrl.isEmpty || key == null || devId == null || devId.isEmpty) {
+      return (0, null);
+    }
+    final cleanBase = _normalizeHttpBaseUrl(baseUrl);
+    final cleanPath = pathOnly.startsWith('/') ? pathOnly : '/$pathOnly';
+    HttpClient? client;
+    try {
+      final hmacHdrs = await _security.buildHmacHeaders(
+        method: method,
+        pathOnly: cleanPath,
+        deviceId: devId,
+        sharedKeyBytes: key,
+      );
+      var uri = Uri.parse('$cleanBase$cleanPath');
+      if (query != null && query.isNotEmpty) {
+        uri = uri.replace(queryParameters: query);
+      }
+      client = HttpClient()..connectionTimeout = timeout;
+      final req = await client.openUrl(method.toUpperCase(), uri).timeout(timeout);
+      hmacHdrs.forEach(req.headers.set);
+      if (body != null) {
+        final rawBody = utf8.encode(jsonEncode(body));
+        req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+        req.contentLength = rawBody.length;
+        req.add(rawBody);
+      }
+      final resp = await req.close().timeout(timeout);
+      final rawText =
+          await resp.transform(utf8.decoder).join().timeout(timeout);
+      JsonMap? decodedMap;
+      if (rawText.trim().isNotEmpty) {
+        try {
+          final parsed = jsonDecode(rawText);
+          if (parsed is Map) decodedMap = Map<String, dynamic>.from(parsed);
+        } catch (_) {}
+      }
+      return (resp.statusCode, decodedMap);
+    } catch (_) {
+      return (0, null);
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
   Future<List<JsonMap>> fetchPcRoots() async {
     if (!isOnline || !_appServiceEnabled) return const [];
+    final base = activeHttpBaseUrl;
+    if (_connectionMode == 'global' && base.isNotEmpty) {
+      final (st, data) = await _signedHttpJson(
+        baseUrl: base,
+        method: 'GET',
+        pathOnly: '/files/roots',
+      );
+      if (st == 200 && data != null && data['ok'] == true) {
+        final raw = data['roots'];
+        if (raw is List) {
+          return raw
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+        }
+      }
+    }
+
     final completer = Completer<List<JsonMap>>();
     _pcFsRootsCompleter = completer;
     await _sendEncrypted({'action': 'pc_fs_roots'});
     try {
       return await completer.future.timeout(const Duration(seconds: 8));
     } catch (_) {
+      if (base.isNotEmpty) {
+        final (st, data) = await _signedHttpJson(
+          baseUrl: base,
+          method: 'GET',
+          pathOnly: '/files/roots',
+        );
+        if (st == 200 && data != null && data['roots'] is List) {
+          return (data['roots'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+        }
+      }
       return const [];
     } finally {
       if (identical(_pcFsRootsCompleter, completer)) {
@@ -2342,6 +3220,19 @@ class ConnectionService extends ChangeNotifier {
     if (!isOnline || !_appServiceEnabled) {
       return {'ok': false, 'message': 'Laptop is offline'};
     }
+    final base = activeHttpBaseUrl;
+    if (_connectionMode == 'global' && base.isNotEmpty) {
+      final (st, data) = await _signedHttpJson(
+        baseUrl: base,
+        method: 'GET',
+        pathOnly: '/files/list',
+        query: path.isNotEmpty ? {'path': path} : null,
+      );
+      if (data != null && (st == 200 || data['ok'] == true)) {
+        return data;
+      }
+    }
+
     final reqId = 'pcfs-${DateTime.now().microsecondsSinceEpoch}';
     final completer = Completer<JsonMap>();
     _pcFsListCompleters[reqId] = completer;
@@ -2353,6 +3244,15 @@ class ConnectionService extends ChangeNotifier {
     try {
       return await completer.future.timeout(const Duration(seconds: 10));
     } catch (_) {
+      if (base.isNotEmpty) {
+        final (st, data) = await _signedHttpJson(
+          baseUrl: base,
+          method: 'GET',
+          pathOnly: '/files/list',
+          query: path.isNotEmpty ? {'path': path} : null,
+        );
+        if (data != null && st == 200) return data;
+      }
       return {'ok': false, 'message': 'Request timed out'};
     } finally {
       _pcFsListCompleters.remove(reqId);
@@ -2392,10 +3292,96 @@ class ConnectionService extends ChangeNotifier {
       return;
     }
     await _syncNativeTransferConfig();
+    final base = activeHttpBaseUrl;
+    if (_connectionMode == 'global' &&
+        base.isNotEmpty &&
+        _deviceId != null &&
+        _pairedPc != null) {
+      try {
+        final started = await _nativeChannel.invokeMethod<bool>(
+          'downloadFilesHttp',
+          {
+            'paths': paths,
+            'baseUrl': base,
+            'deviceId': _deviceId,
+            'sharedKey': _pairedPc!.sharedKeyB64,
+            'pcName': _pairedPc!.pcName,
+          },
+        );
+        if (started == true) return;
+      } catch (_) {}
+    }
     await _sendEncrypted({
       'action': 'pc_fs_download',
       'paths': paths,
     });
+  }
+
+  Future<({String streamUrl, List<Map<String, String>> subtitles})>
+      resolveSignedCinemaMedia({bool forceRefresh = false}) async {
+    final fallbackUrl = activeVlcCinemaStreamUrl;
+    final fallbackSubs = List<Map<String, String>>.from(_vlcCinemaSubtitles);
+    final base = activeHttpBaseUrl;
+    final mediaId = _vlcCinemaMediaId;
+
+    if (!isOnline ||
+        base.isEmpty ||
+        mediaId.isEmpty ||
+        _sharedKeyBytes == null ||
+        _deviceId == null) {
+      return (streamUrl: fallbackUrl, subtitles: fallbackSubs);
+    }
+
+    String tok = '';
+    final exp = _scopedCinemaExpiresAt;
+    if (!forceRefresh &&
+        _scopedCinemaToken.isNotEmpty &&
+        _scopedCinemaMediaId == mediaId &&
+        _scopedCinemaBaseUrl == base &&
+        exp != null &&
+        exp.isAfter(DateTime.now().add(const Duration(seconds: 90)))) {
+      tok = _scopedCinemaToken;
+    } else {
+      final (st, data) = await _signedHttpJson(
+        baseUrl: base,
+        method: 'POST',
+        pathOnly: '/auth/token',
+        body: {
+          'scope': 'cinema',
+          'target': mediaId,
+          'ttl': 14400,
+        },
+        timeout: const Duration(seconds: 6),
+      );
+      if (st == 200 && data != null && data['ok'] == true) {
+        final minted = (data['token'] ?? '').toString().trim();
+        final ttl = (data['expires_in'] as num?)?.toInt() ?? 14400;
+        if (minted.isNotEmpty) {
+          tok = minted;
+          _scopedCinemaToken = minted;
+          _scopedCinemaMediaId = mediaId;
+          _scopedCinemaBaseUrl = base;
+          _scopedCinemaExpiresAt = DateTime.now().add(Duration(seconds: ttl));
+        }
+      }
+    }
+
+    if (tok.isEmpty) {
+      return (streamUrl: fallbackUrl, subtitles: fallbackSubs);
+    }
+
+    final cleanBase = _normalizeHttpBaseUrl(base);
+    final qTok = Uri.encodeQueryComponent(tok);
+    final streamUrl = '$cleanBase/cinema/stream/$mediaId?token=$qTok';
+    final signedSubs = <Map<String, String>>[];
+    for (var i = 0; i < _vlcCinemaSubtitles.length; i++) {
+      final orig = _vlcCinemaSubtitles[i];
+      signedSubs.add({
+        'name': orig['name'] ?? 'Subtitle ${i + 1}',
+        'url': '$cleanBase/cinema/sub/$i?token=$qTok',
+      });
+    }
+    return (streamUrl: streamUrl, subtitles: signedSubs);
   }
 
   Future<void> runMacro(
@@ -2618,107 +3604,307 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
+  void _startBootUnlockReconnectPoll() {
+    _bootPollTimer?.cancel();
+    var ticks = 0;
+    _bootPollTimer = Timer.periodic(const Duration(milliseconds: 1600), (timer) {
+      ticks++;
+      if (!_appServiceEnabled || isOnline || _manualDisconnect || ticks > 12) {
+        timer.cancel();
+        if (identical(_bootPollTimer, timer)) _bootPollTimer = null;
+        return;
+      }
+      _reconnectAttempts = 0;
+      unawaited(connectToSavedPc());
+    });
+  }
+
   Future<(bool, String)> unlockPcWithBiometrics() async {
     final pc = _pairedPc;
     final devId = _deviceId;
-    if (pc == null || pc.ip.trim().isEmpty || devId == null || devId.isEmpty) {
-      return (false, 'Pair with your PC on Local Wi-Fi first');
+    final keyBytes = _sharedKeyBytes;
+    if (pc == null || devId == null || devId.isEmpty || keyBytes == null) {
+      return (false, 'Pair with your PC first');
     }
 
-    Socket? sock;
-    try {
-      sock = await Socket.connect(
-        pc.ip.trim(),
-        8769,
-        timeout: const Duration(seconds: 4),
-      );
+    if (!isOnline && _firebaseDbUrl.isNotEmpty) {
+      await _fetchEndpointsFromFirebase(force: true);
+    }
 
-      final lineIter = StreamIterator<String>(
-        utf8.decoder.bind(sock).transform(const LineSplitter()),
-      );
-
-      sock.write('${jsonEncode({'type': 'unlock_hello', 'device_id': devId})}\n');
-      await sock.flush();
-
-      if (!await lineIter.moveNext().timeout(const Duration(seconds: 5))) {
-        return (false, 'Unlock service closed connection');
+    final lanIps = _candidateLanIps(_pairedPc ?? pc);
+    final candidateBases = <String>[];
+    void addBase(String b) {
+      final norm = _normalizeHttpBaseUrl(b);
+      if (norm.isNotEmpty && !candidateBases.contains(norm)) {
+        candidateBases.add(norm);
       }
-      final helloResp = jsonDecode(lineIter.current);
-      if (helloResp is! Map) {
-        return (false, 'Invalid unlock response from PC');
+    }
+
+    if (isOnline && _connectionMode == 'local') {
+      for (final ip in lanIps) {
+        addBase('http://$ip:${pc.port}');
       }
-      if (helloResp['type'] != 'challenge') {
-        final errMsg =
-            (helloResp['error'] ?? 'Could not get unlock challenge').toString();
+      for (final ip in lanIps) {
+        addBase('http://$ip:8769');
+      }
+      addBase(_httpsBaseFromWsUrl(_globalWsUrl));
+    } else if (isOnline && _connectionMode == 'global') {
+      addBase(_httpsBaseFromWsUrl(_globalWsUrl));
+      if (_bootUnlockUrl.isNotEmpty) addBase(_bootUnlockUrl);
+    } else {
+      final winningLanIp = await _raceUnlockLanHealth(
+        lanIps,
+        timeout: const Duration(milliseconds: 900),
+      );
+      if (winningLanIp != null) {
+        addBase('http://$winningLanIp:8769');
+      }
+      if (_bootUnlockUrl.isNotEmpty) {
+        addBase(_bootUnlockUrl);
+      }
+      if (winningLanIp != null) {
+        addBase('http://$winningLanIp:${pc.port}');
+      }
+      addBase(_httpsBaseFromWsUrl(_globalWsUrl));
+    }
+
+    final hasEcdsaKey = await _nativeChannel
+        .invokeMethod<bool>('hasBiometricUnlockKey')
+        .catchError((_) => false);
+
+    String lastError = 'Unlock service unreachable';
+    bool anyCandidateResponded = false;
+
+    for (final base in candidateBases) {
+      final isLocalUrl = base.startsWith('http://');
+      final probeTimeout =
+          isLocalUrl ? const Duration(seconds: 2) : const Duration(seconds: 6);
+
+      bool candidateResponded = false;
+      bool allowHmacFallback = hasEcdsaKey != true;
+      JsonMap? helloData;
+      if (hasEcdsaKey == true) {
+        final (stHello, dataHello) = await _signedHttpJson(
+          baseUrl: base,
+          method: 'POST',
+          pathOnly: '/unlock',
+          body: {'mode': 'ecdsa_hello', 'device_id': devId},
+          timeout: probeTimeout,
+        );
+        if (stHello == 0) {
+          continue;
+        }
+        candidateResponded = true;
+        anyCandidateResponded = true;
+        if (stHello == 200 &&
+            dataHello != null &&
+            dataHello['ok'] == true &&
+            (dataHello['nonce_b64'] ?? '').toString().isNotEmpty) {
+          helloData = dataHello;
+        } else {
+          final errStr = (dataHello?['error'] ?? '').toString();
+          final errLower = errStr.toLowerCase();
+          if (stHello == 403 && errLower.contains('disabled')) {
+            return (false, errStr);
+          }
+          if (stHello == 429) {
+            return (false, errStr.isNotEmpty ? errStr : 'Rate limited. Try shortly.');
+          }
+          if (stHello == 401 || stHello == 503 || stHello >= 500) {
+            lastError =
+                errStr.isNotEmpty ? errStr : 'Unlock service error (HTTP $stHello)';
+            continue;
+          }
+          if (stHello == 403 ||
+              errLower.contains('not enrolled') ||
+              errLower.contains('unknown unlock') ||
+              errLower.contains('enroll')) {
+            allowHmacFallback = true;
+          } else {
+            lastError =
+                errStr.isNotEmpty ? errStr : 'Unlock challenge rejected (HTTP $stHello)';
+            continue;
+          }
+        }
+      }
+
+      if (helloData != null) {
+        final nonceB64 = (helloData['nonce_b64'] ?? '').toString();
+        final pcId = (helloData['pc_id'] ?? '').toString();
+        final ts = (helloData['ts'] as num?)?.toInt() ?? 0;
+        final chId = (helloData['challenge_id'] ?? '').toString();
+        final nonceBytes = base64Decode(nonceB64);
+        final metaBytes = utf8.encode('$pcId$devId$ts');
+        final challengeBytes = Uint8List(nonceBytes.length + metaBytes.length)
+          ..setRange(0, nonceBytes.length, nonceBytes)
+          ..setRange(nonceBytes.length, nonceBytes.length + metaBytes.length, metaBytes);
+
+        final signRes = await _nativeChannel.invokeMethod<dynamic>(
+          'signUnlockChallenge',
+          {'challenge': challengeBytes, 'pc_name': pc.pcName},
+        );
+        if (signRes is! Map || signRes['ok'] != true) {
+          final errMsg =
+              (signRes is Map ? signRes['error']?.toString() : null) ??
+                  'Fingerprint authentication cancelled';
+          await _checkUnlockNotEnrolledError(errMsg);
+          return (false, errMsg);
+        }
+        final sigB64 = (signRes['signature_b64'] ?? '').toString();
+        final (stProof, dataProof) = await _signedHttpJson(
+          baseUrl: base,
+          method: 'POST',
+          pathOnly: '/unlock',
+          body: {
+            'mode': 'ecdsa_proof',
+            'challenge_id': chId,
+            'signature_b64': sigB64,
+            'device_id': devId,
+          },
+          timeout: const Duration(seconds: 9),
+        );
+        if (stProof == 200 && dataProof?['ok'] == true) {
+          await _onUnlockSucceeded(pc.pcName, wasOffline: !isOnline);
+          return (true, 'Unlock signal sent to ${pc.pcName}!');
+        }
+        final errMsg = (dataProof?['error'] ?? 'Unlock rejected').toString();
         await _checkUnlockNotEnrolledError(errMsg);
         return (false, errMsg);
       }
 
-      final nonceB64 = (helloResp['nonce_b64'] ?? '').toString();
-      final pcId = (helloResp['pc_id'] ?? '').toString();
-      final ts = (helloResp['ts'] as num?)?.toInt() ?? 0;
-      if (nonceB64.isEmpty || pcId.isEmpty || ts == 0) {
-        return (false, 'Malformed challenge from PC');
+      if (!allowHmacFallback) {
+        continue;
       }
 
-      final nonceBytes = base64Decode(nonceB64);
-      final metaBytes = utf8.encode('$pcId$devId$ts');
-      final challengeBytes = Uint8List(nonceBytes.length + metaBytes.length)
-        ..setRange(0, nonceBytes.length, nonceBytes)
-        ..setRange(nonceBytes.length, nonceBytes.length + metaBytes.length, metaBytes);
-
-      final signRes = await _nativeChannel.invokeMethod<dynamic>(
-        'signUnlockChallenge',
-        {'challenge': challengeBytes, 'pc_name': pc.pcName},
+      final healthOk = await _probeHttpHealthUrl(
+        '$base/health',
+        timeout: probeTimeout,
       );
-      if (signRes is! Map || signRes['ok'] != true) {
+      if (!healthOk) {
+        continue;
+      }
+      if (!candidateResponded) {
+        candidateResponded = true;
+        anyCandidateResponded = true;
+      }
+
+      final promptRes = await _nativeChannel.invokeMethod<dynamic>(
+        'verifyBiometricPrompt',
+        {
+          'pc_name': pc.pcName,
+          'subtitle': !isOnline && bootUnlockReady
+              ? 'Verify fingerprint to Boot Unlock Windows'
+              : 'Verify fingerprint to unlock ${pc.pcName}',
+        },
+      );
+      if (promptRes is! Map || promptRes['ok'] != true) {
         final errMsg =
-            (signRes is Map ? signRes['error']?.toString() : null) ??
+            (promptRes is Map ? promptRes['error']?.toString() : null) ??
                 'Fingerprint authentication cancelled';
-        await _checkUnlockNotEnrolledError(errMsg);
         return (false, errMsg);
       }
 
-      final sigB64 = (signRes['signature_b64'] ?? '').toString();
-      sock.write('${jsonEncode({'type': 'unlock_proof', 'signature_b64': sigB64})}\n');
-      await sock.flush();
-
-      if (!await lineIter.moveNext().timeout(const Duration(seconds: 8))) {
-        return (false, 'Timed out verifying unlock proof');
-      }
-      final finalResp = jsonDecode(lineIter.current);
-      if (finalResp is Map && finalResp['ok'] == true) {
-        var changed = false;
-        if (!_unlockEnrolled) {
-          _unlockEnrolled = true;
-          await _prefsStorage.write(
-            key: 'biometric_unlock_enrolled',
-            value: 'true',
-          );
-          changed = true;
-        }
-        if (_pcLocked) {
-          _pcLocked = false;
-          changed = true;
-        }
-        if (changed) {
-          notifyListeners();
-        }
-        _emitFeedback('Unlocked ${pc.pcName}!');
+      final (stUnlock, dataUnlock) = await _signedHttpJson(
+        baseUrl: base,
+        method: 'POST',
+        pathOnly: '/unlock',
+        body: {'mode': 'hmac_unlock', 'device_id': devId},
+        timeout: const Duration(seconds: 9),
+      );
+      if (stUnlock == 200 && dataUnlock?['ok'] == true) {
+        await _onUnlockSucceeded(pc.pcName, wasOffline: !isOnline);
         return (true, 'Unlock signal sent to ${pc.pcName}!');
       }
-      final errMsg = (finalResp is Map ? finalResp['error']?.toString() : null) ??
-          'Unlock rejected by PC';
-      await _checkUnlockNotEnrolledError(errMsg);
-      return (false, errMsg);
-    } on TimeoutException {
-      return (false, 'Unlock Service (8769) unreachable on Local Wi-Fi');
-    } catch (e) {
-      return (false, 'Unlock connection failed: $e');
-    } finally {
+      lastError =
+          (dataUnlock?['error'] ?? 'Unlock rejected (HTTP $stUnlock)').toString();
+      return (false, lastError);
+    }
+
+    if (lanIps.isNotEmpty && !anyCandidateResponded) {
+      Socket? sock;
       try {
-        sock?.destroy();
-      } catch (_) {}
+        sock = await Socket.connect(
+          lanIps.first,
+          8769,
+          timeout: const Duration(seconds: 2),
+        );
+        final lineIter = StreamIterator<String>(
+          utf8.decoder.bind(sock).transform(const LineSplitter()),
+        );
+        sock.write('${jsonEncode({'type': 'unlock_hello', 'device_id': devId})}\n');
+        await sock.flush();
+        if (await lineIter.moveNext().timeout(const Duration(seconds: 4))) {
+          final helloResp = jsonDecode(lineIter.current);
+          if (helloResp is Map && helloResp['type'] == 'challenge') {
+            final nonceB64 = (helloResp['nonce_b64'] ?? '').toString();
+            final pcId = (helloResp['pc_id'] ?? '').toString();
+            final ts = (helloResp['ts'] as num?)?.toInt() ?? 0;
+            final nonceBytes = base64Decode(nonceB64);
+            final metaBytes = utf8.encode('$pcId$devId$ts');
+            final challengeBytes =
+                Uint8List(nonceBytes.length + metaBytes.length)
+                  ..setRange(0, nonceBytes.length, nonceBytes)
+                  ..setRange(
+                    nonceBytes.length,
+                    nonceBytes.length + metaBytes.length,
+                    metaBytes,
+                  );
+            final signRes = await _nativeChannel.invokeMethod<dynamic>(
+              'signUnlockChallenge',
+              {'challenge': challengeBytes, 'pc_name': pc.pcName},
+            );
+            if (signRes is Map && signRes['ok'] == true) {
+              final sigB64 = (signRes['signature_b64'] ?? '').toString();
+              sock.write('${jsonEncode({'type': 'unlock_proof', 'signature_b64': sigB64})}\n');
+              await sock.flush();
+              if (await lineIter.moveNext().timeout(const Duration(seconds: 7))) {
+                final fin = jsonDecode(lineIter.current);
+                if (fin is Map && fin['ok'] == true) {
+                  await _onUnlockSucceeded(pc.pcName, wasOffline: !isOnline);
+                  return (true, 'Unlock signal sent to ${pc.pcName}!');
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {
+      } finally {
+        try {
+          sock?.destroy();
+        } catch (_) {}
+      }
+    }
+
+    return (false, lastError);
+  }
+
+  Future<void> _onUnlockSucceeded(
+    String pcName, {
+    required bool wasOffline,
+  }) async {
+    var changed = false;
+    if (!_unlockEnrolled) {
+      _unlockEnrolled = true;
+      await _prefsStorage.write(
+        key: 'biometric_unlock_enrolled',
+        value: 'true',
+      );
+      changed = true;
+    }
+    if (_pcLocked) {
+      _pcLocked = false;
+      changed = true;
+    }
+    if (_bootMode) {
+      _bootMode = false;
+      changed = true;
+    }
+    if (changed) {
+      notifyListeners();
+    }
+    _emitFeedback('Unlocked $pcName!');
+    if (wasOffline) {
+      _startBootUnlockReconnectPoll();
     }
   }
 
@@ -2745,16 +3931,24 @@ class ConnectionService extends ChangeNotifier {
     _manualDisconnect = true;
     _reconnectTimer?.cancel();
     _localProbeTimer?.cancel();
+    _bootPollTimer?.cancel();
+    _stopFirebaseDeviceWatch();
     _closeSocketOnly(notify: false);
     await _stopKeepAliveService();
     await _security.clearPairedPc();
     await _prefsStorage.delete(key: 'global_ws_url');
+    await _prefsStorage.delete(key: 'boot_unlock_url');
     await _prefsStorage.delete(key: 'firebase_db_url');
     try {
       await _nativeChannel.invokeMethod<bool>('clearTransferConfig');
     } catch (_) {}
     _pairedPc = null;
     _sharedKeyBytes = null;
+    _activeLanIp = '';
+    _bootUnlockUrl = '';
+    _bootMode = false;
+    _scopedCinemaToken = '';
+    _scopedCinemaMediaId = '';
     _toggles = {};
     _laptopWallpaperBytes = null;
     _laptopBatteryPercent = null;
@@ -2778,6 +3972,7 @@ class ConnectionService extends ChangeNotifier {
     _manualDisconnect = true;
     _reconnectTimer?.cancel();
     _localProbeTimer?.cancel();
+    _bootPollTimer?.cancel();
     _statusMessage = 'Disconnected';
     _closeSocketOnly(notify: notify);
     unawaited(_stopKeepAliveService());
@@ -2794,6 +3989,10 @@ class ConnectionService extends ChangeNotifier {
     _subscription = null;
     _channel?.sink.close();
     _channel = null;
+    unawaited(_closeMirrorSocket());
+    unawaited(_closeWebcamSocket());
+    _latestScreenArgs = null;
+    _latestWebcamBytes = null;
     _finishHandshake(false);
     _status = ConnectionStatus.offline;
     _pcScreenActive = false;
@@ -2803,7 +4002,9 @@ class ConnectionService extends ChangeNotifier {
     _vlcCinemaActive = false;
     _vlcCinemaState = 'stopped';
     _vlcCinemaTitle = '';
+    _vlcCinemaMediaId = '';
     _vlcCinemaStreamUrl = '';
+    _vlcCinemaCloudStreamUrl = '';
     _vlcCinemaSubtitles = const [];
     _vlcCinemaTimeSec = 0.0;
     _vlcCinemaDurationSec = 0.0;
@@ -2948,17 +4149,23 @@ class ConnectionService extends ChangeNotifier {
       _clearPending();
       _applyToggles(welcome['toggles']);
       _applyLaptopBattery(welcome['laptop_battery']);
+      if (welcome.containsKey('pc_locked')) {
+        _pcLocked = welcome['pc_locked'] == true;
+      }
       unawaited(_applyPcBluetoothFromHandshake(welcome));
       _connectionMode = (welcome['mode'] as String?) ?? _connectionMode;
       await _applyTransferHandshake(welcome);
       _status = ConnectionStatus.online;
+      _reconnectAttempts = 0;
+      _bootMode = false;
       _lastServerActivity = DateTime.now();
       _lastSentPhoneWallpaperSig = '';
       final modeLabel =
-          _connectionMode == 'global' ? 'Global Cloud' : 'Local Wi-Fi';
+          _connectionMode == 'global' ? 'Cloud • Encrypted' : 'LAN • Encrypted';
       _statusMessage = '${_pairedPc!.pcName} online ($modeLabel)';
       _startHeartbeat();
       _startClipboardWatcher();
+      _startFirebaseDeviceWatch();
       if (_connectionMode == 'global') {
         _startLocalReturnProbe();
       }
@@ -3007,17 +4214,23 @@ class ConnectionService extends ChangeNotifier {
       );
       _applyToggles(ack['toggles']);
       _applyLaptopBattery(ack['laptop_battery']);
+      if (ack.containsKey('pc_locked')) {
+        _pcLocked = ack['pc_locked'] == true;
+      }
       unawaited(_applyPcBluetoothFromHandshake(ack));
       _connectionMode = (ack['mode'] as String?) ?? _connectionMode;
       await _applyTransferHandshake(ack);
       _status = ConnectionStatus.online;
+      _reconnectAttempts = 0;
+      _bootMode = false;
       _lastServerActivity = DateTime.now();
       _lastSentPhoneWallpaperSig = '';
       final modeLabel =
-          _connectionMode == 'global' ? 'Global Cloud' : 'Local Wi-Fi';
+          _connectionMode == 'global' ? 'Cloud • Encrypted' : 'LAN • Encrypted';
       _statusMessage = '${_pairedPc!.pcName} online ($modeLabel)';
       _startHeartbeat();
       _startClipboardWatcher();
+      _startFirebaseDeviceWatch();
       if (_connectionMode == 'global') {
         _startLocalReturnProbe();
       }
@@ -3059,11 +4272,16 @@ class ConnectionService extends ChangeNotifier {
       if (action == 'heartbeat_ack') {
         final nextMode = (payload['mode'] as String?) ?? _connectionMode;
         if (nextMode != _connectionMode) {
+          final prevMode = _connectionMode;
           _connectionMode = nextMode;
           if (_connectionMode == 'global') {
             _startLocalReturnProbe();
           } else {
             _localProbeTimer?.cancel();
+            if (prevMode == 'global') {
+              _latestWebcamBytes = null;
+              unawaited(_closeWebcamSocket());
+            }
           }
         }
         _applyLaptopBattery(payload['laptop_battery']);
@@ -3204,6 +4422,8 @@ class ConnectionService extends ChangeNotifier {
         if (cmd == 'stop' || _toggles['phone_camera'] == false || !_appServiceEnabled) {
           _phoneCameraActive = false;
           _phoneCameraTorch = false;
+          _latestWebcamBytes = null;
+          unawaited(_closeWebcamSocket());
           notifyListeners();
           await _nativeChannel.invokeMethod<bool>('stopPhoneCamera').catchError((_) => false);
         } else if (cmd == 'start') {
@@ -3245,17 +4465,19 @@ class ConnectionService extends ChangeNotifier {
         }
       } else if (action == 'vlc_cinema_state') {
         final rawActive = payload['active'] == true;
-        final isLocal = _connectionMode == 'local';
+        final isGlobal = _connectionMode == 'global';
         final toggleOn = _toggles['vlc_cinema_mode'] != false;
         _vlcNeedsRestart = payload['needs_vlc_restart'] == true;
         if (payload.containsKey('pc_locked')) {
           _pcLocked = payload['pc_locked'] == true;
         }
-        if (!isLocal || !toggleOn || !rawActive) {
+        if (!toggleOn || !rawActive) {
           _vlcCinemaActive = false;
           _vlcCinemaState = 'stopped';
           _vlcCinemaTitle = '';
+          _vlcCinemaMediaId = '';
           _vlcCinemaStreamUrl = '';
+          _vlcCinemaCloudStreamUrl = '';
           _vlcCinemaSubtitles = const [];
           _vlcCinemaTimeSec = 0.0;
           _vlcCinemaDurationSec = 0.0;
@@ -3264,16 +4486,39 @@ class ConnectionService extends ChangeNotifier {
           _vlcCinemaActive = true;
           _vlcCinemaState = (payload['state'] ?? 'playing').toString();
           _vlcCinemaTitle = (payload['title'] ?? 'VLC Video').toString();
-          _vlcCinemaStreamUrl = (payload['stream_url'] ?? '').toString();
+          _vlcCinemaMediaId = (payload['media_id'] ?? 'active').toString();
+          final lanUrl = (payload['stream_url'] ?? '').toString();
+          var cloudUrl = (payload['cloud_stream_url'] ?? '').toString();
+          final relPath = (payload['stream_path'] ?? '').toString();
+          if (cloudUrl.isEmpty && relPath.isNotEmpty && _globalWsUrl.isNotEmpty) {
+            final base = _httpsBaseFromWsUrl(_globalWsUrl);
+            if (base.isNotEmpty) cloudUrl = '$base$relPath';
+          }
+          _vlcCinemaStreamUrl = lanUrl;
+          _vlcCinemaCloudStreamUrl = cloudUrl;
           final rawSubs = payload['subtitles'];
           final subs = <Map<String, String>>[];
+          final cloudBase = _httpsBaseFromWsUrl(_globalWsUrl);
           if (rawSubs is List) {
             for (final s in rawSubs) {
               if (s is Map) {
                 final name = (s['name'] ?? '').toString();
-                final url = (s['url'] ?? '').toString();
-                if (url.isNotEmpty) {
-                  subs.add({'name': name.isEmpty ? 'Subtitle' : name, 'url': url});
+                final lanSubUrl = (s['url'] ?? '').toString();
+                var cloudSubUrl = (s['cloud_url'] ?? '').toString();
+                final subPath = (s['path'] ?? '').toString();
+                if (cloudSubUrl.isEmpty &&
+                    subPath.isNotEmpty &&
+                    cloudBase.isNotEmpty) {
+                  cloudSubUrl = '$cloudBase$subPath';
+                }
+                final chosenUrl = isGlobal && cloudSubUrl.isNotEmpty
+                    ? cloudSubUrl
+                    : (lanSubUrl.isNotEmpty ? lanSubUrl : cloudSubUrl);
+                if (chosenUrl.isNotEmpty) {
+                  subs.add({
+                    'name': name.isEmpty ? 'Subtitle' : name,
+                    'url': chosenUrl,
+                  });
                 }
               }
             }
@@ -3372,12 +4617,12 @@ class ConnectionService extends ChangeNotifier {
 
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 12), (_) {
       if (!_appServiceEnabled || !isOnline) {
         return;
       }
       final idleSec = DateTime.now().difference(_lastServerActivity).inSeconds;
-      if (idleSec >= 9) {
+      if (idleSec >= 28) {
         _statusMessage = 'Switching network...';
         _closeSocketOnly(notify: true);
         unawaited(connectToSavedPc());

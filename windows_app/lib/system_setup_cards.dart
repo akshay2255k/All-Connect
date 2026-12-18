@@ -28,8 +28,10 @@ class _WindowsSetupAndUnlockCardsState
     extends State<WindowsSetupAndUnlockCards> {
   Map<String, dynamic> _sysStatus = const {};
   Map<String, dynamic> _unlockStatus = const {};
+  Map<String, dynamic> _gwStatus = const {};
   bool _loading = true;
   bool _busySetup = false;
+  bool _busyReconnectTunnel = false;
   bool _busySaveCreds = false;
   bool _obscurePwd = true;
   String _unlockFeedback = '';
@@ -52,14 +54,23 @@ class _WindowsSetupAndUnlockCardsState
   }
 
   Future<void> _refreshAll() async {
-    final sys = await widget.sendIpc(
-      {'action': 'get_system_setup_status'},
-      timeout: const Duration(seconds: 6),
-    );
-    final unlock = await widget.sendIpc(
-      {'action': 'get_unlock_setup_status'},
-      timeout: const Duration(seconds: 6),
-    );
+    final results = await Future.wait<dynamic>([
+      widget.sendIpc(
+        {'action': 'get_system_setup_status'},
+        timeout: const Duration(seconds: 6),
+      ),
+      widget.sendIpc(
+        {'action': 'get_unlock_setup_status'},
+        timeout: const Duration(seconds: 6),
+      ),
+      widget.sendIpc(
+        {'action': 'get_status'},
+        timeout: const Duration(seconds: 5),
+      ),
+    ]);
+    final sys = results[0];
+    final unlock = results[1];
+    final gw = results[2];
     if (!mounted) return;
     setState(() {
       _loading = false;
@@ -73,7 +84,28 @@ class _WindowsSetupAndUnlockCardsState
           _userCtrl.text = detected;
         }
       }
+      if (gw is Map && gw['ok'] == true) {
+        _gwStatus = Map<String, dynamic>.from(gw);
+      }
     });
+  }
+
+  Future<void> _reconnectGlobalTunnel() async {
+    setState(() => _busyReconnectTunnel = true);
+    try {
+      final res = await widget.sendIpc(
+        {'action': 'reconnect_global_tunnel'},
+        timeout: const Duration(seconds: 6),
+      );
+      if (!mounted) return;
+      final msg = (res is Map ? res['message']?.toString() : null) ??
+          'Global Cloud tunnel reconnect triggered.';
+      widget.showBanner(msg);
+      Future<void>.delayed(const Duration(seconds: 2), _refreshAll);
+      Future<void>.delayed(const Duration(seconds: 5), _refreshAll);
+    } finally {
+      if (mounted) setState(() => _busyReconnectTunnel = false);
+    }
   }
 
   Future<void> _runElevatedSystemSetup() async {
@@ -167,6 +199,17 @@ class _WindowsSetupAndUnlockCardsState
     final cs = Theme.of(context).colorScheme;
     final credsSaved = _unlockStatus['credentials_saved'] == true;
     final phoneEnrolled = _unlockStatus['phone_enrolled'] == true;
+    final gwVer = (_gwStatus['gateway_version'] as num?)?.toInt() ?? 0;
+    final rawPcId = (_gwStatus['pc_id'] ?? '').toString().trim();
+    final shortPcId = rawPcId.length > 14 ? '${rawPcId.substring(0, 14)}…' : rawPcId;
+    final tunnelHealth = (_gwStatus['global_tunnel_health'] ?? '').toString();
+    final tunnelConnected = tunnelHealth == 'connected' ||
+        (_gwStatus['global_ws_url'] ?? '').toString().trim().isNotEmpty;
+    final bootReady = (_gwStatus['boot_unlock_ready'] == true) ||
+        (_sysStatus['unlock_service'] == true &&
+            _sysStatus['credential_provider'] == true &&
+            credsSaved);
+    final connMode = (_gwStatus['connection_mode'] ?? 'offline').toString();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -230,11 +273,53 @@ class _WindowsSetupAndUnlockCardsState
               const SizedBox(height: 12),
               if (_loading)
                 const LinearProgressIndicator(minHeight: 3)
-              else
+              else ...[
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
                   children: [
+                    _statusPill(
+                      gwVer >= 2 ? 'Unified Gateway v$gwVer' : 'Gateway Engine',
+                      gwVer >= 2,
+                    ),
+                    _statusPill(
+                      tunnelConnected
+                          ? 'Cloud Tunnel: Connected'
+                          : (tunnelHealth == 'reconnecting'
+                              ? 'Cloud Tunnel: Auto-Healing...'
+                              : 'Global Cloud'),
+                      tunnelConnected,
+                    ),
+                    _statusPill('Boot Unlock Ready', bootReady),
+                    _statusPill('LAN: 100% Strict HMAC', gwVer >= 2),
+                    _statusPill(
+                      connMode == 'global'
+                          ? 'Active: Cloud TLS + HMAC'
+                          : 'Cloud: TLS + HMAC',
+                      tunnelConnected,
+                    ),
+                    if (shortPcId.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.primary.withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: cs.primary.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Text(
+                          'Device ID: $shortPcId',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
                     _statusPill('Firewall', _sysStatus['firewall'] == true),
                     _statusPill('Auto-Start', _sysStatus['autostart'] == true),
                     _statusPill(
@@ -249,10 +334,10 @@ class _WindowsSetupAndUnlockCardsState
                       'Win11 Sign-In',
                       _sysStatus['windows_hello_ready'] != false,
                     ),
-                    _statusPill('Global Cloud', _sysStatus['cloudflared'] == true),
                     _statusPill('Virtual Camera', _sysStatus['vcam_ready'] == true),
                   ],
                 ),
+              ],
               const SizedBox(height: 14),
               Wrap(
                 spacing: 10,
@@ -265,6 +350,16 @@ class _WindowsSetupAndUnlockCardsState
                       _busySetup
                           ? 'Running Setup...'
                           : 'Complete System Setup (Admin)',
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed:
+                        _busyReconnectTunnel ? null : _reconnectGlobalTunnel,
+                    icon: const Icon(Icons.cloud_sync_rounded, size: 18),
+                    label: Text(
+                      _busyReconnectTunnel
+                          ? 'Reconnecting Tunnel...'
+                          : 'Reconnect Tunnel',
                     ),
                   ),
                 ],

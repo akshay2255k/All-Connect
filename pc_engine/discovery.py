@@ -98,6 +98,35 @@ def get_local_ip() -> str:
     return "127.0.0.1"
 
 
+def get_all_local_ips() -> list[str]:
+    """Returns sorted list of active physical LAN/Hotspot IPv4 addresses."""
+    ips: list[str] = []
+    primary = get_local_ip()
+    if primary and primary != "127.0.0.1":
+        ips.append(primary)
+    try:
+        import psutil
+
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        for if_name, if_addrs in addrs.items():
+            st = stats.get(if_name)
+            if st is not None and not st.isup:
+                continue
+            if _is_virtual_iface(if_name.lower()):
+                continue
+            for addr in if_addrs:
+                if addr.family != socket.AF_INET:
+                    continue
+                ip = (addr.address or "").strip()
+                if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                    if ip not in ips:
+                        ips.append(ip)
+    except Exception:
+        pass
+    return ips or ([primary] if primary else [])
+
+
 def _safe_label(text: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9-]", "-", text).strip("-")
     return cleaned[:40] or "AllConnectPC"

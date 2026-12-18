@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -11,6 +12,7 @@ class PairedPcInfo {
   final String pcId;
   final String pcName;
   final String ip;
+  final List<String> localIps;
   final int port;
   final String fingerprint;
   final String sharedKeyB64;
@@ -19,6 +21,7 @@ class PairedPcInfo {
     required this.pcId,
     required this.pcName,
     required this.ip,
+    this.localIps = const [],
     required this.port,
     required this.fingerprint,
     required this.sharedKeyB64,
@@ -28,19 +31,37 @@ class PairedPcInfo {
         'pc_id': pcId,
         'pc_name': pcName,
         'ip': ip,
+        if (localIps.isNotEmpty) 'local_ips': localIps,
         'port': port,
         'fingerprint': fingerprint,
         'shared_key': sharedKeyB64,
       };
 
-  factory PairedPcInfo.fromJson(JsonMap json) => PairedPcInfo(
-        pcId: json['pc_id'] as String,
-        pcName: json['pc_name'] as String,
-        ip: json['ip'] as String,
-        port: json['port'] as int,
-        fingerprint: json['fingerprint'] as String,
-        sharedKeyB64: json['shared_key'] as String,
-      );
+  factory PairedPcInfo.fromJson(JsonMap json) {
+    final rawIps = json['local_ips'];
+    final parsedIps = <String>[];
+    if (rawIps is List) {
+      for (final item in rawIps) {
+        final s = item.toString().trim();
+        if (s.isNotEmpty && !parsedIps.contains(s)) {
+          parsedIps.add(s);
+        }
+      }
+    }
+    final primaryIp = (json['ip'] as String? ?? '').trim();
+    if (primaryIp.isNotEmpty && !parsedIps.contains(primaryIp)) {
+      parsedIps.insert(0, primaryIp);
+    }
+    return PairedPcInfo(
+      pcId: json['pc_id'] as String,
+      pcName: json['pc_name'] as String,
+      ip: primaryIp,
+      localIps: parsedIps,
+      port: json['port'] as int,
+      fingerprint: json['fingerprint'] as String,
+      sharedKeyB64: json['shared_key'] as String,
+    );
+  }
 }
 
 class SecurityService {
@@ -50,9 +71,64 @@ class SecurityService {
 
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
   final X25519 _x25519 = X25519();
+  final Hmac _hmacSha256 = Hmac.sha256();
   final Hkdf _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
   final AesGcm _aesGcm = AesGcm.with256bits();
   final Uuid _uuid = const Uuid();
+  final Random _secureRandom = Random.secure();
+
+  String _randomNonceHex({int numBytes = 12}) {
+    final sb = StringBuffer();
+    for (int i = 0; i < numBytes; i++) {
+      sb.write(_secureRandom.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
+  }
+
+  /// Signs an HTTP / WebSocket upgrade request with exact Stage 1 Gateway v2 HMAC-SHA256.
+  /// `pathOnly` MUST be the raw URL path without query string (e.g. `/files/list`, `/unlock`).
+  Future<Map<String, String>> buildHmacHeaders({
+    required String method,
+    required String pathOnly,
+    required String deviceId,
+    required Uint8List sharedKeyBytes,
+  }) async {
+    final ts = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
+    final nonce = _randomNonceHex(numBytes: 12);
+    final cleanPath = pathOnly.split('?').first;
+    final canonical =
+        '${method.toUpperCase()}\n$cleanPath\n$deviceId\n$ts\n$nonce';
+    final mac = await _hmacSha256.calculateMac(
+      utf8.encode(canonical),
+      secretKey: SecretKey(sharedKeyBytes),
+    );
+    return {
+      'X-AC-Device': deviceId,
+      'X-AC-Ts': ts,
+      'X-AC-Nonce': nonce,
+      'X-AC-Sig': base64Encode(mac.bytes),
+    };
+  }
+
+  Future<Map<String, String>> buildHmacQueryParams({
+    required String method,
+    required String pathOnly,
+    required String deviceId,
+    required Uint8List sharedKeyBytes,
+  }) async {
+    final h = await buildHmacHeaders(
+      method: method,
+      pathOnly: pathOnly,
+      deviceId: deviceId,
+      sharedKeyBytes: sharedKeyBytes,
+    );
+    return {
+      'device_id': h['X-AC-Device']!,
+      'ts': h['X-AC-Ts']!,
+      'nonce': h['X-AC-Nonce']!,
+      'sig': h['X-AC-Sig']!,
+    };
+  }
 
   Future<String> getOrCreateDeviceId() async {
     final existing = await _storage.read(key: _deviceIdKey);

@@ -46,14 +46,21 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
   bool _userForcedDesktop = false;
   bool _dismissedNotice = false;
   String _loadedVlcUrl = '';
+  String _activeCinemaKey = '';
+  String _resolvingCinemaKey = '';
   String _lastRemoteVlcState = '';
   String _selectedSubUrl = '';
+  List<Map<String, String>> _resolvedSubtitles = const [];
+  StreamSubscription<String>? _vlcErrorSub;
+  DateTime _lastCinemaRecoverAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _playerPlaying = false;
   bool _playerBuffering = false;
   Duration _playerPos = Duration.zero;
   Duration _playerDur = Duration.zero;
   bool _isScrubbing = false;
   double _scrubSeconds = 0.0;
+  bool _cinemaTouchLocked = false;
+  bool _unlockBusy = false;
 
   Offset? _lastTapDownLocal;
   Offset? _doubleTapDownLocal;
@@ -91,6 +98,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     _vlcPosSub?.cancel();
     _vlcDurSub?.cancel();
     _vlcBufferingSub?.cancel();
+    _vlcErrorSub?.cancel();
     if (_vlcCinemaAttached) {
       unawaited(widget.connection.detachVlcCinema());
     }
@@ -115,10 +123,31 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     if (_vlcPlayer != null) return;
     final player = Player(
       configuration: const PlayerConfiguration(
-        bufferSize: 32 * 1024 * 1024,
+        bufferSize: 128 * 1024 * 1024, // 128 MB lookahead buffer for smooth 4K playback
       ),
     );
-    final controller = VideoController(player);
+    final platform = player.platform;
+    if (platform is NativePlayer) {
+      // Lossless Direct Play HW decode + deep cloud prefetch + 5G handoff reconnect
+      unawaited(platform.setProperty('hwdec', 'mediacodec-copy,auto-safe'));
+      unawaited(platform.setProperty('cache', 'yes'));
+      unawaited(platform.setProperty('demuxer-max-bytes', '134217728'));
+      unawaited(platform.setProperty('demuxer-max-back-bytes', '33554432'));
+      unawaited(platform.setProperty('demuxer-readahead-secs', '60'));
+      unawaited(
+        platform.setProperty(
+          'stream-lavf-o',
+          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3',
+        ),
+      );
+      unawaited(platform.setProperty('network-timeout', '15'));
+    }
+    final controller = VideoController(
+      player,
+      configuration: const VideoControllerConfiguration(
+        enableHardwareAcceleration: true,
+      ),
+    );
     _vlcPlayer = player;
     _vlcController = controller;
 
@@ -134,15 +163,55 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     _vlcDurSub = player.stream.duration.listen((d) {
       if (mounted) setState(() => _playerDur = d);
     });
+    _vlcErrorSub = player.stream.error.listen((err) {
+      if (!mounted || !_vlcCinemaAttached || _loadedVlcUrl.isEmpty) return;
+      final now = DateTime.now();
+      if (now.difference(_lastCinemaRecoverAt).inSeconds < 5) return;
+      _lastCinemaRecoverAt = now;
+      final resumePos = _playerPos;
+      final curUrl = _loadedVlcUrl;
+      unawaited(
+        Future<void>.delayed(const Duration(milliseconds: 900), () async {
+          if (!mounted || !_vlcCinemaAttached || _loadedVlcUrl != curUrl) return;
+          final resolved = await widget.connection.resolveSignedCinemaMedia(
+            forceRefresh: true,
+          );
+          if (!mounted || !_vlcCinemaAttached) return;
+          final nextUrl =
+              resolved.streamUrl.isNotEmpty ? resolved.streamUrl : curUrl;
+          _loadedVlcUrl = nextUrl;
+          if (resolved.subtitles.isNotEmpty) {
+            _resolvedSubtitles = resolved.subtitles;
+          }
+          await _vlcPlayer?.open(
+            Media(nextUrl, start: resumePos),
+            play: widget.connection.vlcCinemaState != 'paused',
+          );
+          if (_selectedSubUrl.isNotEmpty && _resolvedSubtitles.isNotEmpty) {
+            final sub = _resolvedSubtitles.first;
+            final newSubUrl = sub['url'] ?? '';
+            if (newSubUrl.isNotEmpty) {
+              _selectedSubUrl = newSubUrl;
+              await Future<void>.delayed(const Duration(milliseconds: 450));
+              if (mounted && _loadedVlcUrl == nextUrl) {
+                await _vlcPlayer?.setSubtitleTrack(
+                  SubtitleTrack.uri(newSubUrl, title: sub['name']),
+                );
+              }
+            }
+          }
+        }),
+      );
+    });
   }
 
   void _syncVlcCinema() {
     final c = widget.connection;
+    final streamUrl = c.activeVlcCinemaStreamUrl;
     final cinemaReady = c.isOnline &&
-        c.connectionMode == 'local' &&
         c.toggles['vlc_cinema_mode'] != false &&
         c.vlcCinemaActive &&
-        c.vlcCinemaStreamUrl.isNotEmpty;
+        streamUrl.isNotEmpty;
 
     if (!cinemaReady) {
       _userForcedDesktop = false;
@@ -157,29 +226,53 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
         c.attachVlcCinema();
         c.stopPcScreenStream();
       }
-      final url = c.vlcCinemaStreamUrl;
-      if (_loadedVlcUrl != url) {
-        _loadedVlcUrl = url;
-        _selectedSubUrl = '';
-        _lastRemoteVlcState = c.vlcCinemaState;
-        final startMs = (c.vlcCinemaTimeSec * 1000).round().clamp(0, 86400000);
+      final cinemaKey = '${c.connectionMode}|${c.vlcCinemaMediaId}|$streamUrl';
+      if (_activeCinemaKey != cinemaKey && _resolvingCinemaKey != cinemaKey) {
+        _resolvingCinemaKey = cinemaKey;
+        final initialStartMs =
+            (_playerPos > Duration.zero && _loadedVlcUrl.isNotEmpty)
+                ? _playerPos.inMilliseconds
+                : (c.vlcCinemaTimeSec * 1000).round().clamp(0, 86400000);
         final shouldPlay = c.vlcCinemaState != 'paused';
-        final subsSnapshot = List<Map<String, String>>.from(c.vlcCinemaSubtitles);
         unawaited(() async {
-          await _vlcPlayer?.open(
-            Media(url, start: Duration(milliseconds: startMs)),
-            play: shouldPlay,
-          );
-          if (subsSnapshot.isNotEmpty && mounted && _loadedVlcUrl == url) {
-            await Future<void>.delayed(const Duration(milliseconds: 450));
-            if (mounted && _loadedVlcUrl == url && _selectedSubUrl.isEmpty) {
-              final first = subsSnapshot.first;
-              _selectedSubUrl = first['url'] ?? '';
-              if (_selectedSubUrl.isNotEmpty) {
-                await _vlcPlayer?.setSubtitleTrack(
-                  SubtitleTrack.uri(_selectedSubUrl, title: first['name']),
-                );
+          try {
+            final resolved = await c.resolveSignedCinemaMedia();
+            if (!mounted || !c.isOnline || _userForcedDesktop || !c.vlcCinemaActive) {
+              return;
+            }
+            final targetUrl =
+                resolved.streamUrl.isNotEmpty ? resolved.streamUrl : streamUrl;
+            final subsSnapshot = resolved.subtitles.isNotEmpty
+                ? resolved.subtitles
+                : List<Map<String, String>>.from(c.vlcCinemaSubtitles);
+            _activeCinemaKey = cinemaKey;
+            _resolvedSubtitles = subsSnapshot;
+            if (_loadedVlcUrl != targetUrl) {
+              _loadedVlcUrl = targetUrl;
+              _selectedSubUrl = '';
+              _lastRemoteVlcState = c.vlcCinemaState;
+              await _vlcPlayer?.open(
+                Media(targetUrl, start: Duration(milliseconds: initialStartMs)),
+                play: shouldPlay,
+              );
+              if (subsSnapshot.isNotEmpty && mounted && _loadedVlcUrl == targetUrl) {
+                await Future<void>.delayed(const Duration(milliseconds: 450));
+                if (mounted &&
+                    _loadedVlcUrl == targetUrl &&
+                    _selectedSubUrl.isEmpty) {
+                  final first = subsSnapshot.first;
+                  _selectedSubUrl = first['url'] ?? '';
+                  if (_selectedSubUrl.isNotEmpty) {
+                    await _vlcPlayer?.setSubtitleTrack(
+                      SubtitleTrack.uri(_selectedSubUrl, title: first['name']),
+                    );
+                  }
+                }
               }
+            }
+          } finally {
+            if (_resolvingCinemaKey == cinemaKey) {
+              _resolvingCinemaKey = '';
             }
           }
         }());
@@ -203,8 +296,11 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
         );
         if (mounted) setState(() {});
       }
-      if (!cinemaReady && _loadedVlcUrl.isNotEmpty) {
+      if (!cinemaReady && (_loadedVlcUrl.isNotEmpty || _activeCinemaKey.isNotEmpty)) {
         _loadedVlcUrl = '';
+        _activeCinemaKey = '';
+        _resolvingCinemaKey = '';
+        _resolvedSubtitles = const [];
         _lastRemoteVlcState = '';
         unawaited(_vlcPlayer?.stop());
       }
@@ -258,7 +354,9 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     final tracks = player.state.tracks;
     final curAudio = player.state.track.audio;
     final curSub = player.state.track.subtitle;
-    final extSubs = widget.connection.vlcCinemaSubtitles;
+    final extSubs = _resolvedSubtitles.isNotEmpty
+        ? _resolvedSubtitles
+        : widget.connection.vlcCinemaSubtitles;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -585,16 +683,12 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
           return _buildCinemaScaffold(context);
         }
 
-        final showGlobalNotice = !_dismissedNotice &&
-            widget.connection.connectionMode == 'global';
-        final showVlcRestartNotice = !_dismissedNotice &&
-            widget.connection.connectionMode == 'local' &&
-            widget.connection.vlcNeedsRestart;
+        final showVlcRestartNotice =
+            !_dismissedNotice && widget.connection.vlcNeedsRestart;
         final canJumpCinema = widget.connection.isOnline &&
-            widget.connection.connectionMode == 'local' &&
             widget.connection.toggles['vlc_cinema_mode'] != false &&
             widget.connection.vlcCinemaActive &&
-            widget.connection.vlcCinemaStreamUrl.isNotEmpty;
+            widget.connection.activeVlcCinemaStreamUrl.isNotEmpty;
 
         return Scaffold(
           backgroundColor: Colors.black,
@@ -1043,7 +1137,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                     ),
                   ),
                 ),
-              if (showGlobalNotice || showVlcRestartNotice)
+              if (showVlcRestartNotice)
                 Positioned(
                   top: _hudVisible ? 58 : 14,
                   left: 14,
@@ -1072,12 +1166,10 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                               color: Color(0xFF00D2B8),
                             ),
                             const SizedBox(width: 8),
-                            Flexible(
+                            const Flexible(
                               child: Text(
-                                showVlcRestartNotice
-                                    ? 'Restart VLC once on PC to enable 4K Direct Cinema Stream'
-                                    : 'Global Cloud active — VLC 4K Cinema streams on Local Wi-Fi only',
-                                style: const TextStyle(
+                                'Restart VLC once on PC to enable 4K Direct Cinema Stream',
+                                style: TextStyle(
                                   color: Colors.white,
                                   fontSize: 11,
                                   fontWeight: FontWeight.w500,
@@ -1141,32 +1233,40 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
               ),
             ),
           ),
-          // Double-tap left/right -10s/+10s quick seek zones
-          Positioned.fill(
-            child: Row(
-              children: [
-                Expanded(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.translucent,
-                    onTap: () => setState(() => _hudVisible = !_hudVisible),
-                    onDoubleTap: () => _seekCinemaBy(-10),
+          // Double-tap left/right -10s/+10s quick seek zones (disabled while Touch Locked)
+          if (!_cinemaTouchLocked)
+            Positioned.fill(
+              child: Row(
+                children: [
+                  Expanded(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: () => setState(() => _hudVisible = !_hudVisible),
+                      onDoubleTap: () => _seekCinemaBy(-10),
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.translucent,
-                    onTap: () => setState(() => _hudVisible = !_hudVisible),
-                    onDoubleTap: () => _seekCinemaBy(10),
+                  Expanded(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: () => setState(() => _hudVisible = !_hudVisible),
+                      onDoubleTap: () => _seekCinemaBy(10),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
+            )
+          else
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: () => setState(() => _hudVisible = !_hudVisible),
+              ),
             ),
-          ),
           if (_playerBuffering)
             const Center(
               child: CircularProgressIndicator(color: Color(0xFF00D2B8)),
             ),
-          if (_hudVisible)
+          if (_hudVisible && !_cinemaTouchLocked)
             Positioned(
               top: 10,
               left: 12,
@@ -1217,11 +1317,32 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                                 ),
                               ),
                             ),
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF00D2B8).withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                c.connectionMode == 'global'
+                                    ? '4K Direct • Cloud'
+                                    : '4K Direct • LAN',
+                                style: const TextStyle(
+                                  color: Color(0xFF00D2B8),
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
                     _actionChip(
                       label: 'Desktop',
                       icon: Icons.desktop_windows_rounded,
@@ -1233,26 +1354,35 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                     ),
                     const SizedBox(width: 6),
                     _actionChip(
-                      label: c.pcLocked ? 'Unlock PC' : 'Lock PC',
+                      label: _unlockBusy
+                          ? 'Unlocking...'
+                          : (c.pcLocked ? 'Unlock Screen' : 'Lock Screen'),
                       icon: c.pcLocked
-                          ? Icons.fingerprint_rounded
+                          ? Icons.lock_open_rounded
                           : Icons.lock_outline_rounded,
                       active: c.pcLocked,
                       activeColor: const Color(0xFF00D2B8),
                       onTap: () async {
+                        if (_unlockBusy) return;
+                        HapticFeedback.mediumImpact();
                         if (c.pcLocked) {
-                          final (ok, msg) =
-                              await c.unlockPcWithBiometrics();
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(msg),
-                                backgroundColor: ok
-                                    ? const Color(0xFF00A896)
-                                    : const Color(0xFFB91C1C),
-                                duration: const Duration(seconds: 2),
-                              ),
-                            );
+                          setState(() => _unlockBusy = true);
+                          try {
+                            final (ok, msg) =
+                                await c.unlockPcWithBiometrics();
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(msg),
+                                  backgroundColor: ok
+                                      ? const Color(0xFF00A896)
+                                      : const Color(0xFFB91C1C),
+                                  duration: const Duration(seconds: 2),
+                                ),
+                              );
+                            }
+                          } finally {
+                            if (mounted) setState(() => _unlockBusy = false);
                           }
                         } else {
                           await c.lockPcScreenOff();
@@ -1267,6 +1397,16 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                             );
                           }
                         }
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    _actionChip(
+                      label: 'Touch Lock',
+                      icon: Icons.touch_app_rounded,
+                      active: false,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _cinemaTouchLocked = true);
                       },
                     ),
                     const SizedBox(width: 6),
@@ -1301,6 +1441,23 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                 ),
               ),
             )
+          else if (_cinemaTouchLocked && _hudVisible)
+            Positioned(
+              top: 10,
+              right: 12,
+              child: SafeArea(
+                child: _actionChip(
+                  label: 'Unlock Touch',
+                  icon: Icons.lock_open_rounded,
+                  active: true,
+                  activeColor: const Color(0xFF00D2B8),
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _cinemaTouchLocked = false);
+                  },
+                ),
+              ),
+            )
           else
             Positioned(
               top: 10,
@@ -1310,16 +1467,16 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                   child: IconButton(
                     visualDensity: VisualDensity.compact,
                     onPressed: () => setState(() => _hudVisible = true),
-                    icon: const Icon(
-                      Icons.tune_rounded,
-                      color: Colors.white,
+                    icon: Icon(
+                      _cinemaTouchLocked ? Icons.lock_open_rounded : Icons.tune_rounded,
+                      color: _cinemaTouchLocked ? const Color(0xFF00D2B8) : Colors.white,
                       size: 18,
                     ),
                   ),
                 ),
               ),
             ),
-          if (_hudVisible)
+          if (_hudVisible && !_cinemaTouchLocked)
             Positioned(
               left: 14,
               right: 14,

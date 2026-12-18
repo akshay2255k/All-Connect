@@ -177,4 +177,75 @@ object BiometricUnlockManager {
             finishOnce(mapOf("ok" to false, "error" to (e.message ?: "Prompt failed")))
         }
     }
+
+    fun hasEnrolledKey(): Boolean {
+        return try {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            ks.containsAlias(KEY_ALIAS) && ks.getCertificate(KEY_ALIAS) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun verifyBiometricOnly(
+        activity: FragmentActivity,
+        pcName: String,
+        subtitle: String = "Verify your fingerprint to unlock your Windows PC",
+        onDone: (Map<String, Any?>) -> Unit
+    ) {
+        val bioMgr = BiometricManager.from(activity)
+        val canAuth = bioMgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            val msg = when (canAuth) {
+                BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
+                    "No fingerprint enrolled on this phone"
+                BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE,
+                BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE ->
+                    "Strong biometric hardware unavailable"
+                else -> "Biometric authentication unavailable ($canAuth)"
+            }
+            onDone(mapOf("ok" to false, "error" to msg))
+            return
+        }
+
+        var finished = false
+        val finishOnce = { payload: Map<String, Any?> ->
+            if (!finished) {
+                finished = true
+                onDone(payload)
+            }
+        }
+
+        val executor = ContextCompat.getMainExecutor(activity)
+        val prompt = BiometricPrompt(
+            activity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    finishOnce(mapOf("ok" to true))
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    finishOnce(mapOf("ok" to false, "error" to errString.toString()))
+                }
+
+                override fun onAuthenticationFailed() {
+                    // System keeps prompt open until max tries or cancel
+                }
+            }
+        )
+
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock ${pcName.ifBlank { "Windows PC" }}")
+            .setSubtitle(subtitle)
+            .setNegativeButtonText("Cancel")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+
+        try {
+            prompt.authenticate(info)
+        } catch (e: Exception) {
+            finishOnce(mapOf("ok" to false, "error" to (e.message ?: "Prompt failed")))
+        }
+    }
 }

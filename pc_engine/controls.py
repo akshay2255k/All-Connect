@@ -429,11 +429,40 @@ def is_windows_workstation_locked() -> bool:
             ctypes.byref(needed),
         )
         if ok:
-            return buf.value.strip().lower() != "default"
+            if buf.value.strip().lower() != "default":
+                return True
     except Exception:
         pass
     finally:
         user32.CloseDesktop(h_desk)
+
+    # Secondary Windows 10/11 session lock state check via WTSQuerySessionInformationW (WTSSessionInfoEx = 25)
+    try:
+        wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        wts.WTSQuerySessionInformationW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        wts.WTSQuerySessionInformationW.restype = wintypes.BOOL
+        wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        ptr = ctypes.c_void_p()
+        byte_cnt = wintypes.DWORD(0)
+        if wts.WTSQuerySessionInformationW(
+            None, 0xFFFFFFFF, 25, ctypes.byref(ptr), ctypes.byref(byte_cnt)
+        ):
+            try:
+                if byte_cnt.value >= 16 and ptr.value:
+                    hdr = (ctypes.c_uint32 * 4).from_address(ptr.value)
+                    # Level == 1 and SessionFlags == 0 (WTS_SESSIONSTATE_LOCK)
+                    if hdr[0] == 1 and hdr[3] == 0:
+                        return True
+            finally:
+                wts.WTSFreeMemory(ptr)
+    except Exception:
+        pass
 
     try:
         for proc in psutil.process_iter(["name"]):

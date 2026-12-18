@@ -107,7 +107,13 @@ def save_credentials_to_vault(
     return vault_file
 
 
-def save_config(enabled: bool, vault_dir: Path = UNLOCK_VAULT_DIR) -> None:
+def save_config(
+    enabled: bool,
+    vault_dir: Path = UNLOCK_VAULT_DIR,
+    pc_id: str | None = None,
+    firebase_db_url: str | None = None,
+    cloudflared_exe: str | None = None,
+) -> None:
     ensure_secure_vault_dir(vault_dir)
     cfg_file = vault_dir / "unlock_config.json"
     existing = {}
@@ -117,9 +123,27 @@ def save_config(enabled: bool, vault_dir: Path = UNLOCK_VAULT_DIR) -> None:
         except Exception:
             existing = {}
     existing["remote_pc_unlock"] = bool(enabled)
-    if not existing.get("pc_id"):
+    if pc_id:
+        existing["pc_id"] = str(pc_id)
+    elif not existing.get("pc_id"):
         existing["pc_id"] = socket.gethostname()
+    if firebase_db_url is not None and str(firebase_db_url).strip():
+        existing["firebase_db_url"] = str(firebase_db_url).strip()
+    if cloudflared_exe is not None and str(cloudflared_exe).strip():
+        existing["cloudflared_exe"] = str(cloudflared_exe).strip()
     cfg_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
+def sync_hmac_devices(
+    hmac_devices: dict[str, dict[str, str]],
+    vault_dir: Path = UNLOCK_VAULT_DIR,
+) -> None:
+    ensure_secure_vault_dir(vault_dir)
+    hmac_file = vault_dir / "unlock_hmac_devices.json"
+    hmac_file.write_text(
+        json.dumps({"devices": hmac_devices}, indent=2),
+        encoding="utf-8",
+    )
 
 
 def apply_device_enrollment(
@@ -127,6 +151,7 @@ def apply_device_enrollment(
     device_name: str,
     public_key_spki_b64: str,
     vault_dir: Path = UNLOCK_VAULT_DIR,
+    shared_key_b64: str = "",
 ) -> None:
     ensure_secure_vault_dir(vault_dir)
     dev_file = vault_dir / "unlock_devices.json"
@@ -144,15 +169,57 @@ def apply_device_enrollment(
     }
     dev_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
+    if shared_key_b64:
+        hmac_file = vault_dir / "unlock_hmac_devices.json"
+        h_data = {"devices": {}}
+        if hmac_file.exists():
+            try:
+                h_data = json.loads(hmac_file.read_text(encoding="utf-8"))
+            except Exception:
+                h_data = {"devices": {}}
+        if not isinstance(h_data.get("devices"), dict):
+            h_data["devices"] = {}
+        h_data["devices"][device_id] = {
+            "device_name": device_name,
+            "shared_key": shared_key_b64,
+        }
+        hmac_file.write_text(json.dumps(h_data, indent=2), encoding="utf-8")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="All Connect Biometric Unlock Admin Setup")
     parser.add_argument("--apply-enroll", type=str, default="", help="Path to staging JSON")
     parser.add_argument("--install-vault-blob", type=str, default="", help="Path to DPAPI-protected vault blob")
+    parser.add_argument("--save-creds", action="store_true", help="Interactive credential vault setup")
+    parser.add_argument("--sync-meta", type=str, default="", help="Optional JSON path containing pc_id/firebase/hmac_devices")
     parser.add_argument("--clear-vault", action="store_true", help="Remove saved DPAPI vault")
     parser.add_argument("--set-enabled", type=str, default="", help="true or false")
     parser.add_argument("--status", action="store_true", help="Show enrollment status")
     args = parser.parse_args()
+
+    def _apply_sync_meta_file(meta_path_str: str) -> None:
+        if not meta_path_str:
+            return
+        mp = Path(meta_path_str)
+        if not mp.is_file():
+            return
+        try:
+            meta_j = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(meta_j, dict):
+            save_config(
+                bool(meta_j.get("remote_pc_unlock", True)),
+                pc_id=str(meta_j.get("pc_id", "")) or None,
+                firebase_db_url=str(meta_j.get("firebase_db_url", "")) or None,
+                cloudflared_exe=str(meta_j.get("cloudflared_exe", "")) or None,
+            )
+            if isinstance(meta_j.get("hmac_devices"), dict) and meta_j["hmac_devices"]:
+                sync_hmac_devices(meta_j["hmac_devices"])
+        try:
+            mp.unlink()
+        except Exception:
+            pass
 
     if args.status:
         cfg = UNLOCK_VAULT_DIR / "unlock_config.json"
@@ -197,6 +264,8 @@ def main() -> int:
         except Exception:
             pass
         save_config(True)
+        _apply_sync_meta_file(args.sync_meta)
+        save_config(True)
         print(f"[OK] DPAPI Machine Vault saved: {vault_file}")
         return 0
 
@@ -210,13 +279,30 @@ def main() -> int:
             str(st["device_id"]),
             str(st.get("device_name", "Android Phone")),
             str(st["public_key_spki_b64"]),
+            shared_key_b64=str(st.get("shared_key_b64", "")),
         )
+        if st.get("pc_id") or st.get("firebase_db_url") or st.get("cloudflared_exe"):
+            save_config(
+                True,
+                pc_id=str(st.get("pc_id", "")) or None,
+                firebase_db_url=str(st.get("firebase_db_url", "")) or None,
+                cloudflared_exe=str(st.get("cloudflared_exe", "")) or None,
+            )
+        if isinstance(st.get("hmac_devices"), dict) and st["hmac_devices"]:
+            sync_hmac_devices(st["hmac_devices"])
+        _apply_sync_meta_file(args.sync_meta)
         print(f"[OK] Enrolled phone '{st.get('device_name')}' ({st['device_id']}) for unlock.")
         return 0
 
     if args.set_enabled in ("true", "false"):
         save_config(args.set_enabled == "true")
+        _apply_sync_meta_file(args.sync_meta)
         print(f"[OK] remote_pc_unlock set to {args.set_enabled}")
+        return 0
+
+    if args.sync_meta:
+        _apply_sync_meta_file(args.sync_meta)
+        print("[OK] Synced unlock metadata.")
         return 0
 
     # Interactive Credential Enrollment Flow
@@ -242,14 +328,59 @@ def main() -> int:
     save_config(True)
     print(f"[OK] DPAPI Machine Vault saved: {vault_file}")
 
+    try:
+        from global_tunnel import find_cloudflared_executable
+
+        pc_id_val = ""
+        id_f = BASE_DIR / "pc_identity.json"
+        if id_f.is_file():
+            pc_id_val = str(json.loads(id_f.read_text(encoding="utf-8")).get("device_id", ""))
+        fb_val = ""
+        gt_f = BASE_DIR / "global_tunnel_config.json"
+        if gt_f.is_file():
+            fb_val = str(json.loads(gt_f.read_text(encoding="utf-8")).get("firebase_db_url", ""))
+        cf_val = find_cloudflared_executable(BASE_DIR) or ""
+        pd_f = BASE_DIR / "paired_devices.json"
+        hmac_devs: dict[str, dict[str, str]] = {}
+        if pd_f.is_file():
+            raw_pd = json.loads(pd_f.read_text(encoding="utf-8"))
+            if isinstance(raw_pd, dict):
+                for dev_id, info in raw_pd.items():
+                    if isinstance(info, dict) and info.get("shared_key"):
+                        hmac_devs[str(dev_id)] = {
+                            "shared_key": str(info["shared_key"]),
+                            "device_name": str(info.get("device_name", "Android Phone")),
+                        }
+        if hmac_devs:
+            sync_hmac_devices(hmac_devs)
+        if pc_id_val or fb_val or cf_val:
+            save_config(
+                True,
+                pc_id=pc_id_val or None,
+                firebase_db_url=fb_val or None,
+                cloudflared_exe=cf_val or None,
+            )
+    except Exception:
+        pass
+
     if STAGING_ENROLL_FILE.exists():
         try:
             st = json.loads(STAGING_ENROLL_FILE.read_text(encoding="utf-8"))
+            if st.get("pc_id") or st.get("firebase_db_url") or st.get("cloudflared_exe"):
+                save_config(
+                    True,
+                    pc_id=str(st.get("pc_id", "")) or None,
+                    firebase_db_url=str(st.get("firebase_db_url", "")) or None,
+                    cloudflared_exe=str(st.get("cloudflared_exe", "")) or None,
+                )
+            if isinstance(st.get("hmac_devices"), dict) and st["hmac_devices"]:
+                sync_hmac_devices(st["hmac_devices"])
             if st.get("device_id") and st.get("public_key_spki_b64"):
                 apply_device_enrollment(
                     str(st["device_id"]),
                     str(st.get("device_name", "Android Phone")),
                     str(st["public_key_spki_b64"]),
+                    shared_key_b64=str(st.get("shared_key_b64", "")),
                 )
                 print(f"[OK] Also imported staged phone key: {st.get('device_name')}")
         except Exception as e:

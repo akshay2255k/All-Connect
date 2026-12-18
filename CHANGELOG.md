@@ -4,6 +4,18 @@ All notable changes to **All Connect** are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-18
+
+### Added
+- **Unified Cloud Gateway v2:** Consolidated WebSocket control, binary screen mirroring (`/stream/mirror`), webcam uplink (`/stream/webcam`), HTTP 206 file downloads/uploads, and 4K cinema streaming on port `8765` and the Cloudflare TLS tunnel with strict HMAC-SHA256 + timestamp + anti-replay nonce authentication on both LAN and Global 5G.
+- **Global Fingerprint Lock & Pre-Login Boot Unlock:** Added remote Windows unlock over the Cloudflare tunnel (`/unlock` proxy when signed in, plus automatic pre-login boot tunnel in Session 0 `AllConnectUnlockService`), paired-device HMAC vault sync, parallel `:8769` LAN race, and real-time `pc_locked` state synchronization.
+- **Self-Healing Tunnel & Auto LAN ↔ Cloud Switch:** Added Firebase SSE + RTDB isolated `/devices/<pc_id>` gateway sync, instant reconnect on tunnel rotation, automatic background LAN ↔ Global switching, and `Unpair`-safe cleanup.
+- **Global Files, Screen Mirroring & Webcam:** Upgraded Global transfers to streaming HTTP `206` range downloads and chunked/fixed uploads with upload backpressure, and added binary `/stream/mirror` + `/stream/webcam` sockets with RTT acks and adaptive quality scaling.
+- **Lossless 4K Cinema & Single Lock ↔ Unlock Toggle:** Unified HTTPS tunnel cinema streaming (`/cinema/stream/<media_id>`, `/cinema/sub/<idx>`) using 4-hour scoped tokens (`ttl=14400`), 8 MB probe protection, auto-recovery on 5G handoff, and a single contextual **Lock Screen ↔ Unlock Screen** toggle button.
+
+### Fixed
+- Resolved Cloudflare loopback rate-limiter self-DoS via `effective_client_ip()` (`CF-Connecting-IP` / `X-Forwarded-For`), chunked POST body parsing in `AllConnectUnlockService`, boot tunnel stdout pipe deadlock, `toHttpBaseUrl()` `wss://`/`ws://` substring offsets, and Windows-only `100-continue` / Unicode filename decoding.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

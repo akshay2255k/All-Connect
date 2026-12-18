@@ -468,11 +468,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     switch (status) {
       case ConnectionStatus.online:
-        return const Color(0xFF22C55E);
+        return _connection.connectionMode == 'global'
+            ? const Color(0xFFA78BFA)
+            : const Color(0xFF22C55E);
       case ConnectionStatus.connecting:
         return const Color(0xFFF59E0B);
       case ConnectionStatus.offline:
-        return const Color(0xFFEF4444);
+        return _connection.bootUnlockReady
+            ? const Color(0xFFF59E0B)
+            : const Color(0xFFEF4444);
     }
   }
 
@@ -482,11 +486,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     switch (status) {
       case ConnectionStatus.online:
-        return 'Online';
+        return _connection.connectionMode == 'global'
+            ? 'Cloud • Encrypted'
+            : 'LAN • Encrypted';
       case ConnectionStatus.connecting:
         return 'Connecting';
       case ConnectionStatus.offline:
-        return 'Offline';
+        return _connection.bootUnlockReady ? 'Boot Unlock Ready' : 'Offline';
     }
   }
 
@@ -849,6 +855,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final wallpaperBytes = _connection.laptopWallpaperBytes;
     final battery = _connection.batteryPercent;
     final isGlobal = isOnline && _connection.connectionMode == 'global';
+    final isBootReady = !isOnline && _connection.bootUnlockReady;
 
     return LiquidGlassCard(
       padding: const EdgeInsets.all(14),
@@ -977,42 +984,51 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       horizontal: 9,
                                       vertical: 4,
                                     ),
-                                    decoration: BoxDecoration(
-                                      color: isGlobal
-                                          ? const Color(0xFF4C1D95)
-                                              .withValues(alpha: 0.85)
-                                          : Colors.black54,
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (isOnline) ...[
-                                          Icon(
-                                            isGlobal
-                                                ? Icons.public_rounded
-                                                : Icons.wifi_rounded,
-                                            size: 12,
-                                            color: isGlobal
-                                                ? const Color(0xFFDDD6FE)
-                                                : const Color(0xFF00D2B8),
+                                      decoration: BoxDecoration(
+                                        color: isGlobal
+                                            ? const Color(0xFF4C1D95)
+                                                .withValues(alpha: 0.85)
+                                            : (isBootReady
+                                                ? const Color(0xFF78350F)
+                                                    .withValues(alpha: 0.88)
+                                                : Colors.black54),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (isOnline || isBootReady) ...[
+                                            Icon(
+                                              isOnline
+                                                  ? (isGlobal
+                                                      ? Icons.public_rounded
+                                                      : Icons.wifi_rounded)
+                                                  : Icons.fingerprint_rounded,
+                                              size: 12,
+                                              color: isOnline
+                                                  ? (isGlobal
+                                                      ? const Color(0xFFDDD6FE)
+                                                      : const Color(0xFF00D2B8))
+                                                  : const Color(0xFFFCD34D),
+                                            ),
+                                            const SizedBox(width: 4),
+                                          ],
+                                          Text(
+                                            isOnline
+                                                ? (isGlobal
+                                                    ? 'Cloud • Encrypted'
+                                                    : 'LAN • Encrypted')
+                                                : (isBootReady
+                                                    ? 'Boot Unlock Ready'
+                                                    : 'Offline'),
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: Colors.white,
+                                            ),
                                           ),
-                                          const SizedBox(width: 4),
                                         ],
-                                        Text(
-                                          isOnline
-                                              ? (isGlobal
-                                                  ? 'Global Cloud'
-                                                  : 'Local Wi-Fi')
-                                              : 'Offline',
-                                          style: const TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w600,
-                                            color: Colors.white,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
+                                      ),
                                   ),
                                   if (wallpaperBytes != null) ...[
                                     const SizedBox(width: 6),
@@ -1235,7 +1251,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   const SizedBox(width: 8),
                   Flexible(
                     child: Text(
-                      'Unlock Laptop (Fingerprint)',
+                      !_connection.isOnline && _connection.bootUnlockReady
+                          ? 'PC at Login Screen — Tap to Boot Unlock'
+                          : 'Unlock Laptop (Fingerprint)',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

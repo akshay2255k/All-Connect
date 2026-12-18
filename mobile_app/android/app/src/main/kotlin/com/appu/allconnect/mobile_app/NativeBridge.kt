@@ -476,6 +476,17 @@ object NativeBridge {
                 mapOf("active" to active, "w" to w, "h" to h, "message" to message)
             )
         }
+        PhoneCameraService.onFrameBytes = { jpgBytes, w, h, orient ->
+            methodChannel?.invokeMethod(
+                "onCameraFrame",
+                mapOf(
+                    "frame_bytes" to jpgBytes,
+                    "w" to w,
+                    "h" to h,
+                    "sensor_orientation" to orient
+                )
+            )
+        }
         PhoneCameraService.onFrameCaptured = { jpgB64, w, h, orient ->
             methodChannel?.invokeMethod(
                 "onCameraFrame",
@@ -978,6 +989,9 @@ object NativeBridge {
                         globalPort = call.argument<Int>("globalPort") ?: 8766,
                         deviceId = call.argument<String>("deviceId") ?: "",
                         transferKeyB64 = call.argument<String>("transferKey") ?: "",
+                        sharedKeyB64 = call.argument<String>("sharedKey") ?: "",
+                        activeHttpBase = call.argument<String>("activeHttpBase") ?: "",
+                        connectionMode = call.argument<String>("connectionMode") ?: "local",
                         pcName = call.argument<String>("pcName") ?: "Laptop"
                     )
                     TurboTransferEngine.saveConfig(appCtx, cfg)
@@ -1010,6 +1024,32 @@ object NativeBridge {
                     } else {
                         mainHandler.post {
                             BiometricUnlockManager.signChallenge(act, challengeBytes, pcName) { res ->
+                                result.success(res)
+                            }
+                        }
+                    }
+                }
+                "hasBiometricUnlockKey" -> {
+                    bgExecutor.execute {
+                        val hasKey = BiometricUnlockManager.hasEnrolledKey()
+                        mainHandler.post { result.success(hasKey) }
+                    }
+                }
+                "verifyBiometricPrompt" -> {
+                    val pcName = call.argument<String>("pc_name") ?: "Windows PC"
+                    val subtitle = call.argument<String>("subtitle")
+                        ?: "Verify your fingerprint to unlock your Windows PC"
+                    val act = currentActivity()
+                    if (act == null) {
+                        result.success(
+                            mapOf(
+                                "ok" to false,
+                                "error" to "Open All Connect screen to scan fingerprint"
+                            )
+                        )
+                    } else {
+                        mainHandler.post {
+                            BiometricUnlockManager.verifyBiometricOnly(act, pcName, subtitle) { res ->
                                 result.success(res)
                             }
                         }
@@ -1054,6 +1094,42 @@ object NativeBridge {
                     } else {
                         result.success(false)
                     }
+                }
+                "downloadFilesHttp" -> {
+                    val rawPaths = call.argument<List<*>>("paths") ?: emptyList<Any>()
+                    val paths = ArrayList<String>(rawPaths.mapNotNull { it?.toString() }.filter { it.isNotBlank() })
+                    val baseUrl = call.argument<String>("baseUrl") ?: ""
+                    val devId = call.argument<String>("deviceId") ?: ""
+                    val sharedKey = call.argument<String>("sharedKey") ?: ""
+                    val pcName = call.argument<String>("pcName") ?: "PC"
+                    if (AppPowerState.isEnabled(appCtx) && paths.isNotEmpty() && baseUrl.isNotBlank() && sharedKey.isNotBlank()) {
+                        val intent = Intent(appCtx, KeepAliveService::class.java).apply {
+                            action = KeepAliveService.ACTION_DOWNLOAD_FILES_HTTP
+                            putStringArrayListExtra(KeepAliveService.EXTRA_PATHS, paths)
+                            putExtra(KeepAliveService.EXTRA_BASE_URL, baseUrl)
+                            putExtra(KeepAliveService.EXTRA_DEVICE_ID, devId)
+                            putExtra(KeepAliveService.EXTRA_SHARED_KEY, sharedKey)
+                            putExtra(KeepAliveService.EXTRA_PC_NAME, pcName)
+                        }
+                        try {
+                            ContextCompat.startForegroundService(appCtx, intent)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "setAdaptiveStreamQuality" -> {
+                    val kind = call.argument<String>("kind") ?: ""
+                    val slow = call.argument<Boolean>("slow") ?: false
+                    if (kind == "webcam") {
+                        PhoneCameraService.adaptiveSlowMode = slow
+                    } else if (kind == "screen") {
+                        ScreenCastService.adaptiveSlowMode = slow
+                    }
+                    result.success(true)
                 }
                 "cancelTransfer" -> {
                     TurboTransferEngine.cancelCurrentTransfer()

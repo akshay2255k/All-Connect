@@ -7,12 +7,18 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.net.URL
+import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.Locale
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SSLSocket
@@ -234,11 +240,16 @@ internal class SimpleWebSocketClient(
 }
 
 internal object GlobalWsTransfer {
- private const val WS_CHUNK_SIZE = 512 * 1024 // 512 KB Global WSS 
+    private const val WS_CHUNK_SIZE = 512 * 1024 // 512 KB Global chunk
     private const val GLOBAL_MODE_LABEL = "Global Cloud (WSS Tunnel)"
+    private const val GLOBAL_HTTP_UP_LABEL = "Global Cloud (HTTP Stream)"
+    private const val GLOBAL_HTTP_DL_LABEL = "Global Cloud (HTTP 206)"
 
     @Volatile
     private var activeWs: SimpleWebSocketClient? = null
+
+    @Volatile
+    private var activeHttpConn: HttpURLConnection? = null
 
     @Volatile
     private var isCancelled: Boolean = false
@@ -248,6 +259,539 @@ internal object GlobalWsTransfer {
         try {
             activeWs?.close()
         } catch (_: Exception) {
+        }
+        try {
+            activeHttpConn?.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun toHttpBaseUrl(rawUrl: String): String {
+        var clean = rawUrl.trim().trimEnd('/')
+        if (clean.isEmpty()) return ""
+        if (clean.startsWith("wss://", ignoreCase = true)) {
+            clean = "https://" + clean.substring(6)
+        } else if (clean.startsWith("ws://", ignoreCase = true)) {
+            clean = "http://" + clean.substring(5)
+        } else if (!clean.startsWith("https://", ignoreCase = true) &&
+            !clean.startsWith("http://", ignoreCase = true)
+        ) {
+            clean = "https://$clean"
+        }
+        return clean
+    }
+
+    internal fun buildHmacHeaders(
+        method: String,
+        pathOnly: String,
+        deviceId: String,
+        sharedKeyBytes: ByteArray
+    ): Map<String, String> {
+        val ts = (System.currentTimeMillis() / 1000L).toString()
+        val randBytes = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val nonce = buildString(24) {
+            for (b in randBytes) {
+                append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+            }
+        }
+        val cleanPath = pathOnly.substringBefore('?')
+        val canonical = "${method.uppercase(Locale.US)}\n$cleanPath\n$deviceId\n$ts\n$nonce"
+        val mac = Mac.getInstance("HmacSHA256").apply {
+            init(SecretKeySpec(sharedKeyBytes, "HmacSHA256"))
+        }
+        val sig = Base64.encodeToString(mac.doFinal(canonical.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        return mapOf(
+            "X-AC-Device" to deviceId,
+            "X-AC-Ts" to ts,
+            "X-AC-Nonce" to nonce,
+            "X-AC-Sig" to sig
+        )
+    }
+
+    fun sendFilesHttp(
+        context: Context,
+        config: TransferTargetConfig,
+        files: List<TurboTransferEngine.UriMeta>,
+        totalBatchBytes: Long,
+        batchId: String,
+        onProgress: (TransferProgressEvent) -> Unit
+    ): Boolean {
+        val preferredRaw =
+            if (config.globalWsUrl.isNotBlank()) config.globalWsUrl else config.activeHttpBase
+        val base = toHttpBaseUrl(preferredRaw)
+        val sharedKey = try {
+            Base64.decode(config.sharedKeyB64, Base64.DEFAULT)
+        } catch (_: Exception) {
+            ByteArray(0)
+        }
+        if (base.isBlank() || sharedKey.size != 32 || config.deviceId.isBlank()) {
+            return false
+        }
+
+        isCancelled = false
+        val totalFiles = files.size
+        var startNano = System.nanoTime()
+        var batchBytesSent = 0L
+
+        try {
+            onProgress(
+                TransferProgressEvent(
+                    active = true,
+                    direction = "send",
+                    batchId = batchId,
+                    status = "connecting",
+                    fileName = files.first().name,
+                    currentIndex = 1,
+                    totalFiles = totalFiles,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = files.first().size,
+                    batchBytesSent = 0L,
+                    batchTotalBytes = totalBatchBytes,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = 0,
+                    percent = 0,
+                    mode = GLOBAL_HTTP_UP_LABEL,
+                    message = "Streaming upload via Global Cloud..."
+                )
+            )
+            startNano = System.nanoTime()
+            val buffer = ByteArray(WS_CHUNK_SIZE)
+            var lastEmitMs = 0L
+
+            for ((idx, meta) in files.withIndex()) {
+                if (isCancelled) throw IOException("Cancelled")
+                val fileIndex = idx + 1
+                val encName = URLEncoder.encode(meta.name, "UTF-8")
+                val url = URL("$base/files/upload?name=$encName")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 10_000
+                    readTimeout = 45_000
+                    requestMethod = "POST"
+                    doOutput = true
+                    useCaches = false
+                    setRequestProperty("X-File-Name", encName)
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    buildHmacHeaders("POST", "/files/upload", config.deviceId, sharedKey).forEach { (k, v) ->
+                        setRequestProperty(k, v)
+                    }
+                    if (meta.size > 0L) {
+                        setFixedLengthStreamingMode(meta.size)
+                    } else {
+                        setChunkedStreamingMode(256 * 1024)
+                    }
+                }
+                activeHttpConn = conn
+                try {
+                    var fileBytesSent = 0L
+                    val rawStream = context.contentResolver.openInputStream(meta.uri)
+                        ?: throw IOException("Cannot read ${meta.name}")
+                    BufferedInputStream(rawStream, WS_CHUNK_SIZE).use { bis ->
+                        BufferedOutputStream(conn.outputStream, WS_CHUNK_SIZE).use { bos ->
+                            while (true) {
+                                if (isCancelled) throw IOException("Cancelled")
+                                val read = TurboTransferEngine.readFullChunk(bis, buffer)
+                                if (read <= 0) break
+                                bos.write(buffer, 0, read)
+                                fileBytesSent += read
+                                batchBytesSent += read
+
+                                val nowMs = System.currentTimeMillis()
+                                if (nowMs - lastEmitMs >= 150L) {
+                                    lastEmitMs = nowMs
+                                    val elapsedSec = maxOf(0.001, (System.nanoTime() - startNano) / 1_000_000_000.0)
+                                    val speedMBs = (batchBytesSent / (1024.0 * 1024.0)) / elapsedSec
+                                    val denom = maxOf(totalBatchBytes, batchBytesSent)
+                                    val pct = if (denom > 0L) ((batchBytesSent * 100L) / denom).toInt().coerceIn(0, 99) else 0
+                                    onProgress(
+                                        TransferProgressEvent(
+                                            active = true,
+                                            direction = "send",
+                                            batchId = batchId,
+                                            status = "sending",
+                                            fileName = meta.name,
+                                            currentIndex = fileIndex,
+                                            totalFiles = totalFiles,
+                                            fileBytesSent = fileBytesSent,
+                                            fileTotalBytes = maxOf(meta.size, fileBytesSent),
+                                            batchBytesSent = batchBytesSent,
+                                            batchTotalBytes = denom,
+                                            speedMBps = speedMBs,
+                                            speedMbps = speedMBs * 8.0,
+                                            elapsedSec = elapsedSec.toInt(),
+                                            percent = pct,
+                                            mode = GLOBAL_HTTP_UP_LABEL,
+                                            message = "Uploading ${meta.name}"
+                                        )
+                                    )
+                                }
+                            }
+                            bos.flush()
+                        }
+                    }
+
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        val errBody = try {
+                            conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                        } catch (_: Exception) {
+                            ""
+                        }
+                        if (code == 401 || code == 403 || code == 429) {
+                            throw IOException("HTTP $code $errBody".trim())
+                        }
+                        return false
+                    }
+                } finally {
+                    activeHttpConn = null
+                    try {
+                        conn.disconnect()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            val elapsedDouble = maxOf(0.001, (System.nanoTime() - startNano) / 1_000_000_000.0)
+            val avgMBs = (batchBytesSent / (1024.0 * 1024.0)) / elapsedDouble
+            val label = if (totalFiles == 1) "1 file sent successfully" else "$totalFiles files sent successfully"
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "send",
+                    batchId = batchId,
+                    status = "completed",
+                    fileName = files.last().name,
+                    currentIndex = totalFiles,
+                    totalFiles = totalFiles,
+                    fileBytesSent = files.last().size,
+                    fileTotalBytes = files.last().size,
+                    batchBytesSent = batchBytesSent,
+                    batchTotalBytes = maxOf(totalBatchBytes, batchBytesSent),
+                    speedMBps = avgMBs,
+                    speedMbps = avgMBs * 8.0,
+                    elapsedSec = elapsedDouble.toInt(),
+                    percent = 100,
+                    mode = GLOBAL_HTTP_UP_LABEL,
+                    message = label
+                )
+            )
+            return true
+        } catch (e: Exception) {
+            if (isCancelled) {
+                val elapsedInt = maxOf(0, ((System.nanoTime() - startNano) / 1_000_000_000L).toInt())
+                onProgress(
+                    TransferProgressEvent(
+                        active = false,
+                        direction = "send",
+                        batchId = batchId,
+                        status = "cancelled",
+                        fileName = files.firstOrNull()?.name ?: "",
+                        currentIndex = 0,
+                        totalFiles = totalFiles,
+                        fileBytesSent = 0L,
+                        fileTotalBytes = 0L,
+                        batchBytesSent = 0L,
+                        batchTotalBytes = totalBatchBytes,
+                        speedMBps = 0.0,
+                        speedMbps = 0.0,
+                        elapsedSec = elapsedInt,
+                        percent = 0,
+                        mode = GLOBAL_HTTP_UP_LABEL,
+                        message = "File transfer cancelled"
+                    )
+                )
+                return true
+            }
+            if (batchBytesSent == 0L) {
+                return false
+            }
+            val elapsedInt = maxOf(0, ((System.nanoTime() - startNano) / 1_000_000_000L).toInt())
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "send",
+                    batchId = batchId,
+                    status = "error",
+                    fileName = files.firstOrNull()?.name ?: "",
+                    currentIndex = 0,
+                    totalFiles = totalFiles,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = 0L,
+                    batchBytesSent = batchBytesSent,
+                    batchTotalBytes = totalBatchBytes,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = elapsedInt,
+                    percent = 0,
+                    mode = GLOBAL_HTTP_UP_LABEL,
+                    message = e.message ?: "Global Cloud HTTP upload failed"
+                )
+            )
+            return true
+        } finally {
+            activeHttpConn = null
+        }
+    }
+
+    fun downloadFilesHttp(
+        context: Context,
+        baseUrl: String,
+        deviceId: String,
+        sharedKeyB64: String,
+        pcName: String,
+        paths: List<String>,
+        onProgress: (TransferProgressEvent) -> Unit
+    ) {
+        val base = toHttpBaseUrl(baseUrl)
+        val sharedKey = try {
+            Base64.decode(sharedKeyB64, Base64.DEFAULT)
+        } catch (_: Exception) {
+            ByteArray(0)
+        }
+        val batchId = "httpdl_${System.currentTimeMillis()}"
+        if (base.isBlank() || sharedKey.size != 32 || deviceId.isBlank() || paths.isEmpty()) {
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "receive",
+                    batchId = batchId,
+                    status = "error",
+                    fileName = paths.firstOrNull()?.replace('\\', '/')?.substringAfterLast('/') ?: "",
+                    currentIndex = 0,
+                    totalFiles = paths.size,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = 0L,
+                    batchBytesSent = 0L,
+                    batchTotalBytes = 0L,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = 0,
+                    percent = 0,
+                    mode = GLOBAL_HTTP_DL_LABEL,
+                    message = "Cannot start global download: missing endpoint or credentials"
+                )
+            )
+            return
+        }
+
+        isCancelled = false
+        val totalFiles = paths.size
+        var currentTarget: TurboTransferEngine.IncomingFileTarget? = null
+        val startNano = System.nanoTime()
+        var batchBytesReceived = 0L
+        var lastName = ""
+        var lastFileSize = 0L
+
+        try {
+            onProgress(
+                TransferProgressEvent(
+                    active = true,
+                    direction = "receive",
+                    batchId = batchId,
+                    status = "connecting",
+                    fileName = File(paths.first()).name,
+                    currentIndex = 1,
+                    totalFiles = totalFiles,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = 0L,
+                    batchBytesSent = 0L,
+                    batchTotalBytes = 0L,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = 0,
+                    percent = 0,
+                    mode = GLOBAL_HTTP_DL_LABEL,
+                    message = "Downloading from $pcName..."
+                )
+            )
+
+            val buf = ByteArray(WS_CHUNK_SIZE)
+            var lastEmitMs = 0L
+
+            for ((idx, pcPath) in paths.withIndex()) {
+                if (isCancelled) throw IOException("Cancelled")
+                val fileIndex = idx + 1
+                val winName = pcPath.replace('\\', '/').substringAfterLast('/').ifBlank { "file_$fileIndex" }
+                lastName = winName
+                val target = TurboTransferEngine.openIncomingFileTarget(
+                    context = context,
+                    fileName = winName,
+                    preferRandomAccess = false
+                )
+                currentTarget = target
+                val out = target.outputStream ?: throw IOException("Cannot write $winName")
+
+                var fileReceived = 0L
+                var expectedTotal = -1L
+                var attempts = 0
+                val encPath = URLEncoder.encode(pcPath, "UTF-8")
+
+                while (!isCancelled) {
+                    attempts++
+                    val conn = (URL("$base/files/download?path=$encPath").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 10_000
+                        readTimeout = 45_000
+                        requestMethod = "GET"
+                        useCaches = false
+                        buildHmacHeaders("GET", "/files/download", deviceId, sharedKey).forEach { (k, v) ->
+                            setRequestProperty(k, v)
+                        }
+                        if (fileReceived > 0L) {
+                            setRequestProperty("Range", "bytes=$fileReceived-")
+                        }
+                    }
+                    activeHttpConn = conn
+                    try {
+                        val code = conn.responseCode
+                        if (fileReceived > 0L && code == 200) {
+                            throw IOException(
+                                "Server returned HTTP 200 on resume attempt (expected 206); aborting to prevent file corruption"
+                            )
+                        }
+                        if (code != 200 && code != 206) {
+                            throw IOException("Download rejected (HTTP $code)")
+                        }
+                        val cr = conn.getHeaderField("Content-Range") ?: ""
+                        if (code == 206 && cr.contains("/")) {
+                            expectedTotal = cr.substringAfterLast("/").trim().toLongOrNull() ?: expectedTotal
+                        } else if (expectedTotal < 0L) {
+                            val cl = conn.getHeaderFieldLong("Content-Length", -1L)
+                            if (cl >= 0L) expectedTotal = cl
+                        }
+
+                        var streamCompletedCleanly = true
+                        try {
+                            BufferedInputStream(conn.inputStream, WS_CHUNK_SIZE).use { bis ->
+                                while (true) {
+                                    if (isCancelled) throw IOException("Cancelled")
+                                    val n = bis.read(buf)
+                                    if (n < 0) break
+                                    if (n == 0) continue
+                                    out.write(buf, 0, n)
+                                    fileReceived += n
+                                    batchBytesReceived += n
+                                    val nowMs = System.currentTimeMillis()
+                                    if (nowMs - lastEmitMs >= 150L) {
+                                        lastEmitMs = nowMs
+                                        val elapsedSec = maxOf(0.001, (System.nanoTime() - startNano) / 1_000_000_000.0)
+                                        val speedMBs = (batchBytesReceived / (1024.0 * 1024.0)) / elapsedSec
+                                        val fTotal = maxOf(expectedTotal, fileReceived)
+                                        val pct = if (fTotal > 0L) {
+                                            (((idx.toDouble() + (fileReceived.toDouble() / fTotal)) / totalFiles) * 100.0)
+                                                .toInt().coerceIn(0, 99)
+                                        } else {
+                                            (((idx.toDouble()) / totalFiles) * 100.0).toInt().coerceIn(0, 99)
+                                        }
+                                        onProgress(
+                                            TransferProgressEvent(
+                                                active = true,
+                                                direction = "receive",
+                                                batchId = batchId,
+                                                status = "receiving",
+                                                fileName = winName,
+                                                currentIndex = fileIndex,
+                                                totalFiles = totalFiles,
+                                                fileBytesSent = fileReceived,
+                                                fileTotalBytes = fTotal,
+                                                batchBytesSent = batchBytesReceived,
+                                                batchTotalBytes = maxOf(fTotal, batchBytesReceived),
+                                                speedMBps = speedMBs,
+                                                speedMbps = speedMBs * 8.0,
+                                                elapsedSec = elapsedSec.toInt(),
+                                                percent = pct,
+                                                mode = GLOBAL_HTTP_DL_LABEL,
+                                                message = "Downloading $winName"
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        } catch (io: IOException) {
+                            streamCompletedCleanly = false
+                            if (isCancelled || attempts >= 4 || (expectedTotal > 0L && fileReceived == 0L && attempts >= 2)) {
+                                throw io
+                            }
+                        } finally {
+                            activeHttpConn = null
+                            try {
+                                conn.disconnect()
+                            } catch (_: Exception) {
+                            }
+                        }
+
+                        if (streamCompletedCleanly && (expectedTotal < 0L || fileReceived >= expectedTotal)) {
+                            break
+                        }
+                        if (attempts >= 4) {
+                            throw IOException("Incomplete HTTP 206 stream for $winName")
+                        }
+                        Thread.sleep(600L)
+                    } finally {
+                        activeHttpConn = null
+                        try {
+                            conn.disconnect()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+
+                lastFileSize = fileReceived
+                TurboTransferEngine.finalizeIncomingFile(context, target)
+                currentTarget = null
+            }
+
+            val elapsedDouble = maxOf(0.001, (System.nanoTime() - startNano) / 1_000_000_000.0)
+            val avgMBs = (batchBytesReceived / (1024.0 * 1024.0)) / elapsedDouble
+            val label = if (totalFiles == 1) {
+                "1 file received in Downloads/All Connect"
+            } else {
+                "$totalFiles files received in Downloads/All Connect"
+            }
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "receive",
+                    batchId = batchId,
+                    status = "completed",
+                    fileName = lastName,
+                    currentIndex = totalFiles,
+                    totalFiles = totalFiles,
+                    fileBytesSent = lastFileSize,
+                    fileTotalBytes = lastFileSize,
+                    batchBytesSent = batchBytesReceived,
+                    batchTotalBytes = batchBytesReceived,
+                    speedMBps = avgMBs,
+                    speedMbps = avgMBs * 8.0,
+                    elapsedSec = elapsedDouble.toInt(),
+                    percent = 100,
+                    mode = GLOBAL_HTTP_DL_LABEL,
+                    message = label
+                )
+            )
+        } catch (e: Exception) {
+            TurboTransferEngine.abortIncomingFile(context, currentTarget)
+            val elapsedInt = maxOf(0, ((System.nanoTime() - startNano) / 1_000_000_000L).toInt())
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "receive",
+                    batchId = batchId,
+                    status = if (isCancelled) "cancelled" else "error",
+                    fileName = lastName,
+                    currentIndex = 0,
+                    totalFiles = totalFiles,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = 0L,
+                    batchBytesSent = batchBytesReceived,
+                    batchTotalBytes = batchBytesReceived,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = elapsedInt,
+                    percent = 0,
+                    mode = GLOBAL_HTTP_DL_LABEL,
+                    message = if (isCancelled) "Download cancelled" else (e.message ?: "Global download failed")
+                )
+            )
         }
     }
 

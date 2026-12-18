@@ -58,6 +58,9 @@ class PhoneCameraService : Service() {
         private const val JPEG_QUALITY = 58
 
         @Volatile
+        var adaptiveSlowMode: Boolean = false
+
+        @Volatile
         var isStreaming: Boolean = false
 
         @Volatile
@@ -68,6 +71,9 @@ class PhoneCameraService : Service() {
 
         @Volatile
         var onFrameCaptured: ((String, Int, Int, Int) -> Unit)? = null
+
+        @Volatile
+        var onFrameBytes: ((ByteArray, Int, Int, Int) -> Unit)? = null
 
         @Volatile
         var onStatusChanged: ((Boolean, String, Boolean, String) -> Unit)? = null
@@ -308,8 +314,9 @@ class PhoneCameraService : Service() {
                         return@setOnImageAvailableListener
                     }
 
+                    val minInterval = if (adaptiveSlowMode) 95L else MIN_FRAME_INTERVAL_MS
                     val now = android.os.SystemClock.elapsedRealtime()
-                    if (now - lastFrameMs < MIN_FRAME_INTERVAL_MS || !processingFrame.compareAndSet(false, true)) {
+                    if (now - lastFrameMs < minInterval || !processingFrame.compareAndSet(false, true)) {
                         image.close()
                         return@setOnImageAvailableListener
                     }
@@ -545,13 +552,22 @@ class PhoneCameraService : Service() {
 
         val yuvImage = YuvImage(nv21Scratch, ImageFormat.NV21, w, h, null)
         val baos = ByteArrayOutputStream(48 * 1024)
-        if (!yuvImage.compressToJpeg(Rect(0, 0, w, h), JPEG_QUALITY, baos)) {
+        val qual = if (adaptiveSlowMode) 42 else JPEG_QUALITY
+        if (!yuvImage.compressToJpeg(Rect(0, 0, w, h), qual, baos)) {
             return
         }
-        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        val jpgBytes = baos.toByteArray()
         val orient = sensorOrientation
-        mainHandler.post {
-            onFrameCaptured?.invoke(b64, w, h, orient)
+        val rawCb = onFrameBytes
+        if (rawCb != null) {
+            mainHandler.post {
+                rawCb.invoke(jpgBytes, w, h, orient)
+            }
+        } else {
+            val b64 = Base64.encodeToString(jpgBytes, Base64.NO_WRAP)
+            mainHandler.post {
+                onFrameCaptured?.invoke(b64, w, h, orient)
+            }
         }
     }
 

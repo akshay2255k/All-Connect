@@ -41,6 +41,9 @@ class ScreenCastService : Service() {
  private const val MIN_FRAME_INTERVAL_MS = 75L // ~13 FPS 
 
         @Volatile
+        var adaptiveSlowMode: Boolean = false
+
+        @Volatile
         var isCasting: Boolean = false
 
         @Volatile
@@ -194,8 +197,9 @@ class ScreenCastService : Service() {
             null
         } ?: return
 
+        val minInterval = if (adaptiveSlowMode) 145L else MIN_FRAME_INTERVAL_MS
         val now = System.currentTimeMillis()
-        if (now - lastFrameMs < MIN_FRAME_INTERVAL_MS || !processingFrame.compareAndSet(false, true)) {
+        if (now - lastFrameMs < minInterval || !processingFrame.compareAndSet(false, true)) {
             image.close()
             return
         }
@@ -226,7 +230,8 @@ class ScreenCastService : Service() {
             }
 
             val baos = ByteArrayOutputStream(32768)
-            finalBmp.compress(Bitmap.CompressFormat.JPEG, 55, baos)
+            val qual = if (adaptiveSlowMode) 40 else 55
+            finalBmp.compress(Bitmap.CompressFormat.JPEG, qual, baos)
             finalBmp.recycle()
 
             val jpgB64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)

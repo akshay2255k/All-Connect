@@ -20,16 +20,23 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import struct
+import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Optional, Tuple
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+
+from firebase_sync import publish_boot_status
+from global_tunnel import DEFAULT_FIREBASE_DB_URL, find_cloudflared_executable
+from security import effective_client_ip, verify_hmac_signature
 
 
 UNLOCK_VAULT_DIR = Path(r"C:\ProgramData\AllConnect\unlock")
@@ -362,6 +369,7 @@ class UnlockVaultStore:
     def __init__(self, vault_dir: Path = UNLOCK_VAULT_DIR):
         self.vault_dir = Path(vault_dir)
         self.devices_file = self.vault_dir / "unlock_devices.json"
+        self.hmac_devices_file = self.vault_dir / "unlock_hmac_devices.json"
         self.vault_file = self.vault_dir / "unlock_vault.bin"
         self.config_file = self.vault_dir / "unlock_config.json"
 
@@ -374,16 +382,36 @@ class UnlockVaultStore:
         except Exception:
             return False
 
-    def get_pc_id(self) -> str:
+    def get_config_dict(self) -> dict:
         try:
             if self.config_file.exists():
                 data = json.loads(self.config_file.read_text(encoding="utf-8"))
-                pid = str(data.get("pc_id", "")).strip()
-                if pid:
-                    return pid
-        except Exception as exc:
-            _log_unlock(f"Client handler error: {exc!r}")
-        return socket.gethostname()
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def get_pc_id(self) -> str:
+        data = self.get_config_dict()
+        pid = str(data.get("pc_id", "")).strip()
+        return pid or socket.gethostname()
+
+    def get_device_hmac_key(self, device_id: str) -> Optional[bytes]:
+        try:
+            if not self.hmac_devices_file.exists():
+                return None
+            data = json.loads(self.hmac_devices_file.read_text(encoding="utf-8"))
+            entry = (data.get("devices") or {}).get(device_id)
+            if not isinstance(entry, dict):
+                return None
+            sk_b64 = str(entry.get("shared_key", "")).strip()
+            if not sk_b64:
+                return None
+            raw = base64.b64decode(sk_b64)
+            return raw if len(raw) == 32 else None
+        except Exception:
+            return None
 
     def get_device_pubkey(self, device_id: str) -> Optional[ec.EllipticCurvePublicKey]:
         try:
@@ -433,28 +461,40 @@ class UnlockChallengeProtocol:
         self.on_unlock_verified = on_unlock_verified or push_credential_to_logonui_pipe
         self.clock_fn = clock_fn
         # Track failed attempts & lockouts keyed by IP / device_id
+        self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._lockouts: dict[str, float] = {}
+        self._seen_nonces: dict[tuple[str, str], float] = {}
+        self._pending_http_challenges: dict[str, dict] = {}
 
     def _is_locked_out(self, key: str) -> Tuple[bool, int]:
-        until = self._lockouts.get(key, 0.0)
-        now = self.clock_fn()
-        if until > now:
-            return True, int(max(1, round(until - now)))
-        if key in self._lockouts:
-            self._lockouts.pop(key, None)
-            self._failures.pop(key, None)
-        return False, 0
+        if not key:
+            return False, 0
+        with self._lock:
+            until = self._lockouts.get(key, 0.0)
+            now = self.clock_fn()
+            if until > now:
+                return True, int(max(1, round(until - now)))
+            if key in self._lockouts:
+                self._lockouts.pop(key, None)
+                self._failures.pop(key, None)
+            return False, 0
 
     def _record_failure(self, key: str) -> None:
-        cnt = self._failures.get(key, 0) + 1
-        self._failures[key] = cnt
-        if cnt >= MAX_FAILED_ATTEMPTS:
-            self._lockouts[key] = self.clock_fn() + LOCKOUT_SECONDS
+        if not key:
+            return
+        with self._lock:
+            cnt = self._failures.get(key, 0) + 1
+            self._failures[key] = cnt
+            if cnt >= MAX_FAILED_ATTEMPTS:
+                self._lockouts[key] = self.clock_fn() + LOCKOUT_SECONDS
 
     def _clear_failures(self, key: str) -> None:
-        self._failures.pop(key, None)
-        self._lockouts.pop(key, None)
+        if not key:
+            return
+        with self._lock:
+            self._failures.pop(key, None)
+            self._lockouts.pop(key, None)
 
     def handle_hello(self, peer_ip: str, device_id: str) -> Tuple[dict, Optional[dict]]:
         dev = str(device_id or "").strip()
@@ -511,12 +551,17 @@ class UnlockChallengeProtocol:
         session_challenge: Optional[dict],
         signature_b64: str,
     ) -> dict:
-        if session_challenge is None or session_challenge.get("used"):
+        with self._lock:
+            if session_challenge is None or session_challenge.get("used"):
+                already_invalid = True
+            else:
+                already_invalid = False
+                # Single-use nonce: mark consumed immediately before checking signature
+                session_challenge["used"] = True
+        if already_invalid or session_challenge is None:
             self._record_failure(peer_ip)
             return {"type": "unlock_result", "ok": False, "error": "Invalid or replayed challenge"}
 
-        # Single-use nonce: mark consumed immediately before checking signature
-        session_challenge["used"] = True
         dev = session_challenge["device_id"]
 
         for k in (dev, peer_ip):
@@ -591,6 +636,101 @@ class UnlockChallengeProtocol:
             }
         return {"type": "unlock_result", "ok": True}
 
+    def handle_http_unlock(
+        self,
+        peer_ip: str,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body_json: dict,
+    ) -> tuple[int, dict]:
+        dev_id = str(headers.get("x-ac-device", "") or body_json.get("device_id", "")).strip()
+        for k in (dev_id, peer_ip):
+            if not k:
+                continue
+            locked, rem = self._is_locked_out(k)
+            if locked:
+                return 429, {
+                    "ok": False,
+                    "error": f"Locked out. Retry in {rem}s.",
+                    "retry_after": rem,
+                }
+
+        if not self.store.is_unlock_enabled():
+            return 403, {"ok": False, "error": "Remote PC Unlock is disabled in Settings"}
+
+        hmac_key = self.store.get_device_hmac_key(dev_id)
+        if hmac_key is None:
+            self._record_failure(peer_ip)
+            return 401, {"ok": False, "error": "Unauthorized or unsynced unlock device"}
+
+        with self._lock:
+            ok_sig, sig_err = verify_hmac_signature(
+                shared_key=hmac_key,
+                method=method,
+                path=path,
+                device_id=dev_id,
+                ts_raw=headers.get("x-ac-ts", ""),
+                nonce=headers.get("x-ac-nonce", ""),
+                sig_raw=headers.get("x-ac-sig", ""),
+                seen_nonces=self._seen_nonces,
+            )
+        if not ok_sig:
+            if peer_ip:
+                self._record_failure(peer_ip)
+            elif dev_id:
+                self._record_failure(dev_id)
+            return 401, {"ok": False, "error": sig_err}
+
+        mode = str(body_json.get("mode", "")).strip().lower()
+        if mode not in ("ecdsa_hello", "ecdsa_proof", "hmac_unlock"):
+            return 400, {"ok": False, "error": "Missing or invalid unlock mode"}
+
+        if mode == "ecdsa_hello":
+            reply, ch = self.handle_hello(peer_ip, dev_id)
+            if ch is None:
+                return 403, {"ok": False, "error": reply.get("error", "Rejected")}
+            ch_id = secrets.token_urlsafe(16)
+            now_v = self.clock_fn()
+            with self._lock:
+                self._pending_http_challenges[ch_id] = ch
+                # Prune stale pending challenges
+                expired = [
+                    k
+                    for k, v in self._pending_http_challenges.items()
+                    if now_v > float(v.get("expires_at", 0))
+                ]
+                for k in expired:
+                    self._pending_http_challenges.pop(k, None)
+            return 200, {"ok": True, "challenge_id": ch_id, **reply}
+
+        if mode == "ecdsa_proof":
+            ch_id = str(body_json.get("challenge_id", "")).strip()
+            with self._lock:
+                ch = self._pending_http_challenges.pop(ch_id, None)
+            res = self.handle_proof(peer_ip, ch, str(body_json.get("signature_b64", "")))
+            return (200 if res.get("ok") else 401), res
+
+        # Default authenticated HMAC unlock (device biometric verified on phone prior to signing)
+        self._clear_failures(dev_id)
+        self._clear_failures(peer_ip)
+        try:
+            dom, usr, pwd = self.store.load_credentials()
+        except Exception:
+            return 503, {"ok": False, "error": "Windows unlock vault not configured"}
+
+        ok_pipe = False
+        try:
+            ok_pipe = bool(self.on_unlock_verified(dom, usr, pwd))
+        finally:
+            del pwd
+        if not ok_pipe:
+            return 409, {
+                "ok": False,
+                "error": "PC is not on Lock/Login screen or Credential Provider is not active",
+            }
+        return 200, {"ok": True, "pc_locked": False}
+
 
 class UnlockTcpServer:
     def __init__(
@@ -624,6 +764,131 @@ class UnlockTcpServer:
                 pass
             self._server = None
 
+    @staticmethod
+    async def _send_http_json(writer: asyncio.StreamWriter, status: int, data: dict) -> None:
+        reason = {
+            200: "OK",
+            400: "Bad Request",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            409: "Conflict",
+            429: "Too Many Requests",
+            503: "Service Unavailable",
+        }.get(status, "OK")
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        hdr = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Cache-Control: no-store\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(hdr + body)
+        await writer.drain()
+
+    async def _handle_http_request(
+        self,
+        first_line: bytes,
+        peer_ip: str,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            parts = first_line.decode("iso-8859-1", errors="replace").strip().split(" ")
+            method = parts[0].upper() if parts else "GET"
+            raw_target = parts[1] if len(parts) > 1 else "/"
+            clean_path = raw_target.split("?", 1)[0]
+
+            headers: dict[str, str] = {}
+            for _ in range(64):
+                hline = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                if hline in (b"\r\n", b"\n", b""):
+                    break
+                hstr = hline.decode("iso-8859-1", errors="replace").strip()
+                if ":" in hstr:
+                    k, v = hstr.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            te = headers.get("transfer-encoding", "").lower()
+            if "chunked" in te:
+                buf = bytearray()
+                while True:
+                    sz_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                    if not sz_line:
+                        break
+                    sz_str = sz_line.decode("ascii", errors="ignore").split(";", 1)[0].strip()
+                    if not sz_str:
+                        continue
+                    try:
+                        chunk_sz = int(sz_str, 16)
+                    except ValueError:
+                        await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid chunked body"})
+                        return
+                    if chunk_sz < 0:
+                        await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid chunked body"})
+                        return
+                    if chunk_sz == 0:
+                        while True:
+                            tr = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                            if tr in (b"\r\n", b"\n", b""):
+                                break
+                        break
+                    if len(buf) + chunk_sz > 65536:
+                        await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid body size"})
+                        return
+                    buf.extend(await asyncio.wait_for(reader.readexactly(chunk_sz), timeout=8.0))
+                    await asyncio.wait_for(reader.readline(), timeout=5.0)
+                body_bytes = bytes(buf)
+            else:
+                cl_raw = headers.get("content-length", "").strip()
+                try:
+                    clen = int(cl_raw) if cl_raw else 0
+                except ValueError:
+                    await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid Content-Length"})
+                    return
+                if clen < 0 or clen > 65536:
+                    await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid Content-Length"})
+                    return
+                body_bytes = await asyncio.wait_for(reader.readexactly(clen), timeout=8.0) if clen > 0 else b""
+
+            if method == "GET" and clean_path == "/health":
+                await self._send_http_json(
+                    writer,
+                    200,
+                    {
+                        "ok": True,
+                        "mode": "boot_unlock",
+                        "pc_id": self.store.get_pc_id(),
+                        "enabled": self.store.is_unlock_enabled(),
+                    },
+                )
+                return
+
+            if method == "POST" and clean_path == "/unlock":
+                try:
+                    body_json = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+                    if not isinstance(body_json, dict):
+                        body_json = {}
+                except Exception:
+                    await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid JSON"})
+                    return
+                status, resp = await asyncio.to_thread(
+                    self.protocol.handle_http_unlock,
+                    effective_client_ip(peer_ip, headers),
+                    method,
+                    clean_path,
+                    headers,
+                    body_json,
+                )
+                _log_unlock(f"HTTP /unlock from {peer_ip}: status={status} ok={resp.get('ok')}")
+                await self._send_http_json(writer, status, resp)
+                return
+
+            await self._send_http_json(writer, 404, {"ok": False, "error": "Not Found"})
+        except Exception as exc:
+            _log_unlock(f"HTTP handler error ({peer_ip}): {exc!r}")
+
     async def _handle_client(
         self,
         reader: asyncio.StreamReader,
@@ -631,19 +896,27 @@ class UnlockTcpServer:
     ) -> None:
         peer = writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if peer else ""
-        if not is_allowed_lan_ip(peer_ip):
-            writer.close()
-            return
-
         session_challenge: Optional[dict] = None
         try:
+            first_line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+            if not first_line or len(first_line) > 8192:
+                return
+
+            if first_line.startswith((b"GET ", b"POST ", b"HEAD ", b"PUT ")):
+                await self._handle_http_request(first_line, peer_ip, reader, writer)
+                return
+
+            if not is_allowed_lan_ip(peer_ip):
+                return
+
+            line: bytes | None = first_line
             for _ in range(4):
-                line = await asyncio.wait_for(reader.readline(), timeout=15.0)
-                if not line:
-                    break
-                if len(line) > 8192:
+                if line is None:
+                    line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+                if not line or len(line) > 8192:
                     break
                 msg = json.loads(line.decode("utf-8"))
+                line = None
                 mtype = str(msg.get("type", "")).strip()
 
                 if mtype == "unlock_hello":
@@ -680,12 +953,195 @@ class UnlockTcpServer:
                 pass
 
 
+_TRY_CF_RE = re.compile(r"https://([a-zA-Z0-9-]+\.trycloudflare\.com)")
+
+
+def _is_main_gateway_alive(port: int = 8765) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.6)
+    try:
+        sock.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+class _BootTunnelSupervisor:
+    """Runs temporary cloudflared tunnel on port 8769 ONLY before user login (8765 down)."""
+
+    def __init__(self, store: UnlockVaultStore) -> None:
+        self.store = store
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._stopping = False
+        self._boot_url = ""
+        self._boot_published = False
+
+    def _kill_proc(self) -> None:
+        p = self._proc
+        self._proc = None
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=2.5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _gather_local_ips() -> list[str]:
+        try:
+            from discovery import get_all_local_ips
+
+            ips = get_all_local_ips()
+            if ips:
+                return ips
+        except Exception:
+            pass
+        ips_fallback: list[str] = []
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                ip = str(s.getsockname()[0]).strip()
+                if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                    ips_fallback.append(ip)
+        except Exception:
+            pass
+        return ips_fallback
+
+    def _publish_boot(self, boot_url: str, boot_mode: bool) -> bool:
+        cfg = self.store.get_config_dict()
+        fb_url = str(cfg.get("firebase_db_url", "")).strip() or DEFAULT_FIREBASE_DB_URL
+        pc_id = str(cfg.get("pc_id", "")).strip() or socket.gethostname()
+        if not fb_url or not pc_id:
+            if not boot_mode:
+                self._boot_published = False
+            return False
+        local_ips = self._gather_local_ips()
+        try:
+            ok = bool(
+                publish_boot_status(
+                    db_url=fb_url,
+                    pc_id=pc_id,
+                    pc_name=socket.gethostname(),
+                    boot_unlock_url=boot_url,
+                    boot_mode=boot_mode,
+                    local_ips=local_ips,
+                )
+            )
+            self._boot_published = bool(ok and boot_mode)
+            if not ok:
+                _log_unlock(
+                    f"Firebase boot publish failed (boot_mode={boot_mode}); will retry if still booting."
+                )
+            return ok
+        except Exception as exc:
+            _log_unlock(f"Firebase boot publish error: {exc!r}")
+            if not boot_mode:
+                self._boot_published = False
+            return False
+
+    async def run(self) -> None:
+        await asyncio.sleep(5.0)
+        while not self._stopping:
+            try:
+                gateway_alive = await asyncio.to_thread(_is_main_gateway_alive, 8765)
+                if gateway_alive:
+                    if self._proc is not None or self._boot_url or self._boot_published:
+                        _log_unlock("Main gateway 8765 active — stopping temporary boot tunnel.")
+                        await asyncio.to_thread(self._kill_proc)
+                        self._boot_url = ""
+                        self._boot_published = False
+                        await asyncio.to_thread(self._publish_boot, "", False)
+                    await asyncio.sleep(5.0)
+                    continue
+
+                if not self.store.is_unlock_enabled():
+                    await asyncio.sleep(8.0)
+                    continue
+
+                if self._proc is None or self._proc.poll() is not None:
+                    self._boot_url = ""
+                    self._boot_published = False
+                    cfg = self.store.get_config_dict()
+                    cf_exe = str(cfg.get("cloudflared_exe", "")).strip()
+                    if not cf_exe or not Path(cf_exe).is_file():
+                        cf_exe = find_cloudflared_executable(UNLOCK_VAULT_DIR) or ""
+                    if cf_exe and Path(cf_exe).is_file():
+                        kw: dict[str, Any] = {
+                            "stdout": subprocess.PIPE,
+                            "stderr": subprocess.STDOUT,
+                            "text": True,
+                            "encoding": "utf-8",
+                            "errors": "replace",
+                            "bufsize": 1,
+                        }
+                        if sys.platform == "win32":
+                            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+                        self._proc = subprocess.Popen(
+                            [
+                                cf_exe,
+                                "tunnel",
+                                "--url",
+                                f"http://127.0.0.1:{UNLOCK_PORT}",
+                                "--no-autoupdate",
+                            ],
+                            **kw,
+                        )
+                        _log_unlock("Pre-login boot tunnel started -> 127.0.0.1:8769")
+                        asyncio.create_task(self._read_boot_url(self._proc))
+                elif self._boot_url and not self._boot_published:
+                    await asyncio.to_thread(self._publish_boot, self._boot_url, True)
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _log_unlock(f"Boot tunnel error: {exc!r}")
+                await asyncio.sleep(5.0)
+
+    async def _read_boot_url(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is None:
+            return
+        announced = False
+        while not self._stopping and self._proc is proc:
+            line = await asyncio.to_thread(proc.stdout.readline)
+            if not line:
+                break
+            if announced:
+                continue
+            m = _TRY_CF_RE.search(line)
+            if m:
+                announced = True
+                self._boot_url = f"https://{m.group(1)}"
+                _log_unlock(f"Pre-login boot tunnel ready: {self._boot_url}")
+                await asyncio.to_thread(self._publish_boot, self._boot_url, True)
+
+    async def stop(self) -> None:
+        self._stopping = True
+        await asyncio.to_thread(self._kill_proc)
+        if self._boot_url or self._boot_published:
+            self._boot_url = ""
+            self._boot_published = False
+            await asyncio.to_thread(self._publish_boot, "", False)
+
+
 async def _run_service_forever() -> None:
     srv = UnlockTcpServer()
     await srv.start()
+    boot_sup = _BootTunnelSupervisor(srv.store)
+    boot_task = asyncio.create_task(boot_sup.run())
     try:
         await asyncio.Future()
     finally:
+        boot_task.cancel()
+        try:
+            await boot_task
+        except asyncio.CancelledError:
+            pass
+        await boot_sup.stop()
         await srv.stop()
 
 
