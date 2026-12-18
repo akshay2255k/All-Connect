@@ -32,6 +32,7 @@ class _WindowsSetupAndUnlockCardsState
   bool _loading = true;
   bool _busySetup = false;
   bool _busyReconnectTunnel = false;
+  bool _busySyncKeys = false;
   bool _busySaveCreds = false;
   bool _obscurePwd = true;
   String _unlockFeedback = '';
@@ -105,6 +106,24 @@ class _WindowsSetupAndUnlockCardsState
       Future<void>.delayed(const Duration(seconds: 5), _refreshAll);
     } finally {
       if (mounted) setState(() => _busyReconnectTunnel = false);
+    }
+  }
+
+  Future<void> _syncUnlockMetadata() async {
+    setState(() => _busySyncKeys = true);
+    try {
+      final res = await widget.sendIpc(
+        {'action': 'sync_unlock_metadata'},
+        timeout: const Duration(seconds: 10),
+      );
+      if (!mounted) return;
+      final msg = (res is Map ? res['message']?.toString() : null) ??
+          'Unlock key sync requested.';
+      widget.showBanner(msg);
+      Future<void>.delayed(const Duration(seconds: 1), _refreshAll);
+      Future<void>.delayed(const Duration(seconds: 4), _refreshAll);
+    } finally {
+      if (mounted) setState(() => _busySyncKeys = false);
     }
   }
 
@@ -198,6 +217,8 @@ class _WindowsSetupAndUnlockCardsState
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final credsSaved = _unlockStatus['credentials_saved'] == true;
+    final hmacSynced = _unlockStatus['hmac_synced'] == true;
+    final needsKeySync = credsSaved && !hmacSynced;
     final phoneEnrolled = _unlockStatus['phone_enrolled'] == true;
     final gwVer = (_gwStatus['gateway_version'] as num?)?.toInt() ?? 0;
     final rawPcId = (_gwStatus['pc_id'] ?? '').toString().trim();
@@ -335,6 +356,7 @@ class _WindowsSetupAndUnlockCardsState
                       _sysStatus['windows_hello_ready'] != false,
                     ),
                     _statusPill('Virtual Camera', _sysStatus['vcam_ready'] == true),
+                    if (needsKeySync) _statusPill('Unlock Keys Unsynced', false),
                   ],
                 ),
               ],
@@ -343,6 +365,20 @@ class _WindowsSetupAndUnlockCardsState
                 spacing: 10,
                 runSpacing: 8,
                 children: [
+                  if (needsKeySync)
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFFD97706),
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: _busySyncKeys ? null : _syncUnlockMetadata,
+                      icon: const Icon(Icons.key_rounded, size: 18),
+                      label: Text(
+                        _busySyncKeys
+                            ? 'Syncing Keys...'
+                            : 'Sync Unlock Keys (Admin)',
+                      ),
+                    ),
                   FilledButton.icon(
                     onPressed: _busySetup ? null : _runElevatedSystemSetup,
                     icon: const Icon(Icons.admin_panel_settings_rounded, size: 18),

@@ -38,6 +38,8 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
   // VLC 4K Cinema State
   Player? _vlcPlayer;
   VideoController? _vlcController;
+  Future<void>? _vlcInitFuture;
+  String _vlcConfiguredReadahead = '';
   StreamSubscription<bool>? _vlcPlayingSub;
   StreamSubscription<Duration>? _vlcPosSub;
   StreamSubscription<Duration>? _vlcDurSub;
@@ -119,37 +121,72 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     _syncVlcCinema();
   }
 
-  void _ensureVlcPlayer() {
-    if (_vlcPlayer != null) return;
+  Future<void> _ensureVlcPlayer() async {
+    final desiredReadahead =
+        widget.connection.connectionMode == 'global' ? '35' : '20';
+    if (_vlcPlayer != null) {
+      if (_vlcInitFuture != null) {
+        await _vlcInitFuture;
+      }
+      final existingPlatform = _vlcPlayer?.platform;
+      if (existingPlatform is NativePlayer &&
+          _vlcConfiguredReadahead != desiredReadahead) {
+        _vlcConfiguredReadahead = desiredReadahead;
+        try {
+          await existingPlatform.setProperty(
+            'demuxer-readahead-secs',
+            desiredReadahead,
+          );
+        } catch (_) {}
+      }
+      return;
+    }
+
+    _vlcInitFuture ??= _initVlcPlayerInternal(desiredReadahead);
+    await _vlcInitFuture;
+  }
+
+  Future<void> _initVlcPlayerInternal(String readaheadSecs) async {
     final player = Player(
       configuration: const PlayerConfiguration(
-        bufferSize: 128 * 1024 * 1024, // 128 MB lookahead buffer for smooth 4K playback
+        bufferSize: 48 * 1024 * 1024, // 48 MB lookahead buffer for smooth 4K playback
       ),
     );
-    final platform = player.platform;
-    if (platform is NativePlayer) {
-      // Lossless Direct Play HW decode + deep cloud prefetch + 5G handoff reconnect
-      unawaited(platform.setProperty('hwdec', 'mediacodec-copy,auto-safe'));
-      unawaited(platform.setProperty('cache', 'yes'));
-      unawaited(platform.setProperty('demuxer-max-bytes', '134217728'));
-      unawaited(platform.setProperty('demuxer-max-back-bytes', '33554432'));
-      unawaited(platform.setProperty('demuxer-readahead-secs', '60'));
-      unawaited(
-        platform.setProperty(
-          'stream-lavf-o',
-          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3',
-        ),
-      );
-      unawaited(platform.setProperty('network-timeout', '15'));
-    }
+    _vlcPlayer = player;
+
     final controller = VideoController(
       player,
       configuration: const VideoControllerConfiguration(
         enableHardwareAcceleration: true,
       ),
     );
-    _vlcPlayer = player;
     _vlcController = controller;
+
+    final platform = player.platform;
+    if (platform is NativePlayer) {
+      // Create VideoController first so custom hwdec/sync overrides stay applied
+      await platform.setProperty('hwdec', 'mediacodec,mediacodec-copy,auto-safe');
+      await platform.setProperty('vd-lavc-fast', 'yes');
+      await platform.setProperty('framedrop', 'vo');
+      await platform.setProperty('video-sync', 'audio');
+      await platform.setProperty('cache', 'yes');
+      await platform.setProperty('demuxer-max-bytes', '48000000');
+      await platform.setProperty('demuxer-max-back-bytes', '16000000');
+      _vlcConfiguredReadahead = readaheadSecs;
+      await platform.setProperty('demuxer-readahead-secs', readaheadSecs);
+      await platform.setProperty(
+        'stream-lavf-o',
+        'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3',
+      );
+      await platform.setProperty('network-timeout', '15');
+    }
+
+    if (!mounted) {
+      _vlcController = null;
+      _vlcPlayer = null;
+      unawaited(player.dispose());
+      return;
+    }
 
     _vlcPlayingSub = player.stream.playing.listen((v) {
       if (mounted) setState(() => _playerPlaying = v);
@@ -165,14 +202,48 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     });
     _vlcErrorSub = player.stream.error.listen((err) {
       if (!mounted || !_vlcCinemaAttached || _loadedVlcUrl.isEmpty) return;
+      final lower = err.toLowerCase().trim();
+      if (lower.isEmpty ||
+          lower.contains('subtitle') ||
+          lower.contains('subrip') ||
+          lower.contains('font') ||
+          lower.contains('warning') ||
+          lower.contains('deprecated')) {
+        return;
+      }
+      final isStreamFailure = lower.contains('failed to open') ||
+          lower.contains('could not open') ||
+          lower.contains('unable to open') ||
+          lower.contains('403') ||
+          lower.contains('401') ||
+          lower.contains('404') ||
+          lower.contains('502') ||
+          lower.contains('503') ||
+          lower.contains('timeout') ||
+          lower.contains('timed out') ||
+          lower.contains('connection') ||
+          lower.contains('broken pipe') ||
+          lower.contains('reset by peer') ||
+          lower.contains('network') ||
+          lower.contains('io error') ||
+          lower.contains('error reading');
+      if (!isStreamFailure) return;
       final now = DateTime.now();
       if (now.difference(_lastCinemaRecoverAt).inSeconds < 5) return;
       _lastCinemaRecoverAt = now;
       final resumePos = _playerPos;
       final curUrl = _loadedVlcUrl;
       unawaited(
-        Future<void>.delayed(const Duration(milliseconds: 900), () async {
-          if (!mounted || !_vlcCinemaAttached || _loadedVlcUrl != curUrl) return;
+        Future<void>.delayed(const Duration(milliseconds: 1500), () async {
+          if (!mounted ||
+              !_vlcCinemaAttached ||
+              _loadedVlcUrl != curUrl ||
+              _playerPlaying ||
+              widget.connection.vlcCinemaState == 'paused') {
+            return;
+          }
+          await _ensureVlcPlayer();
+          if (!mounted || !_vlcCinemaAttached) return;
           final resolved = await widget.connection.resolveSignedCinemaMedia(
             forceRefresh: true,
           );
@@ -203,6 +274,8 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
         }),
       );
     });
+
+    if (mounted) setState(() {});
   }
 
   void _syncVlcCinema() {
@@ -220,7 +293,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     final shouldCinema = cinemaReady && !_userForcedDesktop;
 
     if (shouldCinema) {
-      _ensureVlcPlayer();
+      unawaited(_ensureVlcPlayer());
       if (!_vlcCinemaAttached) {
         _vlcCinemaAttached = true;
         c.attachVlcCinema();
@@ -236,6 +309,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
         final shouldPlay = c.vlcCinemaState != 'paused';
         unawaited(() async {
           try {
+            await _ensureVlcPlayer();
             final resolved = await c.resolveSignedCinemaMedia();
             if (!mounted || !c.isOnline || _userForcedDesktop || !c.vlcCinemaActive) {
               return;

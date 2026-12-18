@@ -427,8 +427,26 @@ Future<void> showPowerSheet(
   BuildContext context,
   ConnectionService connection,
 ) {
+  final rootMessenger = ScaffoldMessenger.maybeOf(context);
+  void showPowerSnack(bool ok, String message) {
+    final text = message.trim().isNotEmpty
+        ? message.trim()
+        : (ok ? 'Command sent to laptop' : 'Laptop command failed');
+    rootMessenger?.hideCurrentSnackBar();
+    rootMessenger?.showSnackBar(
+      SnackBar(
+        content: Text(text),
+        backgroundColor:
+            ok ? const Color(0xFF0D9488) : const Color(0xFFDC2626),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
   Future<void> confirmAndRun({
     required BuildContext sheetCtx,
+    required void Function(void Function()) setSheetState,
+    required void Function(bool ok, String msg) onFeedback,
     required String title,
     required String message,
     required String command,
@@ -455,7 +473,11 @@ Future<void> showPowerSheet(
       ),
     );
     if (confirmed == true) {
-      await connection.sendPowerCommand(command);
+      final (ok, msg) = await connection.sendPowerCommand(command);
+      if (sheetCtx.mounted) {
+        setSheetState(() => onFeedback(ok, msg));
+      }
+      showPowerSnack(ok, msg);
     }
   }
 
@@ -605,11 +627,13 @@ Future<void> showPowerSheet(
                   ),
                 ],
                 const SizedBox(height: 14),
-                IgnorePointer(
-                  ignoring: !isOnline,
-                  child: Opacity(
-                    opacity: isOnline ? 1.0 : 0.42,
-                    child: GridView.count(
+                Builder(
+                  builder: (_) {
+                    final canUnlockNow =
+                        connection.pcLocked || connection.bootUnlockReady;
+                    final canTapLockOrUnlock =
+                        isOnline || connection.bootUnlockReady;
+                    return GridView.count(
                       crossAxisCount: 2,
                       crossAxisSpacing: 12,
                       mainAxisSpacing: 12,
@@ -617,66 +641,116 @@ Future<void> showPowerSheet(
                       shrinkWrap: true,
                       physics: const NeverScrollableScrollPhysics(),
                       children: [
-                        _PowerActionTile(
-                          icon: connection.pcLocked
-                              ? Icons.lock_open_rounded
-                              : Icons.lock_rounded,
-                          label: connection.pcLocked
-                              ? 'Unlock Screen'
-                              : 'Lock Screen',
-                          accent: const Color(0xFF00D2B8),
-                          onTap: () async {
-                            Navigator.of(ctx).pop();
-                            if (connection.pcLocked) {
-                              await connection.unlockPcWithBiometrics();
-                            } else {
-                              await connection.sendPowerCommand('lock');
-                            }
-                          },
-                        ),
-                        _PowerActionTile(
-                          icon: Icons.bedtime_rounded,
-                          label: 'Sleep',
-                          accent: const Color(0xFF3B82F6),
-                          onTap: () => confirmAndRun(
-                            sheetCtx: ctx,
-                            title: 'Put Laptop to Sleep?',
-                            message: 'Your laptop will enter sleep mode immediately.',
-                            command: 'sleep',
+                        IgnorePointer(
+                          ignoring: !canTapLockOrUnlock,
+                          child: Opacity(
+                            opacity: canTapLockOrUnlock ? 1.0 : 0.42,
+                            child: _PowerActionTile(
+                              icon: canUnlockNow
+                                  ? Icons.lock_open_rounded
+                                  : Icons.lock_rounded,
+                              label:
+                                  canUnlockNow ? 'Unlock Screen' : 'Lock Screen',
+                              accent: const Color(0xFF00D2B8),
+                              onTap: () async {
+                                Navigator.of(ctx).pop();
+                                final (ok, msg) = canUnlockNow
+                                    ? await connection.unlockPcWithBiometrics()
+                                    : await connection.sendPowerCommand('lock');
+                                showPowerSnack(ok, msg);
+                              },
+                            ),
                           ),
                         ),
-                        _PowerActionTile(
-                          icon: Icons.restart_alt_rounded,
-                          label: 'Restart',
-                          accent: const Color(0xFFF59E0B),
-                          onTap: () => confirmAndRun(
-                            sheetCtx: ctx,
-                            title: 'Restart Laptop?',
-                            message: 'Your laptop will restart in 5 seconds.',
-                            command: 'restart',
+                        IgnorePointer(
+                          ignoring: !isOnline,
+                          child: Opacity(
+                            opacity: isOnline ? 1.0 : 0.42,
+                            child: _PowerActionTile(
+                              icon: Icons.bedtime_rounded,
+                              label: 'Sleep',
+                              accent: const Color(0xFF3B82F6),
+                              onTap: () => confirmAndRun(
+                                sheetCtx: ctx,
+                                setSheetState: setSheetState,
+                                onFeedback: (ok, msg) {
+                                  statusOk = ok;
+                                  statusNote = msg;
+                                },
+                                title: 'Put Laptop to Sleep?',
+                                message:
+                                    'Your laptop will enter sleep mode immediately.',
+                                command: 'sleep',
+                              ),
+                            ),
                           ),
                         ),
-                        _PowerActionTile(
-                          icon: Icons.power_settings_new_rounded,
-                          label: 'Shut Down',
-                          accent: const Color(0xFFEF4444),
-                          onTap: () => confirmAndRun(
-                            sheetCtx: ctx,
-                            title: 'Shut Down Laptop?',
-                            message: 'Your laptop will shut down in 5 seconds.',
-                            command: 'shutdown',
+                        IgnorePointer(
+                          ignoring: !isOnline,
+                          child: Opacity(
+                            opacity: isOnline ? 1.0 : 0.42,
+                            child: _PowerActionTile(
+                              icon: Icons.restart_alt_rounded,
+                              label: 'Restart',
+                              accent: const Color(0xFFF59E0B),
+                              onTap: () => confirmAndRun(
+                                sheetCtx: ctx,
+                                setSheetState: setSheetState,
+                                onFeedback: (ok, msg) {
+                                  statusOk = ok;
+                                  statusNote = msg;
+                                },
+                                title: 'Restart Laptop?',
+                                message: 'Your laptop will restart in 5 seconds.',
+                                command: 'restart',
+                              ),
+                            ),
+                          ),
+                        ),
+                        IgnorePointer(
+                          ignoring: !isOnline,
+                          child: Opacity(
+                            opacity: isOnline ? 1.0 : 0.42,
+                            child: _PowerActionTile(
+                              icon: Icons.power_settings_new_rounded,
+                              label: 'Shut Down',
+                              accent: const Color(0xFFEF4444),
+                              onTap: () => confirmAndRun(
+                                sheetCtx: ctx,
+                                setSheetState: setSheetState,
+                                onFeedback: (ok, msg) {
+                                  statusOk = ok;
+                                  statusNote = msg;
+                                },
+                                title: 'Shut Down Laptop?',
+                                message:
+                                    'Your laptop will shut down in 5 seconds.',
+                                command: 'shutdown',
+                              ),
+                            ),
                           ),
                         ),
                       ],
-                    ),
-                  ),
+                    );
+                  },
                 ),
                 const SizedBox(height: 12),
                 SizedBox(
                   width: double.infinity,
                   child: OutlinedButton.icon(
                     onPressed: isOnline
-                        ? () => connection.sendPowerCommand('cancel_shutdown')
+                        ? () async {
+                            final (ok, msg) = await connection.sendPowerCommand(
+                              'cancel_shutdown',
+                            );
+                            if (ctx.mounted) {
+                              setSheetState(() {
+                                statusOk = ok;
+                                statusNote = msg;
+                              });
+                            }
+                            showPowerSnack(ok, msg);
+                          }
                         : null,
                     icon: const Icon(Icons.undo_rounded, size: 18),
                     label: const Text('Cancel Scheduled Restart / Shutdown'),

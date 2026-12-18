@@ -86,6 +86,62 @@ def ensure_secure_vault_dir(vault_dir: Path = UNLOCK_VAULT_DIR) -> None:
     )
 
 
+def refresh_public_unlock_meta(vault_dir: Path = UNLOCK_VAULT_DIR) -> None:
+    """Writes non-secret unlock status flags outside the ACL-locked vault dir."""
+    meta_file = vault_dir.parent / "unlock_meta.json"
+    creds_saved = False
+    try:
+        creds_saved = (vault_dir / "unlock_vault.bin").is_file()
+    except OSError:
+        creds_saved = False
+
+    cfg_data: dict = {}
+    try:
+        cfg_file = vault_dir / "unlock_config.json"
+        if cfg_file.is_file():
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg_data = loaded
+    except Exception:
+        cfg_data = {}
+
+    synced_ids: list[str] = []
+    try:
+        h_file = vault_dir / "unlock_hmac_devices.json"
+        if h_file.is_file():
+            h_json = json.loads(h_file.read_text(encoding="utf-8"))
+            devs = h_json.get("devices") if isinstance(h_json, dict) else None
+            if isinstance(devs, dict):
+                synced_ids = sorted(str(k) for k in devs.keys() if str(k).strip())
+    except Exception:
+        pass
+
+    enrolled_ids: list[str] = []
+    try:
+        d_file = vault_dir / "unlock_devices.json"
+        if d_file.is_file():
+            d_json = json.loads(d_file.read_text(encoding="utf-8"))
+            devs = d_json.get("devices") if isinstance(d_json, dict) else None
+            if isinstance(devs, dict):
+                enrolled_ids = sorted(str(k) for k in devs.keys() if str(k).strip())
+    except Exception:
+        pass
+
+    payload = {
+        "credentials_saved": creds_saved,
+        "remote_pc_unlock": bool(cfg_data.get("remote_pc_unlock", False)),
+        "pc_id": str(cfg_data.get("pc_id", "")),
+        "firebase_db_url_set": bool(str(cfg_data.get("firebase_db_url", "")).strip()),
+        "synced_device_ids": synced_ids,
+        "enrolled_device_ids": enrolled_ids,
+    }
+    try:
+        meta_file.parent.mkdir(parents=True, exist_ok=True)
+        meta_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def save_credentials_to_vault(
     domain: str,
     username: str,
@@ -104,6 +160,7 @@ def save_credentials_to_vault(
     encrypted = dpapi_protect_machine(payload)
     vault_file = vault_dir / "unlock_vault.bin"
     vault_file.write_bytes(encrypted)
+    refresh_public_unlock_meta(vault_dir)
     return vault_file
 
 
@@ -132,6 +189,7 @@ def save_config(
     if cloudflared_exe is not None and str(cloudflared_exe).strip():
         existing["cloudflared_exe"] = str(cloudflared_exe).strip()
     cfg_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    refresh_public_unlock_meta(vault_dir)
 
 
 def sync_hmac_devices(
@@ -144,6 +202,7 @@ def sync_hmac_devices(
         json.dumps({"devices": hmac_devices}, indent=2),
         encoding="utf-8",
     )
+    refresh_public_unlock_meta(vault_dir)
 
 
 def apply_device_enrollment(
@@ -184,6 +243,7 @@ def apply_device_enrollment(
             "shared_key": shared_key_b64,
         }
         hmac_file.write_text(json.dumps(h_data, indent=2), encoding="utf-8")
+    refresh_public_unlock_meta(vault_dir)
 
 
 def main() -> int:
@@ -238,11 +298,7 @@ def main() -> int:
         vault = UNLOCK_VAULT_DIR / "unlock_vault.bin"
         if vault.exists():
             vault.unlink()
-        try:
-            meta = UNLOCK_VAULT_DIR.parent / "unlock_meta.json"
-            meta.write_text(json.dumps({"credentials_saved": False}), encoding="utf-8")
-        except Exception:
-            pass
+        refresh_public_unlock_meta(UNLOCK_VAULT_DIR)
         print("[OK] Removed DPAPI credential vault.")
         return 0
 
@@ -258,14 +314,10 @@ def main() -> int:
             blob_path.unlink()
         except Exception:
             pass
-        try:
-            meta = UNLOCK_VAULT_DIR.parent / "unlock_meta.json"
-            meta.write_text(json.dumps({"credentials_saved": True}), encoding="utf-8")
-        except Exception:
-            pass
         save_config(True)
         _apply_sync_meta_file(args.sync_meta)
         save_config(True)
+        refresh_public_unlock_meta(UNLOCK_VAULT_DIR)
         print(f"[OK] DPAPI Machine Vault saved: {vault_file}")
         return 0
 

@@ -226,7 +226,7 @@ class AboutScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        'Version 1.1.0',
+                        'Version 1.1.1',
                         style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                       ),
                     ],
@@ -241,32 +241,32 @@ class AboutScreen extends StatelessWidget {
             icon: Icons.hub_rounded,
             children: const [
               _BulletLine(
+                'Unified Gateway v2 & Instant Auto-Switching',
+                'Automatically uses strict HMAC-secured Local Wi-Fi (port 8765) at home and transitions within ~1.5s to your encrypted Cloudflare TLS Global 5G Tunnel whenever you switch networks.',
+              ),
+              _BulletLine(
                 'Biometric Boot & Lock Unlock',
-                'Unlock your Windows PC at both the Lock Screen and Cold Boot Login Screen using your phone\'s hardware-backed Fingerprint (ECDSA P-256 via AndroidKeyStore + Windows Credential Provider V2).',
+                'Unlock your Windows 11 PC at both the Lock Screen and Cold Boot Login Screen using your phone\'s hardware-backed Fingerprint (ECDSA P-256 via AndroidKeyStore + Windows Credential Provider V2).',
               ),
               _BulletLine(
-                'Instant File Transfer & USB Turbo',
-                'Send and receive photos, videos, APKs, and folders at full LAN Wi-Fi speed or wired USB Turbo speed with zero cloud upload limits.',
+                'VLC Direct 4K Cinema & Lock/Unlock Toggle',
+                'Auto-stream original 4K/HDR movies with audio and subtitles directly from VLC over LAN (port 8768) or Global Cloud HTTP 206 ranges, with zero-copy MediaCodec decode and a single Lock Screen ↔ Unlock Screen toggle.',
               ),
               _BulletLine(
-                'Local Wi-Fi & Global Cloud Tunnel',
-                'Automatically connects over low-latency Local Wi-Fi at home and falls back to encrypted Cloudflare Global Tunnel when you are away.',
+                'Background Turbo Files & Remote PC Browser',
+                'Browse PC drives remotely and send/receive photos, videos, APKs, and folders in the background via Android Share Sheet, Local Wi-Fi, USB Turbo, or Global Cloud HTTP 206 streaming.',
               ),
               _BulletLine(
-                'Live Notifications & Auto-OTP',
-                'Mirror phone notifications to Windows with instant inline quick replies and automatic OTP detection & clipboard copy.',
+                'Adaptive Screen Mirroring & Phone Webcam',
+                'Mirror your phone or PC screen with real-time RTT scaling, or stream your phone as a native Windows 11 Virtual Camera (AllConnectVCam) with a mandatory Allow/Reject approval prompt.',
               ),
               _BulletLine(
                 'Smart Calls & Bluetooth Headset Routing',
-                'Answer incoming calls from your PC with caller ID, mute mic, transfer mid-call between phone earpiece and laptop, and route voice audio through your laptop\'s Bluetooth Headset/Earbuds.',
+                'Answer incoming calls from Windows with caller ID, mute mic, transfer audio mid-call between phone earpiece and PC, and automatically route calls through your laptop Bluetooth headset or earbuds.',
               ),
               _BulletLine(
-                'Screen Mirroring & VLC 4K Cinema',
-                'Mirror your phone or PC screen interactively, or auto-stream original 4K/HDR videos with subtitles from VLC directly to your phone over LAN.',
-              ),
-              _BulletLine(
-                'Clipboard Sync, Phone Webcam & Universal Input',
-                'Sync text and images between PC and phone, turn your phone into a native Windows 11 Virtual Camera (with mandatory Allow/Reject gate), and type or move across devices seamlessly.',
+                'Notifications, Auto-OTP, Clipboard, Macro Deck & Laser',
+                'Mirror phone alerts with inline replies and Auto-OTP copy, sync text and image clipboards both ways, launch PC Macro Deck shortcuts, and point using Gyro Presentation Air Laser.',
               ),
             ],
           ),
@@ -323,12 +323,12 @@ class AboutScreen extends StatelessWidget {
           const SizedBox(height: 26),
           Center(
             child: Text(
-              'Developed by Across',
+              'Created by Akshay K • Developed by Across',
               style: TextStyle(
                 fontSize: 13.5,
                 fontWeight: FontWeight.w700,
                 color: p.textPrimary,
-                letterSpacing: 0.4,
+                letterSpacing: 0.3,
               ),
             ),
           ),

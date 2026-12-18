@@ -62,6 +62,48 @@ def _schedule_delete_on_reboot(path: Path) -> None:
         pass
 
 
+def _stop_port_8769_listeners() -> None:
+    """Terminates any stale process holding TCP port 8769 before starting UnlockService."""
+    try:
+        import psutil
+    except Exception:
+        return
+    my_pid = os.getpid()
+    killed_any = False
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            try:
+                if (
+                    conn.laddr
+                    and conn.laddr.port == 8769
+                    and conn.status == psutil.CONN_LISTEN
+                    and conn.pid
+                    and conn.pid != my_pid
+                ):
+                    proc = psutil.Process(conn.pid)
+                    _log_setup(f"Stopping stale process PID={conn.pid} ({proc.name()}) holding port 8769")
+                    proc.terminate()
+                    killed_any = True
+            except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError, OSError):
+                continue
+        if killed_any:
+            time.sleep(0.6)
+            for conn in psutil.net_connections(kind="inet"):
+                try:
+                    if (
+                        conn.laddr
+                        and conn.laddr.port == 8769
+                        and conn.status == psutil.CONN_LISTEN
+                        and conn.pid
+                        and conn.pid != my_pid
+                    ):
+                        psutil.Process(conn.pid).kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError, OSError):
+                    continue
+    except (psutil.AccessDenied, PermissionError, OSError):
+        pass
+
+
 def _stop_unlock_service_and_host(wait_seconds: float = 5.0) -> None:
     _run_cmd(["sc", "stop", UNLOCK_SERVICE_NAME], timeout=15)
     deadline = time.monotonic() + wait_seconds
@@ -79,6 +121,7 @@ def _stop_unlock_service_and_host(wait_seconds: float = 5.0) -> None:
     if host_still_alive:
         _run_cmd(["taskkill", "/F", "/IM", "AllConnectUnlockSvcHost.exe", "/T"], timeout=10)
         time.sleep(0.5)
+    _stop_port_8769_listeners()
 
 
 def _safe_replace_file(src: Path, dst: Path) -> tuple[bool, str]:
@@ -192,12 +235,16 @@ def _find_cloudflared() -> str:
     return which or ""
 
 
-def _check_firewall_rule(rule_name: str) -> bool:
+def _check_firewall_rule(rule_name: str, required_port: str | None = None) -> bool:
     rc, out, _ = _run_cmd(
         ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"],
         timeout=10,
     )
-    return rc == 0 and rule_name.lower() in out.lower()
+    if rc != 0 or rule_name.lower() not in out.lower():
+        return False
+    if required_port and required_port not in out:
+        return False
+    return True
 
 
 def _check_autostart_task() -> bool:
@@ -281,15 +328,27 @@ def _check_vault_saved() -> bool:
     try:
         if meta_file.is_file():
             data = json.loads(meta_file.read_text(encoding="utf-8"))
-            return bool(data.get("credentials_saved", False))
+            if "credentials_saved" in data:
+                return bool(data.get("credentials_saved", False))
+    except Exception:
+        pass
+    # Fallback: ask local AllConnectUnlockService /health if running
+    try:
+        import urllib.request
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:8769/health", timeout=0.35) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            if isinstance(body, dict) and body.get("mode") == "boot_unlock":
+                return bool(body.get("vault_ready", False))
     except Exception:
         pass
     return False
 
 
 def get_system_setup_status() -> dict:
-    fw_local = _check_firewall_rule("AllConnect Local Ports")
-    fw_unlock = _check_firewall_rule("All Connect Biometric Unlock LAN 8769")
+    fw_local = _check_firewall_rule("AllConnect Local Ports", required_port="8768")
+    fw_unlock = _check_firewall_rule("All Connect Biometric Unlock LAN 8769", required_port="8769")
     autostart_ok = _check_autostart_task()
     svc_installed, svc_running = _check_unlock_service_status()
     cred_ok = _check_credential_provider()
@@ -546,7 +605,11 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
 
         # Sync PC ID, Firebase URL, cloudflared path, and paired HMAC keys into SYSTEM vault
         try:
-            from setup_unlock_admin import save_config, sync_hmac_devices
+            from setup_unlock_admin import (
+                refresh_public_unlock_meta,
+                save_config,
+                sync_hmac_devices,
+            )
             from global_tunnel import find_cloudflared_executable
 
             pc_id = ""
@@ -573,11 +636,25 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
             if hmac_devs:
                 sync_hmac_devices(hmac_devs, UNLOCK_DIR)
             cfg_cur = UNLOCK_DIR / "unlock_config.json"
-            cur_enabled = (UNLOCK_DIR / "unlock_vault.bin").is_file()
-            if cfg_cur.is_file():
-                raw_cfg = json.loads(cfg_cur.read_text(encoding="utf-8"))
-                if "remote_pc_unlock" in raw_cfg:
-                    cur_enabled = bool(raw_cfg.get("remote_pc_unlock", False))
+            vault_present = (UNLOCK_DIR / "unlock_vault.bin").is_file()
+            settings_explicit_off = False
+            settings_file = DATA_DIR / "settings.json"
+            if settings_file.is_file():
+                try:
+                    raw_set = json.loads(settings_file.read_text(encoding="utf-8"))
+                    toggles = raw_set.get("toggles") if isinstance(raw_set, dict) else None
+                    if isinstance(toggles, dict) and toggles.get("remote_pc_unlock") is False:
+                        settings_explicit_off = True
+                except Exception:
+                    pass
+            if vault_present:
+                cur_enabled = not settings_explicit_off
+            else:
+                cur_enabled = False
+                if cfg_cur.is_file():
+                    raw_cfg = json.loads(cfg_cur.read_text(encoding="utf-8"))
+                    if "remote_pc_unlock" in raw_cfg:
+                        cur_enabled = bool(raw_cfg.get("remote_pc_unlock", False))
             save_config(
                 cur_enabled,
                 UNLOCK_DIR,
@@ -585,6 +662,7 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
                 firebase_db_url=fb_url or None,
                 cloudflared_exe=cf_path or None,
             )
+            refresh_public_unlock_meta(UNLOCK_DIR)
         except Exception:
             pass
     else:
@@ -760,7 +838,7 @@ def run_uninstall() -> dict:
     steps: dict[str, str] = {}
 
     # Always stop and delete the SYSTEM service BEFORE sweeping user-space processes
-    _run_cmd(["sc", "stop", UNLOCK_SERVICE_NAME], timeout=15)
+    _stop_unlock_service_and_host(wait_seconds=4.0)
     rc_del, _, err_del = _run_cmd(["sc", "delete", UNLOCK_SERVICE_NAME], timeout=15)
     steps["unlock_service"] = "removed" if rc_del == 0 else (err_del or "not installed")
 

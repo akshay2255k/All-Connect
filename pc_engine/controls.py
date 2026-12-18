@@ -454,10 +454,14 @@ def is_windows_workstation_locked() -> bool:
             None, 0xFFFFFFFF, 25, ctypes.byref(ptr), ctypes.byref(byte_cnt)
         ):
             try:
-                if byte_cnt.value >= 16 and ptr.value:
-                    hdr = (ctypes.c_uint32 * 4).from_address(ptr.value)
+                is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+                flags_idx = 4 if is_64 else 3
+                min_bytes = (flags_idx + 1) * 4
+                if byte_cnt.value >= min_bytes and ptr.value:
+                    hdr = (ctypes.c_uint32 * (flags_idx + 1)).from_address(ptr.value)
                     # Level == 1 and SessionFlags == 0 (WTS_SESSIONSTATE_LOCK)
-                    if hdr[0] == 1 and hdr[3] == 0:
+                    # Note: on 64-bit Windows WTSINFOEXW adds 4 bytes alignment padding before the union.
+                    if hdr[0] == 1 and hdr[flags_idx] == 0:
                         return True
             finally:
                 wts.WTSFreeMemory(ptr)
@@ -495,42 +499,69 @@ def _power_off_monitor_async() -> None:
         pass
 
 
+def _sleep_workstation_async() -> None:
+    """Puts Windows to Sleep (S3 / Modern Standby) via Win32 SetSuspendState."""
+    try:
+        powr = ctypes.WinDLL("powrprof", use_last_error=True)
+        powr.SetSuspendState.argtypes = [
+            wintypes.BOOLEAN,
+            wintypes.BOOLEAN,
+            wintypes.BOOLEAN,
+        ]
+        powr.SetSuspendState.restype = wintypes.BOOLEAN
+        powr.SetSuspendState(False, False, False)
+    except Exception:
+        pass
+
+
 def run_power_command(command: str) -> tuple[bool, str]:
-    """Windows- , , , ."""
+    """Executes Windows workstation power & lock commands."""
     if sys.platform != "win32":
         return False, "Power controls are supported on Windows only"
 
+    cmd = str(command or "").strip().lower()
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
     try:
-        if command == "lock":
-            ctypes.windll.user32.LockWorkStation()
-            return True, "Laptop locked"
-        if command == "lock_display_off":
+        if cmd == "lock":
+            ok = bool(ctypes.windll.user32.LockWorkStation())
+            return (True, "Laptop locked") if ok else (False, "LockWorkStation rejected by Windows")
+
+        if cmd == "lock_display_off":
             # Prevent Windows Sleep/Modern Standby before locking so LAN HTTP streams survive.
             ctypes.windll.kernel32.SetThreadExecutionState(
                 ES_CONTINUOUS | ES_SYSTEM_REQUIRED
             )
-            ctypes.windll.user32.LockWorkStation()
+            ok = bool(ctypes.windll.user32.LockWorkStation())
+            if not ok:
+                return False, "LockWorkStation rejected by Windows"
             timer = threading.Timer(0.35, _power_off_monitor_async)
             timer.daemon = True
             timer.start()
             return True, "Laptop locked & screen turned off"
 
-        if command == "sleep":
-            subprocess.Popen(
-                ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"]
-            )
+        if cmd == "display_off":
+            timer = threading.Timer(0.15, _power_off_monitor_async)
+            timer.daemon = True
+            timer.start()
+            return True, "Turning off laptop display"
+
+        if cmd == "sleep":
+            timer = threading.Timer(0.2, _sleep_workstation_async)
+            timer.daemon = True
+            timer.start()
             return True, "Putting laptop to sleep"
 
-        if command == "restart":
-            subprocess.Popen(["shutdown", "/r", "/t", "5"])
+        if cmd == "restart":
+            subprocess.Popen(["shutdown", "/r", "/t", "5"], creationflags=no_win)
             return True, "Restarting laptop in 5 seconds"
 
-        if command == "shutdown":
-            subprocess.Popen(["shutdown", "/s", "/t", "5"])
+        if cmd == "shutdown":
+            subprocess.Popen(["shutdown", "/s", "/t", "5"], creationflags=no_win)
             return True, "Shutting down laptop in 5 seconds"
 
-        if command == "cancel_shutdown":
-            subprocess.Popen(["shutdown", "/a"])
+        if cmd == "cancel_shutdown":
+            subprocess.Popen(["shutdown", "/a"], creationflags=no_win)
             return True, "Cancelled pending power action"
 
         return False, f"Unknown power command: {command}"

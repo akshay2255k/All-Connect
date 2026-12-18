@@ -42,7 +42,52 @@ class WindowsUpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.1.0';
+  static const String currentVersion = '1.1.1';
+
+  /// Strips raw Markdown/HTML formatting so release notes look native inside Flutter UI.
+  static String formatReleaseNotes(String raw) {
+    final normalized = raw.replaceAll('\r\n', '\n').trim();
+    if (normalized.isEmpty) {
+      return 'Performance and stability improvements.';
+    }
+    final cleanedLines = <String>[];
+    for (var line in normalized.split('\n')) {
+      final trimmed = line.trim();
+      if (trimmed.startsWith('```')) {
+        continue;
+      }
+      if (RegExp(r'^[-*_]{3,}$').hasMatch(trimmed)) {
+        continue;
+      }
+      var out = line.replaceAll(RegExp(r'<[^>]*>'), '');
+      out = out.replaceAllMapped(
+        RegExp(r'\[([^\]]+)\]\(([^)]+)\)'),
+        (m) => '${m.group(1)}',
+      );
+      final headingMatch = RegExp(r'^\s{0,3}#{1,6}\s+(.+)$').firstMatch(out);
+      if (headingMatch != null) {
+        out = headingMatch.group(1)!.trim();
+        if (cleanedLines.isNotEmpty && cleanedLines.last.isNotEmpty) {
+          cleanedLines.add('');
+        }
+      } else {
+        out = out.replaceFirst(RegExp(r'^(\s{2,})[-*+]\s+'), '  • ');
+        out = out.replaceFirst(RegExp(r'^[-*+]\s+'), '• ');
+      }
+      out = out
+          .replaceAll('**', '')
+          .replaceAll('__', '')
+          .replaceAll('`', '')
+          .replaceAll(RegExp(r'(?<!\S)\*(?!\s)'), '')
+          .replaceAll('*', '');
+      cleanedLines.add(out.trimRight());
+    }
+    var joined = cleanedLines.join('\n').trim();
+    joined = joined.replaceAll(RegExp(r'\n{3,}'), '\n\n');
+    return joined.isNotEmpty
+        ? joined
+        : 'Performance and stability improvements.';
+  }
 
   static String get latestReleaseEndpoint =>
       'https://api.github.com/repos/$githubOwner/$githubRepo/releases/latest';
@@ -209,8 +254,7 @@ class WindowsUpdateService extends ChangeNotifier {
         version: cleanVer.isNotEmpty ? cleanVer : tag,
         tagName: tag,
         title: name.isNotEmpty ? name : 'All Connect $tag',
-        changelog:
-            notes.isNotEmpty ? notes : 'Performance and stability improvements.',
+        changelog: formatReleaseNotes(notes),
         publishedAt: published,
         assetName: aName,
         downloadUrl: dlUrl,

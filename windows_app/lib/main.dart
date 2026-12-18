@@ -6755,7 +6755,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                   if (rel != null) ...[
                     const SizedBox(height: 12),
                     Text(
-                      rel.changelog,
+                      WindowsUpdateService.formatReleaseNotes(rel.changelog),
                       style: TextStyle(
                         fontSize: 12,
                         color: cs.onSurfaceVariant,

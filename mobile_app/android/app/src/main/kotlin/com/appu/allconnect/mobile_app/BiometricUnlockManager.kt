@@ -194,14 +194,17 @@ object BiometricUnlockManager {
         onDone: (Map<String, Any?>) -> Unit
     ) {
         val bioMgr = BiometricManager.from(activity)
-        val canAuth = bioMgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        val authenticators =
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.BIOMETRIC_WEAK
+        val canAuth = bioMgr.canAuthenticate(authenticators)
         if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
             val msg = when (canAuth) {
                 BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
                     "No fingerprint enrolled on this phone"
                 BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE,
                 BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE ->
-                    "Strong biometric hardware unavailable"
+                    "Biometric hardware unavailable on this phone"
                 else -> "Biometric authentication unavailable ($canAuth)"
             }
             onDone(mapOf("ok" to false, "error" to msg))
@@ -239,7 +242,7 @@ object BiometricUnlockManager {
             .setTitle("Unlock ${pcName.ifBlank { "Windows PC" }}")
             .setSubtitle(subtitle)
             .setNegativeButtonText("Cancel")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setAllowedAuthenticators(authenticators)
             .build()
 
         try {

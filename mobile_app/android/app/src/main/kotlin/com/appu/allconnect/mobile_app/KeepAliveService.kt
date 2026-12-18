@@ -87,7 +87,7 @@ class KeepAliveService : Service() {
         var onTransferProgress: ((Map<String, Any>) -> Unit)? = null
 
         @Volatile
-        var onNetworkChanged: (() -> Unit)? = null
+        var onNetworkChanged: ((String) -> Unit)? = null
 
         @Volatile
         var onBackgroundReconnectTick: (() -> Unit)? = null
@@ -115,6 +115,27 @@ class KeepAliveService : Service() {
 
         fun isRecentlyWrittenFromPc(): Boolean {
             return System.currentTimeMillis() - lastPcWriteMs < 2500L
+        }
+
+        @JvmStatic
+        fun detectActiveTransport(context: Context): String {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                return ""
+            }
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return "none"
+                val net = cm.activeNetwork ?: return "none"
+                val caps = cm.getNetworkCapabilities(net) ?: return "none"
+                when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wifi"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                    else -> "none"
+                }
+            } catch (_: Exception) {
+                "none"
+            }
         }
 
         fun writeClipboardFromPc(context: Context, text: String): Boolean {
@@ -357,9 +378,21 @@ class KeepAliveService : Service() {
     private var currentStatus = "Background sync active"
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private fun getActiveTransportName(): String {
+        val detected = detectActiveTransport(this)
+        if (detected.isNotEmpty()) {
+            return detected
+        }
+        return when (lastTransportType) {
+            2 -> "cellular"
+            1, 3 -> "wifi"
+            else -> "none"
+        }
+    }
+
     private val networkNotifyRunnable = Runnable {
         if (isRunning && AppPowerState.isEnabled(this)) {
-            onNetworkChanged?.invoke()
+            onNetworkChanged?.invoke(getActiveTransportName())
         }
     }
 
@@ -466,7 +499,7 @@ class KeepAliveService : Service() {
 
     private fun scheduleNetworkNotify() {
         mainHandler.removeCallbacks(networkNotifyRunnable)
-        mainHandler.postDelayed(networkNotifyRunnable, 550L)
+        mainHandler.postDelayed(networkNotifyRunnable, 200L)
     }
 
     private fun registerNetworkWatcher() {

@@ -426,9 +426,9 @@ object NativeBridge {
             methodChannel?.invokeMethod("onTransferProgress", data)
         }
 
-        KeepAliveService.onNetworkChanged = {
+        KeepAliveService.onNetworkChanged = { transport ->
             if (AppPowerState.isEnabled(appCtx)) {
-                methodChannel?.invokeMethod("onNetworkChanged", null)
+                methodChannel?.invokeMethod("onNetworkChanged", mapOf("transport" to transport))
             }
         }
 
@@ -1331,6 +1331,12 @@ object NativeBridge {
                                         Intent.FLAG_ACTIVITY_NEW_TASK
                                 )
                             }
+                            // Pause foreground service (without clearing AppPowerState) so Android's
+                            // package installer cleanly replaces the running APK without stalled locks.
+                            try {
+                                appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
+                            } catch (_: Exception) {
+                            }
                             appCtx.startActivity(installIntent)
                             result.success(mapOf("ok" to true, "message" to "Installer launched"))
                         } catch (e: Exception) {
@@ -1341,6 +1347,9 @@ object NativeBridge {
                 "openExternalUrl" -> {
                     val url = call.argument<String>("url") ?: ""
                     result.success(OemSettingsRouter.openExternalUrl(appCtx, url))
+                }
+                "getActiveNetworkTransport" -> {
+                    result.success(KeepAliveService.detectActiveTransport(appCtx))
                 }
                 "savePcBluetoothInfo" -> {
                     val mac = call.argument<String>("mac") ?: ""

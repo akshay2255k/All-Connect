@@ -206,7 +206,7 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        rel.changelog,
+                        UpdateService.formatReleaseNotes(rel.changelog),
                         style: TextStyle(
                           fontSize: 12.5,
                           color: p.textPrimary,
@@ -314,6 +314,24 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                                   : 'Download Update (${rel.assetSizeBytes > 0 ? UpdateService.formatMb(rel.assetSizeBytes) : "APK"})',
                               style: const TextStyle(fontWeight: FontWeight.w800),
                             ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: () async {
+                              final opened = await u.openDownloadInBrowser();
+                              if (!opened && context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Could not open browser for download.'),
+                                  ),
+                                );
+                              }
+                            },
+                            icon: const Icon(Icons.open_in_browser_rounded, size: 18),
+                            label: const Text('Download in Browser'),
                           ),
                         ),
                       ],

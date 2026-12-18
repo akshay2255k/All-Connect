@@ -4,6 +4,15 @@ All notable changes to **All Connect** are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-18
+
+### Fixed
+- **Power & Lock Controls (LAN & Cloud):** Fixed 64-bit Windows `WTSQuerySessionInformationW` (`WTSINFOEXW` `SessionFlags`) offset causing `pc_locked` to misreport `True` when unlocked, switched `sleep` from `rundll32.exe` to Win32 `powrprof.SetSuspendState(False, False, False)`, added delayed lock-state re-verification (`0.5s` / `1.8s`), prevented ack hijacking on `_powerAckCompleter`, enabled the Unlock Screen tile offline when Boot Unlock is ready, and surfaced server feedback SnackBars on all power actions.
+- **Biometric Unlock Reliability & Security:** Redacted `hmac_device_ids`, `enrolled_device_ids`, and `vault_ready` from tunneled/non-local `/health` responses in `AllConnectUnlockService`, synced non-secret status via `unlock_meta.json` for non-admin queries, terminated stale port `8769` listeners during setup/uninstall, bypassed HTTP proxies on `127.0.0.1` loopback calls, auto-enabled `remote_pc_unlock` on upgrade when a vault exists, added 1-click **"Sync Unlock Keys (Admin)"** in Windows Settings, allowed `BIOMETRIC_STRONG | BIOMETRIC_WEAK` fallback in `verifyBiometricOnly()`, and continued across `0`/`404`/`5xx` candidates.
+- **VLC 4K Cinema Smoothness:** Verified inbound firewall rule for port `8768`, enforced `Connection: close` without cancelling concurrent `206` range probes, routed LAN playback directly through port `8768` with `_activeLanIp` host rewrite and `400ms` port `8768` reachability fallback to gateway `:8765`, initialized `VideoController` before `NativePlayer` overrides (`mediacodec,mediacodec-copy,auto-safe`, `48 MB` buffers, `vd-lavc-fast`, `framedrop=vo`, `video-sync=audio`), and tightened `_vlcErrorSub` recovery.
+- **Instant LAN ↔ Global Cloud Auto-Switching:** Added startup active transport detection (`getActiveNetworkTransport`), reduced `KeepAliveService` network debounce to `200ms`, queued rapid switch events, short-circuited cellular/offline LAN probes, superseded stale connect attempts via `_connectGen`, and tightened heartbeat (`5s` interval / `12s` timeout) + `6s` Wi-Fi return probe.
+- **Installer, Quick Controls & In-App Updater:** Removed `'file_transfer'` from Mobile Quick Controls (keeping Share Sheet, PC File Browser & live transfer banners intact), terminated `cloudflared.exe` in Inno Setup, paused & resumed `KeepAliveService` around Android APK updates, added a **"Download in Browser"** fallback, and formatted release notes cleanly without raw Markdown/HTML symbols.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

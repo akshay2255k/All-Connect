@@ -6,6 +6,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -201,6 +202,19 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onResume() {
         super.onResume()
         NativeBridge.attachActivity(this)
+        if (AppPowerState.isEnabled(this)) {
+            val svcIntent = Intent(this, KeepAliveService::class.java).apply {
+                action = KeepAliveService.ACTION_START
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svcIntent)
+                } else {
+                    startService(svcIntent)
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun handlePresentationMode(

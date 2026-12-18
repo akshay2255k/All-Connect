@@ -368,7 +368,8 @@ class VlcCinemaManager:
             headers={"Authorization": self._auth_header()},
         )
         try:
-            with urllib.request.urlopen(req, timeout=0.6) as resp:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=0.6) as resp:
                 if resp.status != 200:
                     return None
                 return json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -916,8 +917,12 @@ class VlcCinemaManager:
             status_line = "HTTP/1.1 206 Partial Content"
             extra_headers = f"Content-Range: bytes {start}-{end}/{file_size}\r\n"
 
-        conn_hdr = "keep-alive" if keep_alive else "close"
         content_len = (end - start + 1) if file_size > 0 else 0
+        is_long_video_stream = is_video and content_len > 8 * 1024 * 1024
+        # Close sockets after video range responses so HTTP/1.1 keep-alive pipelining or
+        # Cloudflare proxy buffering never stalls or interferes with concurrent 206 ranges.
+        effective_keep_alive = bool(keep_alive) and not is_video and not is_long_video_stream
+        conn_hdr = "keep-alive" if effective_keep_alive else "close"
         resp_hdr = (
             f"{status_line}\r\n"
             f"Content-Type: {content_type}\r\n"
@@ -931,21 +936,12 @@ class VlcCinemaManager:
         await write_fn(resp_hdr)
 
         if method == "HEAD" or content_len == 0:
-            return keep_alive
+            return effective_keep_alive
 
-        is_long_video_stream = is_video and content_len > 8 * 1024 * 1024
-        my_gen = self._stream_generation
         cur_task = asyncio.current_task()
-        if is_long_video_stream:
-            self._stream_generation += 1
-            my_gen = self._stream_generation
-            for old_gen, tasks in list(self._active_video_tasks.items()):
-                if old_gen < my_gen:
-                    for t in list(tasks):
-                        if t is not cur_task and not t.done():
-                            t.cancel()
-            if cur_task is not None:
-                self._active_video_tasks.setdefault(my_gen, set()).add(cur_task)
+        my_gen = self._stream_generation
+        if is_long_video_stream and cur_task is not None:
+            self._active_video_tasks.setdefault(my_gen, set()).add(cur_task)
 
         completed_full = True
         try:
@@ -953,9 +949,6 @@ class VlcCinemaManager:
                 f.seek(start)
                 remaining = content_len
                 while remaining > 0:
-                    if is_long_video_stream and my_gen != self._stream_generation:
-                        completed_full = False
-                        break
                     to_read = min(CHUNK_SIZE, remaining)
                     chunk = await asyncio.to_thread(f.read, to_read)
                     if not chunk:
@@ -970,4 +963,4 @@ class VlcCinemaManager:
                     bucket.discard(cur_task)
                     if not bucket:
                         self._active_video_tasks.pop(my_gen, None)
-        return bool(keep_alive and completed_full)
+        return bool(effective_keep_alive and completed_full)

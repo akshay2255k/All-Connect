@@ -96,13 +96,6 @@ class _QuickActionItem {
 
 const List<_QuickActionItem> _quickActions = [
   _QuickActionItem(
-    id: 'file_transfer',
-    toggleKey: 'file_sharing',
-    title: 'File Transfer',
-    subtitle: 'Ultra-fast LAN & Cloud',
-    icon: Icons.bolt_rounded,
-  ),
-  _QuickActionItem(
     id: 'touchpad',
     toggleKey: 'wireless_mouse_keyboard',
     title: 'Touchpad & Keys',
@@ -233,10 +226,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final byId = {for (final item in _quickActions) item.id: item};
       final next = <_QuickActionItem>[];
       final seen = <String>{};
+      var filteredRemoved = false;
       for (final entry in decoded) {
         final id = entry.toString();
-        // Filter out removed clipboard tile or duplicates
-        if (id == 'clipboard_sync' || id == 'clipboard' || seen.contains(id)) {
+        // Filter out removed tiles (clipboard, file_transfer) or duplicates
+        if (id == 'clipboard_sync' ||
+            id == 'clipboard' ||
+            id == 'file_transfer' ||
+            seen.contains(id)) {
+          filteredRemoved = true;
           continue;
         }
         final found = byId[id];
@@ -252,6 +250,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
       if (!mounted) return;
       setState(() => _orderedQuickActions = next);
+      if (filteredRemoved) {
+        await _saveQuickActionsOrder();
+      }
     } catch (_) {}
   }
 
@@ -353,20 +354,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _onQuickActionTap(_QuickActionItem item) {
-    if (item.toggleKey == 'file_sharing' && item.title == 'File Transfer') {
-      if (_connection.pairedPc == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Pair your laptop first'),
-            duration: Duration(seconds: 2),
-          ),
-        );
-        return;
-      }
-      _openFileTransfer();
-      return;
-    }
-
     if (item.toggleKey == 'power_lock_control' && _connection.pairedPc != null) {
       showPowerSheet(context, _connection);
       return;

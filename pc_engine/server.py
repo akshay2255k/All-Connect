@@ -390,15 +390,31 @@ class AllConnectServer:
         except Exception:
             return False
 
+    def _read_public_unlock_meta(self) -> dict:
+        meta_file = get_programdata_dir() / "unlock_meta.json"
+        try:
+            if meta_file.is_file():
+                data = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def _has_unlock_vault(self) -> bool:
+        vault_bin = get_programdata_dir() / "unlock" / "unlock_vault.bin"
+        try:
+            if vault_bin.is_file():
+                return True
+        except OSError:
+            pass
+        meta = self._read_public_unlock_meta()
+        return bool(meta.get("credentials_saved", False))
+
     def _sync_unlock_after_pairing(self) -> None:
         if self._sync_unlock_metadata_if_admin():
             return
-        vault_bin = get_programdata_dir() / "unlock" / "unlock_vault.bin"
-        try:
-            has_vault = vault_bin.is_file()
-        except OSError:
-            has_vault = False
-        if has_vault and not self._is_unlock_hmac_synced():
+        if self._has_unlock_vault() and not self._is_unlock_hmac_synced():
             try:
                 meta_file = self._write_unlock_sync_meta_file()
                 launched = self._run_elevated_setup(f'--sync-meta "{meta_file}"')
@@ -411,47 +427,54 @@ class AllConnectServer:
         hmac_devs = self.security.export_hmac_devices()
         if not hmac_devs:
             return False
+        expected_pc_id = self.security.get_pc_id()
+        expected_fb = (
+            getattr(self.global_tunnel, "firebase_db_url", "")
+            or getattr(self.firebase_sync, "db_url", "")
+        ).strip()
         unlock_dir = get_programdata_dir() / "unlock"
         cfg_file = unlock_dir / "unlock_config.json"
         hmac_file = unlock_dir / "unlock_hmac_devices.json"
         try:
-            if not cfg_file.is_file() or not hmac_file.is_file():
-                return False
-            cfg_j = json.loads(cfg_file.read_text(encoding="utf-8"))
-            if not isinstance(cfg_j, dict):
-                return False
-            expected_pc_id = self.security.get_pc_id()
-            if expected_pc_id and str(cfg_j.get("pc_id", "")).strip() != expected_pc_id:
-                return False
-            expected_fb = (
-                getattr(self.global_tunnel, "firebase_db_url", "")
-                or getattr(self.firebase_sync, "db_url", "")
-            ).strip()
-            if expected_fb and not str(cfg_j.get("firebase_db_url", "")).strip():
-                return False
+            if cfg_file.is_file() and hmac_file.is_file():
+                cfg_j = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if not isinstance(cfg_j, dict):
+                    return False
+                if expected_pc_id and str(cfg_j.get("pc_id", "")).strip() != expected_pc_id:
+                    return False
+                if expected_fb and not str(cfg_j.get("firebase_db_url", "")).strip():
+                    return False
 
-            raw_h = json.loads(hmac_file.read_text(encoding="utf-8"))
-            if not isinstance(raw_h, dict):
-                return False
-            synced_map = (
-                raw_h["devices"] if isinstance(raw_h.get("devices"), dict) else raw_h
-            )
-            for dev_id, info in hmac_devs.items():
-                entry = synced_map.get(dev_id)
-                if not isinstance(entry, dict):
+                raw_h = json.loads(hmac_file.read_text(encoding="utf-8"))
+                if not isinstance(raw_h, dict):
                     return False
-                if str(entry.get("shared_key", "")) != str(info.get("shared_key", "")):
-                    return False
-            return True
+                synced_map = (
+                    raw_h["devices"] if isinstance(raw_h.get("devices"), dict) else raw_h
+                )
+                for dev_id, info in hmac_devs.items():
+                    entry = synced_map.get(dev_id)
+                    if not isinstance(entry, dict):
+                        return False
+                    if str(entry.get("shared_key", "")) != str(info.get("shared_key", "")):
+                        return False
+                return True
+        except PermissionError:
+            pass
         except Exception:
+            pass
+
+        meta = self._read_public_unlock_meta()
+        if not meta:
             return False
+        if expected_pc_id and str(meta.get("pc_id", "")).strip() != expected_pc_id:
+            return False
+        if expected_fb and not bool(meta.get("firebase_db_url_set", False)):
+            return False
+        synced_ids = set(str(x) for x in (meta.get("synced_device_ids") or []))
+        return all(str(dev_id) in synced_ids for dev_id in hmac_devs.keys())
 
     def _get_unlock_status_summary(self) -> dict:
-        vault_dir = get_programdata_dir() / "unlock"
-        try:
-            vault_ready = (vault_dir / "unlock_vault.bin").exists()
-        except OSError:
-            vault_ready = False
+        vault_ready = self._has_unlock_vault()
         try:
             staged = (BASE_DIR / "unlock_enrollment_staging.json").exists()
         except OSError:
@@ -550,11 +573,7 @@ class AllConnectServer:
             encoding="utf-8",
         )
 
-        vault_ready = False
-        try:
-            vault_ready = (get_programdata_dir() / "unlock" / "unlock_vault.bin").exists()
-        except OSError:
-            pass
+        vault_ready = self._has_unlock_vault()
 
         try:
             is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -1978,6 +1997,10 @@ class AllConnectServer:
                             phone_enrolled = True
                 except Exception:
                     pass
+                if not phone_enrolled:
+                    meta = self._read_public_unlock_meta()
+                    if meta.get("enrolled_device_ids"):
+                        phone_enrolled = True
                 if not phone_enrolled and (BASE_DIR / "unlock_enrollment_staging.json").is_file():
                     phone_enrolled = True
                 resp = {
@@ -1992,6 +2015,35 @@ class AllConnectServer:
                     "phone_enrolled": phone_enrolled,
                     "hmac_synced": self._is_unlock_hmac_synced(),
                 }
+            elif action == "sync_unlock_metadata":
+                if not self._has_unlock_vault():
+                    resp = {"ok": False, "message": "Save your Windows unlock credentials first."}
+                elif await asyncio.to_thread(self._sync_unlock_metadata_if_admin):
+                    resp = {
+                        "ok": True,
+                        "synced": True,
+                        "message": "Unlock keys synced with SYSTEM service.",
+                    }
+                else:
+                    try:
+                        meta_file = self._write_unlock_sync_meta_file()
+                        launched = await asyncio.to_thread(
+                            self._run_elevated_setup, f'--sync-meta "{meta_file}"'
+                        )
+                        if not launched:
+                            meta_file.unlink(missing_ok=True)
+                            resp = {
+                                "ok": False,
+                                "message": "Administrator approval (UAC) is required to sync unlock keys.",
+                            }
+                        else:
+                            resp = {
+                                "ok": True,
+                                "synced": False,
+                                "message": "UAC approval requested — unlock keys will sync shortly.",
+                            }
+                    except Exception as exc:
+                        resp = {"ok": False, "message": f"Sync launch failed: {exc}"}
             elif action == "save_unlock_credentials":
                 import setup_unlock_admin
                 from unlock_service import UNLOCK_VAULT_DIR, dpapi_protect_machine
@@ -3148,14 +3200,37 @@ class AllConnectServer:
                 )
                 return
 
-            cmd = str(payload.get("command", ""))
+            cmd = str(payload.get("command", "")).strip()
             ok, msg = await asyncio.to_thread(run_power_command, cmd)
-            if ok and cmd.strip().lower() in ("lock", "lock_display_off"):
-                asyncio.create_task(self._publish_firebase_endpoints(force=True))
+            if ok and cmd.lower() in ("lock", "lock_display_off", "display_off"):
+                is_lock_action = cmd.lower() in ("lock", "lock_display_off")
+
+                async def _post_lock_push() -> None:
+                    await asyncio.sleep(0.5)
+                    locked_now = await asyncio.to_thread(is_windows_workstation_locked)
+                    await self._publish_firebase_endpoints(force=True)
+                    await self._push_vlc_cinema_to_phones(
+                        {"action": "pc_lock_state", "pc_locked": locked_now}
+                    )
+                    if is_lock_action and not locked_now:
+                        await asyncio.sleep(1.3)
+                        locked_retry = await asyncio.to_thread(is_windows_workstation_locked)
+                        await self._publish_firebase_endpoints(force=True)
+                        await self._push_vlc_cinema_to_phones(
+                            {"action": "pc_lock_state", "pc_locked": locked_retry}
+                        )
+
+                asyncio.create_task(_post_lock_push())
             await self._send_encrypted(
                 websocket,
                 device_id,
-                {"action": "control_ack", "ok": ok, "message": msg},
+                {
+                    "action": "control_ack",
+                    "for_action": "power_control",
+                    "command": cmd,
+                    "ok": ok,
+                    "message": msg,
+                },
             )
             return
 
@@ -3894,7 +3969,8 @@ class AllConnectServer:
                 },
             )
             try:
-                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=6.0) as resp:
                     return resp.status, json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 try:

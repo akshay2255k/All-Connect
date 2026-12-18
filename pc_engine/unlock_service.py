@@ -397,6 +397,36 @@ class UnlockVaultStore:
         pid = str(data.get("pc_id", "")).strip()
         return pid or socket.gethostname()
 
+    def has_vault(self) -> bool:
+        try:
+            return self.vault_file.exists()
+        except Exception:
+            return False
+
+    def list_hmac_device_ids(self) -> list[str]:
+        try:
+            if not self.hmac_devices_file.exists():
+                return []
+            data = json.loads(self.hmac_devices_file.read_text(encoding="utf-8"))
+            devs = data.get("devices") if isinstance(data, dict) else None
+            if isinstance(devs, dict):
+                return sorted(str(k) for k in devs.keys() if str(k).strip())
+        except Exception:
+            pass
+        return []
+
+    def list_enrolled_device_ids(self) -> list[str]:
+        try:
+            if not self.devices_file.exists():
+                return []
+            data = json.loads(self.devices_file.read_text(encoding="utf-8"))
+            devs = data.get("devices") if isinstance(data, dict) else None
+            if isinstance(devs, dict):
+                return sorted(str(k) for k in devs.keys() if str(k).strip())
+        except Exception:
+            pass
+        return []
+
     def get_device_hmac_key(self, device_id: str) -> Optional[bytes]:
         try:
             if not self.hmac_devices_file.exists():
@@ -431,6 +461,24 @@ class UnlockVaultStore:
             return None
         except Exception:
             return None
+
+    def write_public_meta(self) -> None:
+        """Writes non-secret unlock status outside ACL-locked vault dir for UI/server."""
+        try:
+            cfg = self.get_config_dict()
+            payload = {
+                "credentials_saved": self.has_vault(),
+                "remote_pc_unlock": bool(cfg.get("remote_pc_unlock", False)),
+                "pc_id": self.get_pc_id(),
+                "firebase_db_url_set": bool(str(cfg.get("firebase_db_url", "")).strip()),
+                "synced_device_ids": self.list_hmac_device_ids(),
+                "enrolled_device_ids": self.list_enrolled_device_ids(),
+            }
+            meta_file = self.vault_dir.parent / "unlock_meta.json"
+            meta_file.parent.mkdir(parents=True, exist_ok=True)
+            meta_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     def load_credentials(self) -> Tuple[str, str, str]:
         if not self.vault_file.exists():
@@ -468,33 +516,36 @@ class UnlockChallengeProtocol:
         self._pending_http_challenges: dict[str, dict] = {}
 
     def _is_locked_out(self, key: str) -> Tuple[bool, int]:
-        if not key:
+        k = str(key or "").strip()
+        if not k:
             return False, 0
         with self._lock:
-            until = self._lockouts.get(key, 0.0)
+            until = self._lockouts.get(k, 0.0)
             now = self.clock_fn()
             if until > now:
                 return True, int(max(1, round(until - now)))
-            if key in self._lockouts:
-                self._lockouts.pop(key, None)
-                self._failures.pop(key, None)
+            if k in self._lockouts:
+                self._lockouts.pop(k, None)
+                self._failures.pop(k, None)
             return False, 0
 
     def _record_failure(self, key: str) -> None:
-        if not key:
+        k = str(key or "").strip()
+        if not k:
             return
         with self._lock:
-            cnt = self._failures.get(key, 0) + 1
-            self._failures[key] = cnt
+            cnt = self._failures.get(k, 0) + 1
+            self._failures[k] = cnt
             if cnt >= MAX_FAILED_ATTEMPTS:
-                self._lockouts[key] = self.clock_fn() + LOCKOUT_SECONDS
+                self._lockouts[k] = self.clock_fn() + LOCKOUT_SECONDS
 
     def _clear_failures(self, key: str) -> None:
-        if not key:
+        k = str(key or "").strip()
+        if not k:
             return
         with self._lock:
-            self._failures.pop(key, None)
-            self._lockouts.pop(key, None)
+            self._failures.pop(k, None)
+            self._lockouts.pop(k, None)
 
     def handle_hello(self, peer_ip: str, device_id: str) -> Tuple[dict, Optional[dict]]:
         dev = str(device_id or "").strip()
@@ -748,6 +799,8 @@ class UnlockTcpServer:
         self._server: Optional[asyncio.AbstractServer] = None
 
     async def start(self) -> None:
+        if self.store.vault_dir == UNLOCK_VAULT_DIR:
+            self.store.write_public_meta()
         self._server = await asyncio.start_server(
             self._handle_client,
             host="0.0.0.0",
@@ -853,16 +906,26 @@ class UnlockTcpServer:
                 body_bytes = await asyncio.wait_for(reader.readexactly(clen), timeout=8.0) if clen > 0 else b""
 
             if method == "GET" and clean_path == "/health":
-                await self._send_http_json(
-                    writer,
-                    200,
-                    {
-                        "ok": True,
-                        "mode": "boot_unlock",
-                        "pc_id": self.store.get_pc_id(),
-                        "enabled": self.store.is_unlock_enabled(),
-                    },
+                is_strict_local = (
+                    peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                    and "cf-connecting-ip" not in headers
+                    and "x-forwarded-for" not in headers
                 )
+                health_payload = {
+                    "ok": True,
+                    "mode": "boot_unlock",
+                    "pc_id": self.store.get_pc_id(),
+                    "enabled": self.store.is_unlock_enabled(),
+                }
+                if is_strict_local:
+                    health_payload.update(
+                        {
+                            "vault_ready": self.store.has_vault(),
+                            "hmac_device_ids": self.store.list_hmac_device_ids(),
+                            "enrolled_device_ids": self.store.list_enrolled_device_ids(),
+                        }
+                    )
+                await self._send_http_json(writer, 200, health_payload)
                 return
 
             if method == "POST" and clean_path == "/unlock":

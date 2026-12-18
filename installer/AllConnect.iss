@@ -1,6 +1,6 @@
 ; Inno Setup 6 Script for All Connect (Windows 11)
 #define MyAppName "All Connect"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "Across"
 #define MyAppURL "https://github.com/akshay2255k/All-Connect"
 #define MyAppExeName "AllConnect.exe"
@@ -76,6 +76,7 @@ begin
   Exec('taskkill.exe', '/F /IM AllConnectEngine.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnectServer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnectUnlockSvcHost.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM cloudflared.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(1200);
 end;
 

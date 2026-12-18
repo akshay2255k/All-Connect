@@ -221,7 +221,7 @@ Future<void> showWindowsAboutDialog(
                             ),
                           ),
                           const Text(
-                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.1.0',
+                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.1.1',
                             style: TextStyle(
                               fontSize: 11.5,
                               color: Color(0xFF00D2B8),
@@ -248,32 +248,32 @@ Future<void> showWindowsAboutDialog(
                       'Core Ecosystem Features',
                       const [
                         (
+                          'Unified Gateway v2 & Instant LAN ↔ Cloud Switch',
+                          'Strict HMAC-protected Local Wi-Fi (port 8765) and self-healing Cloudflare TLS Global 5G Tunnel switching cleanly within ~1.5 seconds as your phone moves across networks.'
+                        ),
+                        (
                           'Biometric Boot & Lock Unlock',
-                          'Unlock your Windows PC at both the Lock Screen and Cold Boot Login Screen using your phone\'s hardware-backed Fingerprint (ECDSA P-256 + Windows Credential Provider V2).'
+                          'Unlock your Windows 11 PC at both the Lock Screen and Cold Boot Login Screen using phone Fingerprint (ECDSA P-256 + Windows Credential Provider V2) with 1-click Admin Key Sync.'
                         ),
                         (
-                          'Instant File Transfer & USB Turbo',
-                          'Transfer files, photos, videos, and folders at full LAN Wi-Fi or wired USB Turbo speed with zero cloud limits.'
+                          'VLC Direct 4K Cinema & Single Lock ↔ Unlock Toggle',
+                          'Stream original 4K/HDR videos with audio and subtitles directly from VLC over LAN (port 8768) or Global HTTP 206, plus lock/unlock the PC display effortlessly while streaming.'
                         ),
                         (
-                          'Local Wi-Fi & Global Cloud Tunnel',
-                          'Connects over low-latency Local Wi-Fi at home and falls back seamlessly to encrypted Cloudflare Global Tunnel when away.'
+                          'Background Turbo Files & Remote PC File Browser',
+                          'Transfer files and folders seamlessly via Local Wi-Fi, USB Turbo, Share Sheet, or Global 5G HTTP 206 downloads while browsing phone and PC storage remotely.'
                         ),
                         (
-                          'Live Notifications & Auto-OTP',
-                          'Mirror phone notifications to Windows with inline quick replies and automatic OTP detection.'
+                          'Screen Mirroring & Windows Virtual Webcam (AllConnectVCam)',
+                          'Adaptive RTT-scaled screen mirroring and native Windows 11 Virtual Camera powered by your phone camera with mandatory phone Allow/Reject confirmation.'
                         ),
                         (
                           'Smart Calls & Bluetooth Headset Routing',
-                          'Answer incoming calls from your PC, mute mic, switch mid-call between phone earpiece and laptop, and route call audio through your laptop Bluetooth Headset/Earbuds.'
+                          'Answer incoming calls from your PC with caller ID, mute mic, switch mid-call between phone earpiece and laptop, and route call audio through your laptop Bluetooth headset or earbuds.'
                         ),
                         (
-                          'Screen Mirroring & VLC 4K Cinema',
-                          'Mirror screens interactively or stream original 4K/HDR videos with subtitles directly from VLC over LAN.'
-                        ),
-                        (
-                          'Clipboard Sync, Phone Webcam & Universal Input',
-                          'Sync text/images across devices, use your phone as a native Windows 11 Virtual Camera, and share keyboard & mouse effortlessly.'
+                          'Notifications, Auto-OTP, Clipboard, Macro Deck & Presentation Laser',
+                          'Mirror notifications with inline replies and Auto-OTP copy, sync clipboards both ways, share keyboard & mouse (Universal Input), trigger Macro Deck actions, and use Gyro Presentation Air Laser.'
                         ),
                       ],
                     ),
@@ -410,7 +410,7 @@ Future<void> showWindowsAboutDialog(
                     ],
                     Center(
                       child: Text(
-                        'Developed by Across',
+                        'Created by Akshay K • Developed by Across',
                         style: TextStyle(
                           fontSize: 13.5,
                           fontWeight: FontWeight.w700,
