@@ -240,9 +240,13 @@ def _check_firewall_rule(rule_name: str, required_port: str | None = None) -> bo
         ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"],
         timeout=10,
     )
-    if rc != 0 or rule_name.lower() not in out.lower():
+    low = out.lower()
+    if rc != 0 or rule_name.lower() not in low:
         return False
     if required_port and required_port not in out:
+        return False
+    # Ensure rule covers Public Wi-Fi networks too (not restricted to Private only)
+    if "profiles:" in low and "public" not in low:
         return False
     return True
 

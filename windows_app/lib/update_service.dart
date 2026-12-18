@@ -42,7 +42,7 @@ class WindowsUpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.1.1';
+  static const String currentVersion = '1.1.2';
 
   /// Strips raw Markdown/HTML formatting so release notes look native inside Flutter UI.
   static String formatReleaseNotes(String raw) {

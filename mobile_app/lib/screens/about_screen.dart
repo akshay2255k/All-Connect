@@ -226,7 +226,7 @@ class AboutScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        'Version 1.1.1',
+                        'Version 1.1.2',
                         style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                       ),
                     ],
@@ -262,7 +262,11 @@ class AboutScreen extends StatelessWidget {
               ),
               _BulletLine(
                 'Smart Calls & Bluetooth Headset Routing',
-                'Answer incoming calls from Windows with caller ID, mute mic, transfer audio mid-call between phone earpiece and PC, and automatically route calls through your laptop Bluetooth headset or earbuds.',
+                'Answer or place calls from Windows with caller ID, mute mic, transfer audio mid-call between phone earpiece and PC, and automatically route calls through your laptop Bluetooth headset or earbuds.',
+              ),
+              _BulletLine(
+                'Phone Media & Volume Control from Laptop',
+                'Control Now Playing tracks (Play/Pause, Previous, Next), Media & Ring volume sliders, Quick Mute, and Normal/Vibrate/Silent ringer modes remotely from Windows over LAN or Global 5G.',
               ),
               _BulletLine(
                 'Notifications, Auto-OTP, Clipboard, Macro Deck & Laser',

@@ -310,10 +310,12 @@ class PhoneNotificationListenerService : NotificationListenerService() {
         activeInstance = this
         isListenerBound = true
         seedExistingNotifications()
+        PhoneMediaController.attachSessionListener(applicationContext)
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        PhoneMediaController.detachSessionListener()
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -324,6 +326,7 @@ class PhoneNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        PhoneMediaController.detachSessionListener()
         if (activeInstance === this) {
             activeInstance = null
         }

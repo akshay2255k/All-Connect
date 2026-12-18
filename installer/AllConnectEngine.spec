@@ -22,6 +22,7 @@ hiddenimports = [
     "setup_autostart",
     "app_paths",
     "bt_audio",
+    "call_audio",
     "config",
     "controls",
     "discovery",

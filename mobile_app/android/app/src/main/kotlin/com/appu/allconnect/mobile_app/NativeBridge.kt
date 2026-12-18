@@ -53,6 +53,30 @@ object NativeBridge {
     @Volatile
     private var pendingScreenCastOnAttach: Boolean = false
 
+    @Volatile
+    var isActivityForeground: Boolean = false
+        private set
+
+    fun setActivityForeground(activity: MainActivity, foreground: Boolean) {
+        if (foreground) {
+            activityRef = WeakReference(activity)
+            isActivityForeground = true
+            if (pendingScreenCastOnAttach) {
+                pendingScreenCastOnAttach = false
+                CameraRequestNotifier.cancelScreenCastApproval(activity)
+                mainHandler.post { requestScreenCastFromActivity(activity) }
+            }
+        } else if (activityRef?.get() === activity) {
+            isActivityForeground = false
+        }
+    }
+
+    fun requestScreenCastConsentFromIntent(activity: MainActivity) {
+        pendingScreenCastOnAttach = false
+        CameraRequestNotifier.cancelScreenCastApproval(activity)
+        mainHandler.post { requestScreenCastFromActivity(activity) }
+    }
+
     fun getOrCreateEngine(context: Context): FlutterEngine {
         FlutterEngineCache.getInstance().get(ENGINE_ID)?.let { cached ->
             engineRef = cached
@@ -82,14 +106,16 @@ object NativeBridge {
 
     fun attachActivity(activity: MainActivity) {
         activityRef = WeakReference(activity)
-        if (pendingScreenCastOnAttach) {
+        if (pendingScreenCastOnAttach && isActivityForeground) {
             pendingScreenCastOnAttach = false
+            CameraRequestNotifier.cancelScreenCastApproval(activity)
             mainHandler.post { requestScreenCastFromActivity(activity) }
         }
     }
 
     fun detachActivity(activity: MainActivity) {
         if (activityRef?.get() === activity) {
+            isActivityForeground = false
             activityRef = null
         }
     }
@@ -233,6 +259,31 @@ object NativeBridge {
                 )
             )
             false
+        }
+    }
+
+    fun requestSmsPermissionsFromIntent(activity: Activity) {
+        CameraRequestNotifier.cancelSmsPermissionPrompt(activity)
+        val needed = arrayOf(
+            Manifest.permission.READ_SMS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_CONTACTS
+        ).filter {
+            ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(activity, needed.toTypedArray(), REQ_COMPANION_PERMS)
+        } else {
+            val pkg = activity.packageName
+            try {
+                activity.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$pkg")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -449,16 +500,34 @@ object NativeBridge {
                 }
             }
         }
+        PhoneMediaController.onMediaStateChanged = { mediaState ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                mainHandler.post {
+                    methodChannel?.invokeMethod("onPhoneMediaState", mediaState)
+                }
+            }
+        }
         if (AppPowerState.isEnabled(appCtx)) {
             PhoneCallMonitor.start(appCtx)
+            PhoneMediaController.attachSessionListener(appCtx)
         } else {
             PhoneCallMonitor.stop(appCtx)
+            PhoneMediaController.detachSessionListener()
         }
 
         if (AppPowerState.isEnabled(appCtx)) {
             PhoneNotificationListenerService.requestRebindNow(appCtx)
         } else {
             PhoneNotificationListenerService.unbindNow()
+        }
+
+        ScreenCastService.onFrameBytes = { jpgBytes, w, h ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod(
+                    "onScreenFrame",
+                    mapOf("jpg_bytes" to jpgBytes, "w" to w, "h" to h)
+                )
+            }
         }
 
         ScreenCastService.onFrameCaptured = { jpgB64, w, h ->
@@ -519,7 +588,9 @@ object NativeBridge {
                     if (enabled) {
                         PhoneNotificationListenerService.requestRebindNow(appCtx)
                         PhoneCallMonitor.start(appCtx)
+                        PhoneMediaController.attachSessionListener(appCtx)
                     } else {
+                        PhoneMediaController.detachSessionListener()
                         stopAllBackgroundServicesNow(appCtx)
                     }
                     result.success(true)
@@ -659,6 +730,48 @@ object NativeBridge {
                             "messages" -> PhoneSmsHelper.getSmsMessages(appCtx, threadId, address)
                             "send" -> PhoneSmsHelper.sendSms(appCtx, address, body)
                             else -> mapOf("ok" to false, "message" to "Unknown SMS operation")
+                        }
+                        if (resp["permission_missing"] == true) {
+                            mainHandler.post {
+                                val act = currentActivity()
+                                val needRuntime = listOf(
+                                    Manifest.permission.READ_SMS,
+                                    Manifest.permission.SEND_SMS,
+                                    Manifest.permission.READ_CONTACTS
+                                ).filter {
+                                    ContextCompat.checkSelfPermission(appCtx, it) != PackageManager.PERMISSION_GRANTED
+                                }
+                                if (act != null && isActivityForeground && needRuntime.isNotEmpty()) {
+                                    ActivityCompat.requestPermissions(
+                                        act,
+                                        needRuntime.toTypedArray(),
+                                        REQ_COMPANION_PERMS
+                                    )
+                                } else {
+                                    val pcLabel = TurboTransferEngine.loadConfig(appCtx)?.pcName ?: "Windows PC"
+                                    CameraRequestNotifier.showSmsPermissionPrompt(appCtx, pcLabel)
+                                }
+                            }
+                        } else if (resp["ok"] == true) {
+                            CameraRequestNotifier.cancelSmsPermissionPrompt(appCtx)
+                        }
+                        mainHandler.post { result.success(resp) }
+                    }
+                }
+                "mediaOperation" -> {
+                    val op = call.argument<String>("op") ?: "get_state"
+                    val cmd = call.argument<String>("command") ?: "play_pause"
+                    val stream = call.argument<String>("stream") ?: "media"
+                    val percent = call.argument<Int>("percent") ?: 50
+                    val mode = call.argument<String>("mode") ?: "normal"
+                    bgExecutor.execute {
+                        val resp = when (op) {
+                            "get_state" -> PhoneMediaController.getState(appCtx)
+                            "control" -> PhoneMediaController.sendMediaCommand(appCtx, cmd)
+                            "set_volume" -> PhoneMediaController.setVolume(appCtx, stream, percent)
+                            "set_ringer_mode" -> PhoneMediaController.setRingerMode(appCtx, mode)
+                            "toggle_mute" -> PhoneMediaController.toggleMute(appCtx)
+                            else -> mapOf("ok" to false, "message" to "Unknown media operation: $op")
                         }
                         mainHandler.post { result.success(resp) }
                     }
@@ -804,41 +917,37 @@ object NativeBridge {
                     result.success(PhoneCallMonitor.getCurrentCallState(appCtx))
                 }
                 "startScreenCast" -> {
+                    val pcName = call.argument<String>("pc_name") ?: "Windows PC"
                     if (!AppPowerState.isEnabled(appCtx)) {
                         result.success(false)
                     } else if (ScreenCastService.isCasting) {
                         result.success(true)
                     } else {
                         val act = currentActivity()
-                        if (act != null) {
+                        if (act != null && isActivityForeground) {
+                            CameraRequestNotifier.cancelScreenCastApproval(appCtx)
                             result.success(requestScreenCastFromActivity(act))
                         } else {
-                            // If swiped from Recents, bring MainActivity forward to grant MediaProjection once
+                            // Android 10-15 blocks background startActivityForResult; post high-priority
+                            // notification so user taps once to grant MediaProjection cleanly.
                             pendingScreenCastOnAttach = true
-                            try {
-                                appCtx.startActivity(
-                                    Intent(appCtx, MainActivity::class.java).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                                    }
+                            CameraRequestNotifier.showScreenCastApproval(appCtx, pcName)
+                            methodChannel?.invokeMethod(
+                                "onScreenCastStatus",
+                                mapOf(
+                                    "active" to false,
+                                    "w" to 0,
+                                    "h" to 0,
+                                    "message" to "Tap 'PC requested Phone Screen' notification on phone to Allow"
                                 )
-                                result.success(true)
-                            } catch (e: Exception) {
-                                pendingScreenCastOnAttach = false
-                                methodChannel?.invokeMethod(
-                                    "onScreenCastStatus",
-                                    mapOf(
-                                        "active" to false,
-                                        "w" to 0,
-                                        "h" to 0,
-                                        "message" to "Open All Connect on phone to allow screen cast: ${e.message}"
-                                    )
-                                )
-                                result.success(false)
-                            }
+                            )
+                            result.success(true)
                         }
                     }
                 }
                 "stopScreenCast" -> {
+                    pendingScreenCastOnAttach = false
+                    CameraRequestNotifier.cancelScreenCastApproval(appCtx)
                     val intent = Intent(appCtx, ScreenCastService::class.java).apply {
                         action = ScreenCastService.ACTION_STOP
                     }

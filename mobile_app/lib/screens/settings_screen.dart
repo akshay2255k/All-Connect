@@ -1085,7 +1085,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      'All Connect • Version 1.1.1',
+                      'All Connect • Version 1.1.2',
                       style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],

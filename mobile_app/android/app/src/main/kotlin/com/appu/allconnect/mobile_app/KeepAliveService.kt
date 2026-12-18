@@ -72,6 +72,11 @@ class KeepAliveService : Service() {
         const val EXTRA_PC_NAME = "pc_name"
 
         @Volatile
+        private var runningInstance: KeepAliveService? = null
+
+        fun currentInstance(): KeepAliveService? = runningInstance
+
+        @Volatile
         var onClipboardCaptured: ((String) -> Unit)? = null
 
         @Volatile
@@ -362,6 +367,10 @@ class KeepAliveService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastTransportType: Int = -1
+    @Volatile
+    private var lastActiveNetworkHandle: Long = -1L
+    @Volatile
+    private var lastTransportCategory: String = ""
     private var logProcess: Process? = null
     private var logThread: Thread? = null
     private val transferExecutor = Executors.newSingleThreadExecutor()
@@ -426,9 +435,11 @@ class KeepAliveService : Service() {
     private val btReconnectRunnable = object : Runnable {
         override fun run() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
-            PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService)
+            if (!PhoneCompanionController.isBluetoothHfpConnected(this@KeepAliveService)) {
+                PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = false)
+            }
             NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
-            mainHandler.postDelayed(this, 20_000L)
+            mainHandler.postDelayed(this, 45_000L)
         }
     }
 
@@ -477,8 +488,29 @@ class KeepAliveService : Service() {
         }
     }
 
+    private var volumeReceiver: android.content.BroadcastReceiver? = null
+
+    private fun registerVolumeWatcher() {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (!AppPowerState.isEnabled(this@KeepAliveService)) return
+                PhoneMediaController.notifyStateChanged(this@KeepAliveService, immediate = false)
+            }
+        }
+        try {
+            val filter = android.content.IntentFilter().apply {
+                addAction("android.media.VOLUME_CHANGED_ACTION")
+                addAction(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION)
+            }
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            volumeReceiver = receiver
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        runningInstance = this
         if (!AppPowerState.isEnabled(this)) {
             isRunning = false
             return
@@ -488,6 +520,8 @@ class KeepAliveService : Service() {
         acquireWifiLock()
         registerNetworkWatcher()
         registerBluetoothWatcher()
+        registerVolumeWatcher()
+        PhoneMediaController.attachSessionListener(this)
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
         PhoneCallMonitor.start(this)
@@ -502,37 +536,51 @@ class KeepAliveService : Service() {
         mainHandler.postDelayed(networkNotifyRunnable, 200L)
     }
 
+    private fun handleConnectivityUpdate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val cm = connectivityManager
+                ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                ?: return
+            val net = cm.activeNetwork
+            val handle = if (net != null) net.networkHandle else -1L
+            val transport = detectActiveTransport(this)
+            if (handle != lastActiveNetworkHandle || transport != lastTransportCategory) {
+                lastActiveNetworkHandle = handle
+                lastTransportCategory = transport
+                lastTransportType = when (transport) {
+                    "wifi" -> 1
+                    "cellular" -> 2
+                    else -> 0
+                }
+                scheduleNetworkNotify()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun registerNetworkWatcher() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             connectivityManager = cm
+            val initNet = cm.activeNetwork
+            lastActiveNetworkHandle = if (initNet != null) initNet.networkHandle else -1L
+            lastTransportCategory = detectActiveTransport(this)
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    scheduleNetworkNotify()
+                    handleConnectivityUpdate()
                 }
 
                 override fun onLost(network: Network) {
-                    lastTransportType = -1
-                    scheduleNetworkNotify()
+                    handleConnectivityUpdate()
                 }
 
                 override fun onCapabilitiesChanged(
                     network: Network,
                     caps: NetworkCapabilities
                 ) {
-                    val transport = when {
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
-                        else -> 0
-                    }
-                    if (lastTransportType != -1 && transport != lastTransportType) {
-                        lastTransportType = transport
-                        scheduleNetworkNotify()
-                    } else {
-                        lastTransportType = transport
-                    }
+                    handleConnectivityUpdate()
                 }
             }
             cm.registerDefaultNetworkCallback(callback)
@@ -1036,6 +1084,9 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        if (runningInstance === this) {
+            runningInstance = null
+        }
         isRunning = false
         isForegroundStarted = false
         PhoneCallMonitor.stop(this)
@@ -1051,6 +1102,14 @@ class KeepAliveService : Service() {
             }
         }
         bluetoothReceiver = null
+        volumeReceiver?.let { vr ->
+            try {
+                unregisterReceiver(vr)
+            } catch (_: Exception) {
+            }
+        }
+        volumeReceiver = null
+        PhoneMediaController.detachSessionListener()
         networkCallback?.let { cb ->
             try {
                 connectivityManager?.unregisterNetworkCallback(cb)

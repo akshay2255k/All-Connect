@@ -116,6 +116,9 @@ object PhoneCompanionController {
     @Volatile
     private var lastBtReconnectAttemptMs: Long = 0L
 
+    @Volatile
+    private var btReconnectFailures: Int = 0
+
     fun savePcBluetoothInfo(context: Context, mac: String, name: String) {
         try {
             val prefs = context.applicationContext.getSharedPreferences(BT_PREFS, Context.MODE_PRIVATE)
@@ -233,7 +236,18 @@ object PhoneCompanionController {
     fun reconnectPcBluetoothProfiles(context: Context, force: Boolean = false) {
         if (!AppPowerState.isEnabled(context)) return
         val now = System.currentTimeMillis()
-        if (!force && now - lastBtReconnectAttemptMs < 25_000L) return
+        if (force) {
+            btReconnectFailures = 0
+        } else {
+            val backoffMs = when (btReconnectFailures) {
+                0 -> 25_000L
+                1 -> 45_000L
+                2 -> 90_000L
+                3 -> 180_000L
+                else -> 300_000L
+            }
+            if (now - lastBtReconnectAttemptMs < backoffMs) return
+        }
         lastBtReconnectAttemptMs = now
 
         try {
@@ -258,34 +272,38 @@ object PhoneCompanionController {
                     dev.bluetoothClass?.majorDeviceClass == android.bluetooth.BluetoothClass.Device.Major.COMPUTER
             } ?: return
 
-            for (profileType in intArrayOf(BluetoothProfile.HEADSET, BluetoothProfile.A2DP)) {
-                adapter.getProfileProxy(
-                    context.applicationContext,
-                    object : BluetoothProfile.ServiceListener {
-                        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+            // Check HEADSET (HFP) only in background reconnect — never hammer A2DP Sink
+            // in background because repeated A2DP connection attempts destabilize HFP/ACL on Windows.
+            adapter.getProfileProxy(
+                context.applicationContext,
+                object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                        try {
+                            val state = proxy.getConnectionState(bondedPc)
+                            if (state == BluetoothProfile.STATE_CONNECTED) {
+                                btReconnectFailures = 0
+                            } else if (state != BluetoothProfile.STATE_CONNECTING) {
+                                val connectMethod = proxy.javaClass.getMethod(
+                                    "connect",
+                                    android.bluetooth.BluetoothDevice::class.java
+                                )
+                                connectMethod.invoke(proxy, bondedPc)
+                                btReconnectFailures = (btReconnectFailures + 1).coerceAtMost(5)
+                            }
+                        } catch (_: Exception) {
+                            btReconnectFailures = (btReconnectFailures + 1).coerceAtMost(5)
+                        } finally {
                             try {
-                                val state = proxy.getConnectionState(bondedPc)
-                                if (state != BluetoothProfile.STATE_CONNECTED && state != BluetoothProfile.STATE_CONNECTING) {
-                                    val connectMethod = proxy.javaClass.getMethod(
-                                        "connect",
-                                        android.bluetooth.BluetoothDevice::class.java
-                                    )
-                                    connectMethod.invoke(proxy, bondedPc)
-                                }
+                                adapter.closeProfileProxy(profile, proxy)
                             } catch (_: Exception) {
-                            } finally {
-                                try {
-                                    adapter.closeProfileProxy(profile, proxy)
-                                } catch (_: Exception) {
-                                }
                             }
                         }
+                    }
 
-                        override fun onServiceDisconnected(profile: Int) {}
-                    },
-                    profileType
-                )
-            }
+                    override fun onServiceDisconnected(profile: Int) {}
+                },
+                BluetoothProfile.HEADSET
+            )
         } catch (_: Exception) {
         }
     }
@@ -788,22 +806,31 @@ object PhoneCompanionController {
             am.isSpeakerphoneOn = false
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val pcNames = getBondedComputerNames(context)
+                val (savedMac, savedName) = getSavedPcBluetoothInfo(context)
+                val targetMac = savedMac.trim().uppercase()
+                val targetName = savedName.trim().lowercase()
+                val pcNames = buildList {
+                    if (targetName.isNotEmpty()) add(targetName)
+                    addAll(getBondedComputerNames(context))
+                }.distinct()
+
                 val candidates = am.availableCommunicationDevices.filter {
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                         it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
                 }
-                // Prefer bonded Windows PC Bluetooth SCO device if multiple BT devices are connected
-                val pcDev = if (pcNames.isNotEmpty()) {
-                    candidates.firstOrNull { dev ->
-                        val pName = (dev.productName?.toString() ?: "").lowercase()
+                // Match PC by saved BT MAC first, then saved/bonded computer name
+                val pcDev = candidates.firstOrNull { dev ->
+                    val dAddr = try { dev.address.trim().uppercase() } catch (_: Exception) { "" }
+                    val pName = (dev.productName?.toString() ?: "").lowercase()
+                    (targetMac.isNotEmpty() && dAddr == targetMac) ||
                         pcNames.any { pc -> pName.contains(pc) || pc.contains(pName) }
-                    }
-                } else {
-                    null
                 }
                 val btDev = pcDev ?: candidates.firstOrNull()
                 if (btDev != null) {
+                    val cur = am.communicationDevice
+                    if (cur != null && cur.id == btDev.id) {
+                        return true
+                    }
                     val ok = am.setCommunicationDevice(btDev)
                     if (ok) {
                         return true
@@ -812,8 +839,10 @@ object PhoneCompanionController {
                 @Suppress("DEPRECATION")
                 if (isBluetoothHfpConnected(context)) {
                     try {
-                        am.startBluetoothSco()
-                        am.isBluetoothScoOn = true
+                        if (!am.isBluetoothScoOn) {
+                            am.startBluetoothSco()
+                            am.isBluetoothScoOn = true
+                        }
                         return true
                     } catch (_: Exception) {
                     }
@@ -822,8 +851,10 @@ object PhoneCompanionController {
             } else {
                 @Suppress("DEPRECATION")
                 if (am.isBluetoothScoAvailableOffCall || isBluetoothHfpConnected(context)) {
-                    am.startBluetoothSco()
-                    am.isBluetoothScoOn = true
+                    if (!am.isBluetoothScoOn) {
+                        am.startBluetoothSco()
+                        am.isBluetoothScoOn = true
+                    }
                     return true
                 }
                 false

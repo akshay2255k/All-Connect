@@ -221,7 +221,7 @@ Future<void> showWindowsAboutDialog(
                             ),
                           ),
                           const Text(
-                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.1.1',
+                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.1.2',
                             style: TextStyle(
                               fontSize: 11.5,
                               color: Color(0xFF00D2B8),
@@ -269,7 +269,11 @@ Future<void> showWindowsAboutDialog(
                         ),
                         (
                           'Smart Calls & Bluetooth Headset Routing',
-                          'Answer incoming calls from your PC with caller ID, mute mic, switch mid-call between phone earpiece and laptop, and route call audio through your laptop Bluetooth headset or earbuds.'
+                          'Answer or place calls from your PC with caller ID, mute mic, switch mid-call between phone earpiece and laptop, and automatically route call audio through your laptop Bluetooth headset or earbuds with live audio device switching.'
+                        ),
+                        (
+                          'Phone Media & Volume Control from Laptop',
+                          'View live Now Playing media metadata and control Play/Pause, Previous, Next, Media and Ring volume sliders, Quick Mute, and Normal/Vibrate/Silent ringer modes directly from Windows over both LAN and Global Cloud.'
                         ),
                         (
                           'Notifications, Auto-OTP, Clipboard, Macro Deck & Presentation Laser',

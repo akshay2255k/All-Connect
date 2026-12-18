@@ -82,6 +82,7 @@ class ScreenControlAccessibilityService : AccessibilityService() {
             val cmd = (args["cmd"] as? String) ?: return false
 
             return when (cmd) {
+                "universal_show_cursor" -> svc.showVirtualCursorNow()
                 "universal_move" -> {
                     val dx = (args["dx"] as? Number)?.toFloat() ?: 0f
                     val dy = (args["dy"] as? Number)?.toFloat() ?: 0f
@@ -254,12 +255,22 @@ class ScreenControlAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun showVirtualCursorNow(): Boolean {
+        uiHandler.post {
+            ensureCursorInitialized()
+            showOrUpdateCursorOverlay()
+        }
+        return true
+    }
+
     fun moveVirtualCursor(dx: Float, dy: Float): Boolean {
-        val (w, h) = getScreenSize()
-        ensureCursorInitialized()
-        cursorX = (cursorX + dx * 1.35f).coerceIn(2f, w - 2f)
-        cursorY = (cursorY + dy * 1.35f).coerceIn(2f, h - 2f)
-        showOrUpdateCursorOverlay()
+        uiHandler.post {
+            val (w, h) = getScreenSize()
+            ensureCursorInitialized()
+            cursorX = (cursorX + dx * 1.35f).coerceIn(2f, w - 2f)
+            cursorY = (cursorY + dy * 1.35f).coerceIn(2f, h - 2f)
+            showOrUpdateCursorOverlay()
+        }
         return true
     }
 
@@ -283,7 +294,7 @@ class ScreenControlAccessibilityService : AccessibilityService() {
     private fun getScreenSize(): Pair<Float, Float> {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            val bounds = wm.maximumWindowMetrics.bounds
             Pair(bounds.width().toFloat(), bounds.height().toFloat())
         } else {
             val dm = DisplayMetrics()
@@ -291,6 +302,19 @@ class ScreenControlAccessibilityService : AccessibilityService() {
             wm.defaultDisplay.getRealMetrics(dm)
             Pair(dm.widthPixels.toFloat(), dm.heightPixels.toFloat())
         }
+    }
+
+    private fun dispatchGestureSafe(gesture: GestureDescription): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return dispatchGesture(gesture, null, null)
+        }
+        uiHandler.post {
+            try {
+                dispatchGesture(gesture, null, null)
+            } catch (_: Exception) {
+            }
+        }
+        return true
     }
 
     fun performTap(normX: Float, normY: Float): Boolean {
@@ -306,7 +330,7 @@ class ScreenControlAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 45L))
             .build()
-        return dispatchGesture(gesture, null, null)
+        return dispatchGestureSafe(gesture)
     }
 
     fun performSwipe(
@@ -331,7 +355,7 @@ class ScreenControlAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, safeMs))
             .build()
-        return dispatchGesture(gesture, null, null)
+        return dispatchGestureSafe(gesture)
     }
 
     fun performNav(key: String): Boolean {
@@ -395,16 +419,43 @@ class ScreenControlAccessibilityService : AccessibilityService() {
 
     fun findEditableFocusNode(): AccessibilityNodeInfo? {
         findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { return it }
-        val root = rootInActiveWindow ?: return null
-        fun dfs(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        try {
+            rootInActiveWindow?.let { roots.add(it) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                windows?.forEach { win ->
+                    win?.root?.let { r ->
+                        if (!roots.contains(r)) roots.add(r)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        fun dfsFocused(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
             if (node.isEditable && (node.isFocused || node.isAccessibilityFocused)) return node
             for (i in 0 until node.childCount) {
                 val c = node.getChild(i) ?: continue
-                dfs(c)?.let { return it }
+                dfsFocused(c)?.let { return it }
             }
             return null
         }
-        return dfs(root)
+        fun dfsAnyEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (node.isEditable && node.isEnabled && node.isFocusable && node.isVisibleToUser) {
+                return node
+            }
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                dfsAnyEditable(c)?.let { return it }
+            }
+            return null
+        }
+        for (r in roots) {
+            dfsFocused(r)?.let { return it }
+        }
+        for (r in roots) {
+            dfsAnyEditable(r)?.let { return it }
+        }
+        return null
     }
 
     fun performDirectTypeNoClipboard(text: String): Boolean {

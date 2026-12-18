@@ -1,11 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpClient, HttpHeaders, Socket, WebSocket;
+import 'dart:io' show CompressionOptions, HttpClient, HttpHeaders, Socket, WebSocket;
 import 'dart:ui' show AppLifecycleState;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'security_service.dart';
@@ -167,10 +168,22 @@ class ConnectionService extends ChangeNotifier {
   int _webcamStreamOrient = -1;
   int _webcamInFlight = 0;
   final List<DateTime> _webcamSendTimes = <DateTime>[];
+  WebSocket? _phoneScreenSocket;
+  StreamSubscription<dynamic>? _phoneScreenSub;
+  int _phoneScreenInFlight = 0;
+  final List<DateTime> _phoneScreenSendTimes = <DateTime>[];
+  int _phoneScreenStreamW = 0;
+  int _phoneScreenStreamH = 0;
   bool _pendingRemoteDocScan = false;
   bool _laserSending = false;
   double? _pendingLaserNx;
   double? _pendingLaserNy;
+  DateTime? _lastLaserSentAt;
+  int _pendingMouseDx = 0;
+  int _pendingMouseDy = 0;
+  Timer? _mouseCoalesceTimer;
+  int _pendingScrollDelta = 0;
+  Timer? _scrollCoalesceTimer;
   DateTime? _lastTouchHintAt;
 
   String? _deviceId;
@@ -665,12 +678,16 @@ class ConnectionService extends ChangeNotifier {
 
     if (command == 'start_screen_cast') {
       try {
-        await _nativeChannel.invokeMethod<bool>('startScreenCast');
+        await _nativeChannel.invokeMethod<bool>('startScreenCast', {
+          'pc_name': _pairedPc?.pcName ?? 'Windows PC',
+        });
       } catch (_) {}
       return;
     }
 
     if (command == 'stop_screen_cast') {
+      _latestScreenArgs = null;
+      unawaited(_closePhoneScreenSocket());
       try {
         await _nativeChannel.invokeMethod<bool>('stopScreenCast');
       } catch (_) {}
@@ -801,9 +818,20 @@ class ConnectionService extends ChangeNotifier {
         if (_lastTouchHintAt == null ||
             now.difference(_lastTouchHintAt!).inSeconds >= 8) {
           _lastTouchHintAt = now;
-          _emitFeedback(
-            'Enable "All Connect Remote Control" in Accessibility Settings for PC touch control',
-          );
+          const hint =
+              'Enable "All Connect Remote Control" in Phone Accessibility Settings for PC touch & nav';
+          _emitFeedback(hint);
+          if (isOnline) {
+            unawaited(
+              _sendEncrypted({
+                'action': 'screen_cast_status',
+                'active': true,
+                'w': _phoneScreenStreamW,
+                'h': _phoneScreenStreamH,
+                'message': hint,
+              }),
+            );
+          }
         }
       }
     } catch (_) {}
@@ -1246,7 +1274,7 @@ class ConnectionService extends ChangeNotifier {
 
   Future<String?> _raceLocalHealth(
     PairedPcInfo pc, {
-    Duration timeout = const Duration(milliseconds: 1200),
+    Duration timeout = const Duration(milliseconds: 1500),
   }) async {
     final candidates = _candidateLanIps(pc);
     if (candidates.isEmpty) return null;
@@ -1718,14 +1746,21 @@ class ConnectionService extends ChangeNotifier {
       }
     } else if (call.method == 'onScreenCastStatus') {
       final args = call.arguments;
-      if (args is Map && isOnline) {
-        await _sendEncrypted({
-          'action': 'screen_cast_status',
-          'active': args['active'] == true,
-          'w': (args['w'] as num?)?.toInt() ?? 0,
-          'h': (args['h'] as num?)?.toInt() ?? 0,
-          'message': (args['message'] ?? '').toString(),
-        });
+      if (args is Map) {
+        final active = args['active'] == true;
+        if (!active) {
+          _latestScreenArgs = null;
+          unawaited(_closePhoneScreenSocket());
+        }
+        if (isOnline) {
+          await _sendEncrypted({
+            'action': 'screen_cast_status',
+            'active': active,
+            'w': (args['w'] as num?)?.toInt() ?? 0,
+            'h': (args['h'] as num?)?.toInt() ?? 0,
+            'message': (args['message'] ?? '').toString(),
+          });
+        }
       }
     } else if (call.method == 'onCameraFrame') {
       final args = call.arguments;
@@ -1846,6 +1881,11 @@ class ConnectionService extends ChangeNotifier {
       if (args is Map) {
         await _sendCallStateUpdate(Map<String, dynamic>.from(args));
       }
+    } else if (call.method == 'onPhoneMediaState') {
+      final args = call.arguments;
+      if (args is Map && isOnline && _toggles['media_volume_control'] != false) {
+        unawaited(_pushPhoneMediaState(Map<String, dynamic>.from(args)));
+      }
     } else if (call.method == 'onNetworkChanged') {
       var transport = '';
       final args = call.arguments;
@@ -1953,16 +1993,188 @@ class ConnectionService extends ChangeNotifier {
     return null;
   }
 
+  Future<WebSocket?> _ensurePhoneScreenBinarySocket(int w, int h) async {
+    final cur = _phoneScreenSocket;
+    if (cur != null && cur.readyState == WebSocket.open) {
+      if ((w > 0 && h > 0) &&
+          (w != _phoneScreenStreamW || h != _phoneScreenStreamH)) {
+        _phoneScreenStreamW = w;
+        _phoneScreenStreamH = h;
+        try {
+          cur.add(jsonEncode({'type': 'screen_meta', 'w': w, 'h': h}));
+        } catch (_) {}
+      }
+      return cur;
+    }
+    if (_connectionMode != 'global' ||
+        _globalWsUrl.isEmpty ||
+        _deviceId == null ||
+        _sharedKeyBytes == null) {
+      return null;
+    }
+    try {
+      final hmacHeaders = await _security.buildHmacHeaders(
+        method: 'GET',
+        pathOnly: '/stream/phone_screen',
+        deviceId: _deviceId!,
+        sharedKeyBytes: _sharedKeyBytes!,
+      );
+      final q = {
+        'device_id': hmacHeaders['X-AC-Device']!,
+        'ts': hmacHeaders['X-AC-Ts']!,
+        'nonce': hmacHeaders['X-AC-Nonce']!,
+        'sig': hmacHeaders['X-AC-Sig']!,
+        'w': w.toString(),
+        'h': h.toString(),
+      };
+      final baseWs = _wsWithPath(_globalWsUrl, '/stream/phone_screen');
+      final uri = Uri.parse(baseWs).replace(queryParameters: q);
+      final sock = await WebSocket.connect(
+        uri.toString(),
+        headers: hmacHeaders,
+        compression: CompressionOptions.compressionOff,
+      ).timeout(const Duration(seconds: 6));
+      sock.pingInterval = const Duration(seconds: 15);
+      _phoneScreenSocket = sock;
+      _phoneScreenStreamW = w;
+      _phoneScreenStreamH = h;
+      _phoneScreenInFlight = 0;
+      _phoneScreenSendTimes.clear();
+      _phoneScreenSub?.cancel();
+      _phoneScreenSub = sock.listen(
+        (data) {
+          if (data == 'a') {
+            if (_phoneScreenInFlight > 0) _phoneScreenInFlight--;
+            if (_phoneScreenSendTimes.isNotEmpty) {
+              final sentAt = _phoneScreenSendTimes.removeAt(0);
+              final rttMs = DateTime.now().difference(sentAt).inMilliseconds;
+              _recordScreenCastLatency(rttMs);
+            }
+            if (_latestScreenArgs != null && !_screenSendLoopRunning) {
+              unawaited(_flushScreenFrames());
+            }
+          }
+        },
+        onDone: () {
+          unawaited(_closePhoneScreenSocket());
+        },
+        onError: (_) {
+          unawaited(_closePhoneScreenSocket());
+        },
+        cancelOnError: true,
+      );
+      return sock;
+    } catch (_) {
+      await _closePhoneScreenSocket();
+      return null;
+    }
+  }
+
+  Future<void> _closePhoneScreenSocket() async {
+    final sub = _phoneScreenSub;
+    _phoneScreenSub = null;
+    final s = _phoneScreenSocket;
+    _phoneScreenSocket = null;
+    _phoneScreenStreamW = 0;
+    _phoneScreenStreamH = 0;
+    _phoneScreenInFlight = 0;
+    _phoneScreenSendTimes.clear();
+    _screenSlowStreak = 0;
+    if (sub != null) {
+      try {
+        await sub.cancel();
+      } catch (_) {}
+    }
+    if (s != null) {
+      try {
+        await s.close().timeout(const Duration(milliseconds: 300));
+      } catch (_) {}
+    }
+  }
+
+  void _recordScreenCastLatency(int elapsedMs) {
+    if (_connectionMode != 'global') return;
+    if (elapsedMs > 220) {
+      _screenSlowStreak++;
+      if (_screenSlowStreak == 3) {
+        unawaited(
+          _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+            'kind': 'screen',
+            'slow': true,
+          }).catchError((_) => false),
+        );
+      }
+    } else if (elapsedMs < 95 && _screenSlowStreak > 0) {
+      _screenSlowStreak = 0;
+      unawaited(
+        _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+          'kind': 'screen',
+          'slow': false,
+        }).catchError((_) => false),
+      );
+    }
+  }
+
   Future<void> _flushScreenFrames() async {
     if (_screenSendLoopRunning) return;
     _screenSendLoopRunning = true;
     try {
       while (_latestScreenArgs != null && isOnline && _appServiceEnabled) {
-        final args = _latestScreenArgs!;
+        final peekArgs = _latestScreenArgs!;
+        final rawBytes = peekArgs['jpg_bytes'];
+        Uint8List? jpgBytes;
+        String jpgB64 = (peekArgs['jpg_b64'] as String?) ?? '';
+        if (rawBytes is Uint8List && rawBytes.isNotEmpty) {
+          jpgBytes = rawBytes;
+        }
+        final w = (peekArgs['w'] as num?)?.toInt() ?? 0;
+        final h = (peekArgs['h'] as num?)?.toInt() ?? 0;
+
+        if (_connectionMode == 'global' &&
+            _globalWsUrl.isNotEmpty &&
+            (jpgBytes != null || jpgB64.isNotEmpty)) {
+          if (_phoneScreenInFlight >= 2) {
+            if (_phoneScreenSendTimes.isNotEmpty &&
+                DateTime.now()
+                        .difference(_phoneScreenSendTimes.first)
+                        .inMilliseconds >
+                    2500) {
+              await _closePhoneScreenSocket();
+            } else {
+              break;
+            }
+          }
+          _latestScreenArgs = null;
+          final bytesToSend = jpgBytes ?? base64Decode(jpgB64);
+          final sock = await _ensurePhoneScreenBinarySocket(w, h);
+          if (sock != null && sock.readyState == WebSocket.open) {
+            try {
+              _phoneScreenInFlight++;
+              _phoneScreenSendTimes.add(DateTime.now());
+              sock.add(bytesToSend);
+              continue;
+            } catch (_) {
+              await _closePhoneScreenSocket();
+            }
+          }
+          final b64Fallback =
+              jpgB64.isNotEmpty ? jpgB64 : base64Encode(bytesToSend);
+          final sw = Stopwatch()..start();
+          await _sendEncrypted({
+            'action': 'screen_frame',
+            'jpg_b64': b64Fallback,
+            'w': w,
+            'h': h,
+          });
+          sw.stop();
+          _recordScreenCastLatency(sw.elapsedMilliseconds);
+          continue;
+        }
+
         _latestScreenArgs = null;
-        final jpgB64 = (args['jpg_b64'] as String?) ?? '';
-        final w = (args['w'] as num?)?.toInt() ?? 0;
-        final h = (args['h'] as num?)?.toInt() ?? 0;
+        if (jpgB64.isEmpty && jpgBytes != null && jpgBytes.isNotEmpty) {
+          jpgB64 = base64Encode(jpgBytes);
+        }
         if (jpgB64.isEmpty) continue;
         final sw = Stopwatch()..start();
         await _sendEncrypted({
@@ -1972,27 +2184,7 @@ class ConnectionService extends ChangeNotifier {
           'h': h,
         });
         sw.stop();
-        if (_connectionMode == 'global') {
-          if (sw.elapsedMilliseconds > 220) {
-            _screenSlowStreak++;
-            if (_screenSlowStreak == 3) {
-              unawaited(
-                _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
-                  'kind': 'screen',
-                  'slow': true,
-                }).catchError((_) => false),
-              );
-            }
-          } else if (sw.elapsedMilliseconds < 95 && _screenSlowStreak > 0) {
-            _screenSlowStreak = 0;
-            unawaited(
-              _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
-                'kind': 'screen',
-                'slow': false,
-              }).catchError((_) => false),
-            );
-          }
-        }
+        _recordScreenCastLatency(sw.elapsedMilliseconds);
       }
     } finally {
       _screenSendLoopRunning = false;
@@ -2032,8 +2224,11 @@ class ConnectionService extends ChangeNotifier {
       };
       final baseWs = _wsWithPath(_globalWsUrl, '/stream/webcam');
       final uri = Uri.parse(baseWs).replace(queryParameters: q);
-      final sock = await WebSocket.connect(uri.toString(), headers: hmacHeaders)
-          .timeout(const Duration(seconds: 6));
+      final sock = await WebSocket.connect(
+        uri.toString(),
+        headers: hmacHeaders,
+        compression: CompressionOptions.compressionOff,
+      ).timeout(const Duration(seconds: 6));
       sock.pingInterval = const Duration(seconds: 15);
       _webcamSocket = sock;
       _webcamStreamOrient = orient;
@@ -2196,7 +2391,7 @@ class ConnectionService extends ChangeNotifier {
   Future<bool> _isLocalReachable(PairedPcInfo pc) async {
     final hit = await _raceLocalHealth(
       pc,
-      timeout: const Duration(milliseconds: 650),
+      timeout: const Duration(milliseconds: 1200),
     );
     if (hit != null) {
       _activeLanIp = hit;
@@ -2251,7 +2446,7 @@ class ConnectionService extends ChangeNotifier {
         }
         final probeStart = DateTime.now();
         unawaited(_sendEncrypted({'action': 'heartbeat'}));
-        Future<void>.delayed(const Duration(seconds: 2), () {
+        Future<void>.delayed(const Duration(seconds: 4), () {
           if (_appServiceEnabled &&
               isOnline &&
               !_manualDisconnect &&
@@ -2267,9 +2462,26 @@ class ConnectionService extends ChangeNotifier {
       final localOk = await _isLocalReachable(pc);
 
       if (_connectionMode == 'local' && !localOk) {
-        _statusMessage = 'Switching to Global Cloud...';
-        _closeSocketOnly(notify: true);
-        unawaited(connectToSavedPc(supersede: true));
+        final probeStart = DateTime.now();
+        unawaited(_sendEncrypted({'action': 'heartbeat'}));
+        Future<void>.delayed(const Duration(seconds: 4), () async {
+          if (_appServiceEnabled &&
+              isOnline &&
+              _connectionMode == 'local' &&
+              !_manualDisconnect &&
+              _lastServerActivity.isBefore(probeStart)) {
+            final recheckOk = await _isLocalReachable(pc);
+            if (!recheckOk &&
+                _appServiceEnabled &&
+                isOnline &&
+                _connectionMode == 'local' &&
+                !_manualDisconnect) {
+              _statusMessage = 'Switching to Global Cloud...';
+              _closeSocketOnly(notify: true);
+              unawaited(connectToSavedPc(supersede: true));
+            }
+          }
+        });
       } else if (_connectionMode == 'global' && localOk) {
         _statusMessage = 'Switching to Local Wi-Fi...';
         _closeSocketOnly(notify: false);
@@ -2277,7 +2489,7 @@ class ConnectionService extends ChangeNotifier {
       } else if (_connectionMode == 'global' && !localOk) {
         final probeStart = DateTime.now();
         unawaited(_sendEncrypted({'action': 'heartbeat'}));
-        Future<void>.delayed(const Duration(seconds: 2), () {
+        Future<void>.delayed(const Duration(seconds: 4), () {
           if (_appServiceEnabled &&
               isOnline &&
               !_manualDisconnect &&
@@ -2657,7 +2869,7 @@ class ConnectionService extends ChangeNotifier {
           ? null
           : await _raceLocalHealth(
               pc,
-              timeout: const Duration(milliseconds: 650),
+              timeout: const Duration(milliseconds: 1500),
             );
       if (myGen != _connectGen) return false;
       if (winningLanIp != null) {
@@ -2665,7 +2877,7 @@ class ConnectionService extends ChangeNotifier {
         opened = await _openSocketUri(
           Uri.parse('ws://$winningLanIp:${pc.port}/ws'),
           'Connecting via Local LAN...',
-          timeout: const Duration(milliseconds: 1800),
+          timeout: const Duration(milliseconds: 2200),
         );
         if (myGen != _connectGen) {
           _closeSocketOnly(notify: false);
@@ -2700,7 +2912,7 @@ class ConnectionService extends ChangeNotifier {
               ? null
               : await _raceLocalHealth(
                   pc,
-                  timeout: const Duration(milliseconds: 650),
+                  timeout: const Duration(milliseconds: 1500),
                 );
           if (myGen != _connectGen) return false;
           if (newLanIp != null) {
@@ -2708,7 +2920,7 @@ class ConnectionService extends ChangeNotifier {
             opened = await _openSocketUri(
               Uri.parse('ws://$newLanIp:${pc.port}/ws'),
               'Connecting via Local LAN...',
-              timeout: const Duration(milliseconds: 1800),
+              timeout: const Duration(milliseconds: 2200),
             );
             if (myGen != _connectGen) {
               _closeSocketOnly(notify: false);
@@ -2978,16 +3190,38 @@ class ConnectionService extends ChangeNotifier {
     if (!isOnline || (dx == 0 && dy == 0)) {
       return;
     }
-    await _sendEncrypted({
-      'action': 'mouse_move',
-      'dx': dx,
-      'dy': dy,
+    _pendingMouseDx += dx;
+    _pendingMouseDy += dy;
+    _mouseCoalesceTimer ??= Timer(const Duration(milliseconds: 22), () {
+      _mouseCoalesceTimer = null;
+      final outDx = _pendingMouseDx;
+      final outDy = _pendingMouseDy;
+      _pendingMouseDx = 0;
+      _pendingMouseDy = 0;
+      if (isOnline && (outDx != 0 || outDy != 0)) {
+        unawaited(
+          _sendEncrypted({
+            'action': 'mouse_move',
+            'dx': outDx,
+            'dy': outDy,
+          }),
+        );
+      }
     });
   }
 
   Future<void> sendMouseClick(String button, {bool doubleClick = false}) async {
     if (!isOnline) {
       return;
+    }
+    if (_pendingMouseDx != 0 || _pendingMouseDy != 0) {
+      _mouseCoalesceTimer?.cancel();
+      _mouseCoalesceTimer = null;
+      final outDx = _pendingMouseDx;
+      final outDy = _pendingMouseDy;
+      _pendingMouseDx = 0;
+      _pendingMouseDy = 0;
+      await _sendEncrypted({'action': 'mouse_move', 'dx': outDx, 'dy': outDy});
     }
     await _sendEncrypted({
       'action': 'mouse_click',
@@ -3011,9 +3245,19 @@ class ConnectionService extends ChangeNotifier {
     if (!isOnline || delta == 0) {
       return;
     }
-    await _sendEncrypted({
-      'action': 'mouse_scroll',
-      'delta': delta,
+    _pendingScrollDelta += delta;
+    _scrollCoalesceTimer ??= Timer(const Duration(milliseconds: 22), () {
+      _scrollCoalesceTimer = null;
+      final outDelta = _pendingScrollDelta;
+      _pendingScrollDelta = 0;
+      if (isOnline && outDelta != 0) {
+        unawaited(
+          _sendEncrypted({
+            'action': 'mouse_scroll',
+            'delta': outDelta,
+          }),
+        );
+      }
     });
   }
 
@@ -3138,9 +3382,11 @@ class ConnectionService extends ChangeNotifier {
           Uri.parse(_wsWithPath(_globalWsUrl, '/stream/mirror')).replace(
         queryParameters: q,
       );
-      final sock =
-          await WebSocket.connect(uri.toString(), headers: hmacHeaders)
-              .timeout(const Duration(seconds: 7));
+      final sock = await WebSocket.connect(
+        uri.toString(),
+        headers: hmacHeaders,
+        compression: CompressionOptions.compressionOff,
+      ).timeout(const Duration(seconds: 7));
       sock.pingInterval = const Duration(seconds: 15);
       _mirrorSocket = sock;
       _pcScreenActive = true;
@@ -3689,10 +3935,24 @@ class ConnectionService extends ChangeNotifier {
           _pendingLaserNy != null &&
           isOnline &&
           _appServiceEnabled) {
+        final lastSent = _lastLaserSentAt;
+        if (lastSent != null) {
+          final elapsedMs = DateTime.now().difference(lastSent).inMilliseconds;
+          if (elapsedMs < 22) {
+            await Future<void>.delayed(Duration(milliseconds: 22 - elapsedMs));
+          }
+        }
+        if (_pendingLaserNx == null ||
+            _pendingLaserNy == null ||
+            !isOnline ||
+            !_appServiceEnabled) {
+          break;
+        }
         final nx = _pendingLaserNx!;
         final ny = _pendingLaserNy!;
         _pendingLaserNx = null;
         _pendingLaserNy = null;
+        _lastLaserSentAt = DateTime.now();
         await _sendEncrypted({
           'action': 'presentation_cmd',
           'cmd': 'laser_move',
@@ -4198,6 +4458,14 @@ class ConnectionService extends ChangeNotifier {
     _channel = null;
     unawaited(_closeMirrorSocket());
     unawaited(_closeWebcamSocket());
+    unawaited(_closePhoneScreenSocket());
+    _mouseCoalesceTimer?.cancel();
+    _mouseCoalesceTimer = null;
+    _pendingMouseDx = 0;
+    _pendingMouseDy = 0;
+    _scrollCoalesceTimer?.cancel();
+    _scrollCoalesceTimer = null;
+    _pendingScrollDelta = 0;
     _latestScreenArgs = null;
     _latestWebcamBytes = null;
     _finishHandshake(false);
@@ -4240,8 +4508,11 @@ class ConnectionService extends ChangeNotifier {
 
     WebSocketChannel? channel;
     try {
-      channel = WebSocketChannel.connect(uri);
-      await channel.ready.timeout(timeout);
+      final rawWs = await WebSocket.connect(
+        uri.toString(),
+        compression: CompressionOptions.compressionOff,
+      ).timeout(timeout);
+      channel = IOWebSocketChannel(rawWs);
       _channel = channel;
       _lastServerActivity = DateTime.now();
       _subscription = channel.stream.listen(
@@ -4360,6 +4631,12 @@ class ConnectionService extends ChangeNotifier {
         _pcLocked = welcome['pc_locked'] == true;
       }
       unawaited(_applyPcBluetoothFromHandshake(welcome));
+      if (welcome['local_ips'] is List) {
+        unawaited(_applyDeviceGatewayMetadata({
+          'local_ips': welcome['local_ips'],
+          'pc_name': welcome['pc_name'],
+        }));
+      }
       _connectionMode = (welcome['mode'] as String?) ?? _connectionMode;
       await _applyTransferHandshake(welcome);
       _status = ConnectionStatus.online;
@@ -4388,6 +4665,7 @@ class ConnectionService extends ChangeNotifier {
       unawaited(_sendPhoneWallpaper(force: true));
       unawaited(_sendContactsAndCallLog());
       unawaited(_flushQueuedLinkHandoff());
+      unawaited(_pushCurrentPhoneMediaState());
     } catch (_) {
       _statusMessage = 'Encryption verification failed';
       _clearPending();
@@ -4425,6 +4703,12 @@ class ConnectionService extends ChangeNotifier {
         _pcLocked = ack['pc_locked'] == true;
       }
       unawaited(_applyPcBluetoothFromHandshake(ack));
+      if (ack['local_ips'] is List) {
+        unawaited(_applyDeviceGatewayMetadata({
+          'local_ips': ack['local_ips'],
+          'pc_name': ack['pc_name'],
+        }));
+      }
       _connectionMode = (ack['mode'] as String?) ?? _connectionMode;
       await _applyTransferHandshake(ack);
       _status = ConnectionStatus.online;
@@ -4453,6 +4737,7 @@ class ConnectionService extends ChangeNotifier {
       unawaited(_sendPhoneWallpaper(force: true));
       unawaited(_sendContactsAndCallLog());
       unawaited(_flushQueuedLinkHandoff());
+      unawaited(_pushCurrentPhoneMediaState());
     } catch (_) {
       _statusMessage = 'Security check failed';
       _finishHandshake(false);
@@ -4487,13 +4772,21 @@ class ConnectionService extends ChangeNotifier {
             _localProbeTimer?.cancel();
             if (prevMode == 'global') {
               _latestWebcamBytes = null;
+              _latestScreenArgs = null;
               unawaited(_closeWebcamSocket());
+              unawaited(_closePhoneScreenSocket());
             }
           }
         }
         _applyLaptopBattery(payload['laptop_battery']);
         if (payload.containsKey('pc_locked')) {
           _pcLocked = payload['pc_locked'] == true;
+        }
+        if (payload['local_ips'] is List) {
+          unawaited(_applyDeviceGatewayMetadata({
+            'local_ips': payload['local_ips'],
+            'pc_name': payload['pc_name'],
+          }));
         }
         unawaited(_applyGlobalUrl(payload['global_ws_url']));
         unawaited(_applyFirebaseUrl(payload['firebase_db_url']));
@@ -4503,6 +4796,8 @@ class ConnectionService extends ChangeNotifier {
         unawaited(_handlePhoneFsRequest(payload));
       } else if (action == 'sms_request') {
         unawaited(_handleSmsRequest(payload));
+      } else if (action == 'media_request') {
+        unawaited(_handleMediaRequest(payload));
       } else if (action == 'apps_request') {
         unawaited(_handleAppsRequest(payload));
       } else if (action == 'phone_universal_input') {
@@ -4678,6 +4973,12 @@ class ConnectionService extends ChangeNotifier {
         if (payload.containsKey('pc_locked')) {
           _pcLocked = payload['pc_locked'] == true;
         }
+        if (payload['local_ips'] is List) {
+          unawaited(_applyDeviceGatewayMetadata({
+            'local_ips': payload['local_ips'],
+            'pc_name': payload['pc_name'],
+          }));
+        }
         if (!toggleOn || !rawActive) {
           _vlcCinemaActive = false;
           _vlcCinemaState = 'stopped';
@@ -4845,12 +5146,12 @@ class ConnectionService extends ChangeNotifier {
 
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 8), (_) {
       if (!_appServiceEnabled || !isOnline) {
         return;
       }
       final idleSec = DateTime.now().difference(_lastServerActivity).inSeconds;
-      if (idleSec >= 12) {
+      if (idleSec >= 25) {
         _statusMessage = 'Switching network...';
         _closeSocketOnly(notify: true);
         unawaited(connectToSavedPc());
@@ -4981,6 +5282,65 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
+  Future<void> _pushPhoneMediaState(JsonMap state) async {
+    if (!isOnline || _toggles['media_volume_control'] == false) return;
+    final payload = Map<String, dynamic>.from(state);
+    payload['action'] = 'phone_media_state';
+    await _sendEncrypted(payload);
+  }
+
+  Future<void> _pushCurrentPhoneMediaState() async {
+    if (!isOnline || _toggles['media_volume_control'] == false) return;
+    try {
+      final res = await _nativeChannel.invokeMethod<dynamic>('mediaOperation', {
+        'op': 'get_state',
+      });
+      if (res is Map) {
+        await _pushPhoneMediaState(Map<String, dynamic>.from(res));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _handleMediaRequest(JsonMap payload) async {
+    final reqId = (payload['req_id'] as String?) ?? '';
+    final op = (payload['op'] as String?) ?? 'get_state';
+    try {
+      final res = await _nativeChannel.invokeMethod<dynamic>('mediaOperation', {
+        'op': op,
+        'command': (payload['command'] as String?) ?? '',
+        'stream': (payload['stream'] as String?) ?? 'media',
+        'percent': (payload['percent'] as num?)?.toInt() ?? 50,
+        'mode': (payload['mode'] as String?) ?? 'normal',
+      });
+      final resp = <String, dynamic>{
+        'action': 'media_response',
+        'req_id': reqId,
+      };
+      if (res is Map) {
+        res.forEach((k, v) {
+          resp[k.toString()] = v;
+        });
+      } else {
+        resp['ok'] = false;
+        resp['message'] = 'Media helper unavailable';
+      }
+      if (reqId.isNotEmpty) {
+        await _sendEncrypted(resp);
+      } else if (resp['ok'] == true) {
+        await _pushPhoneMediaState(resp);
+      }
+    } catch (e) {
+      if (reqId.isNotEmpty) {
+        await _sendEncrypted({
+          'action': 'media_response',
+          'req_id': reqId,
+          'ok': false,
+          'message': e.toString(),
+        });
+      }
+    }
+  }
+
   Future<void> _handleSmsRequest(JsonMap payload) async {
     final reqId = (payload['req_id'] as String?) ?? '';
     final op = (payload['op'] as String?) ?? '';
@@ -5002,6 +5362,12 @@ class ConnectionService extends ChangeNotifier {
         res.forEach((k, v) {
           resp[k.toString()] = v;
         });
+        if (res['permission_missing'] == true) {
+          _emitFeedback(
+            (res['message'] as String?) ??
+                'Grant SMS permission on phone to sync Messages',
+          );
+        }
       } else {
         resp['ok'] = false;
         resp['message'] = 'SMS helper unavailable';

@@ -197,11 +197,32 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         NativeBridge.attachActivity(this)
+        if (intent?.getBooleanExtra("request_screen_cast", false) == true) {
+            intent.removeExtra("request_screen_cast")
+            NativeBridge.requestScreenCastConsentFromIntent(this)
+        }
+        if (intent?.getBooleanExtra("request_sms_permission", false) == true) {
+            intent.removeExtra("request_sms_permission")
+            NativeBridge.requestSmsPermissionsFromIntent(this)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("request_screen_cast", false)) {
+            intent.removeExtra("request_screen_cast")
+            NativeBridge.requestScreenCastConsentFromIntent(this)
+        }
+        if (intent.getBooleanExtra("request_sms_permission", false)) {
+            intent.removeExtra("request_sms_permission")
+            NativeBridge.requestSmsPermissionsFromIntent(this)
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        NativeBridge.attachActivity(this)
+        NativeBridge.setActivityForeground(this, true)
         if (AppPowerState.isEnabled(this)) {
             val svcIntent = Intent(this, KeepAliveService::class.java).apply {
                 action = KeepAliveService.ACTION_START
@@ -215,6 +236,11 @@ class MainActivity : FlutterFragmentActivity() {
             } catch (_: Exception) {
             }
         }
+    }
+
+    override fun onPause() {
+        NativeBridge.setActivityForeground(this, false)
+        super.onPause()
     }
 
     fun handlePresentationMode(

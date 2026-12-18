@@ -31,7 +31,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from app_paths import get_data_dir, get_engine_dir, get_programdata_dir, is_frozen
-from bt_audio import BluetoothAudioBridge, CallAudioBridge, get_pc_bluetooth_info
+from bt_audio import BluetoothAudioBridge, get_pc_bluetooth_info
+from call_audio import CallAudioBridge
 from config import SettingsManager
 from controls import (
     click_mouse,
@@ -266,6 +267,21 @@ class AllConnectServer:
         self.phone_contacts: list[dict] = []
         self.phone_call_log: list[dict] = []
         self.active_call: dict = self._default_active_call()
+        self._bt_reconnect_backoff: float = 20.0
+        self.phone_media_state: dict = {
+            "has_session": False,
+            "is_playing": False,
+            "title": "",
+            "artist": "",
+            "app_name": "",
+            "media_volume": 50,
+            "ring_volume": 70,
+            "alarm_volume": 70,
+            "muted": False,
+            "ringer_mode": "normal",
+            "notification_access": False,
+            "dnd_access": False,
+        }
 
     def _load_bt_paired_state(self) -> None:
         if not self.security.paired_devices:
@@ -295,19 +311,55 @@ class AllConnectServer:
         except Exception:
             pass
 
+    def _combined_phone_bt_label(self) -> str:
+        p = str(self.phone_state.get("phone_name", "") or "").strip()
+        bt = str(self.phone_state.get("phone_bt_name", "") or "").strip()
+        if p and bt and bt.lower() not in p.lower():
+            return f"{p} {bt}".strip()
+        return p or bt
+
+    def _update_phone_media_state(self, raw: dict) -> None:
+        if not isinstance(raw, dict):
+            return
+        for key in (
+            "has_session",
+            "is_playing",
+            "notification_access",
+            "dnd_access",
+            "muted",
+        ):
+            if key in raw and raw[key] is not None:
+                self.phone_media_state[key] = bool(raw[key])
+        for key in ("title", "artist", "app_name", "ringer_mode"):
+            if key in raw and raw[key] is not None:
+                self.phone_media_state[key] = str(raw[key])
+        for key in ("media_volume", "ring_volume", "alarm_volume"):
+            if key in raw and raw[key] is not None:
+                try:
+                    self.phone_media_state[key] = max(0, min(100, int(raw[key])))
+                except Exception:
+                    pass
+        if "muted" in self.phone_media_state:
+            self.phone_state["is_muted"] = bool(self.phone_media_state["muted"])
+
     async def _bt_auto_reconnect_loop(self) -> None:
         while True:
             try:
-                await asyncio.sleep(20.0)
-                if not self.security.paired_devices:
+                await asyncio.sleep(self._bt_reconnect_backoff)
+                if not self.security.paired_devices or not self.connected_clients:
                     continue
                 if self.active_call.get("state") in ("ringing", "active"):
                     continue
                 if self.bt_audio.is_active:
                     continue
-                if self.phone_state.get("bt_call_audio_ready"):
+                if self.phone_state.get("bt_call_audio_ready") or self.phone_state.get("bt_pc_in_range"):
+                    self._bt_reconnect_backoff = 30.0
                     continue
-                await self.bt_audio.try_reconnect_profile()
+                ok = await self.bt_audio.try_reconnect_profile()
+                if ok:
+                    self._bt_reconnect_backoff = 30.0
+                else:
+                    self._bt_reconnect_backoff = min(300.0, max(30.0, self._bt_reconnect_backoff * 1.8))
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -1588,7 +1640,9 @@ class AllConnectServer:
                 state_copy["universal_input_active"] = self.universal_input.is_active
                 state_copy["vcam_active"] = bool(self.phone_state.get("vcam_active", False))
                 call_copy = dict(self.active_call)
-                if call_copy.get("state") == "active" and call_copy.get("audio_on_pc"):
+                call_copy["bt_hfp_available"] = self.call_audio.hfp_available
+                call_copy["audio_error"] = self.call_audio.last_error or ""
+                if call_copy.get("audio_on_pc") and call_copy.get("state") in ("ringing", "active"):
                     if self.call_audio.output_device:
                         call_copy["output_device"] = self.call_audio.output_device
                     if self.call_audio.input_device:
@@ -1625,6 +1679,7 @@ class AllConnectServer:
                     "toggles": asdict(self.settings.toggles),
                     "phone_state": state_copy,
                     "active_call": call_copy,
+                    "phone_media_state": dict(self.phone_media_state),
                     "vcam_status": self.vcam.status(),
                     "vlc_cinema": self.vlc_cinema.status_summary(),
                     "unlock_status": unlock_summary,
@@ -1660,7 +1715,7 @@ class AllConnectServer:
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "answer_on_pc"}
                     )
-                    phone_name = str(self.phone_state.get("phone_name", ""))
+                    phone_name = self._combined_phone_bt_label()
                     ok_bridge, msg_bridge = await asyncio.to_thread(
                         self.call_audio.start, phone_name
                     )
@@ -1706,7 +1761,7 @@ class AllConnectServer:
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "switch_to_pc"}
                     )
-                    phone_name = str(self.phone_state.get("phone_name", ""))
+                    phone_name = self._combined_phone_bt_label()
                     ok_bridge, msg_bridge = await asyncio.to_thread(
                         self.call_audio.start, phone_name
                     )
@@ -1784,6 +1839,16 @@ class AllConnectServer:
                         self.phone_state["is_muted"] = bool(req.get("muted", False))
                     elif cmd == "ring_phone":
                         self.phone_state["is_ringing"] = bool(req.get("ring", False))
+                    elif cmd == "place_call":
+                        self.phone_state["call_audio_on_pc"] = True
+                        self.active_call["audio_on_pc"] = True
+                        phone_name = self._combined_phone_bt_label()
+                        if not self.phone_state.get("bt_call_audio_ready"):
+                            asyncio.create_task(
+                                self.bt_audio.try_reconnect_profile(preferred_name=phone_name, force=True)
+                            )
+                        if not self.call_audio.is_active:
+                            asyncio.create_task(asyncio.to_thread(self.call_audio.start, phone_name))
 
                     forward_payload = {"action": "phone_control", "command": cmd}
                     for k in ("enabled", "muted", "ring", "number"):
@@ -1797,6 +1862,82 @@ class AllConnectServer:
                         if sent
                         else "Failed to reach phone",
                     }
+            elif action == "get_call_audio_devices":
+                phone_name = self._combined_phone_bt_label()
+                resp = await asyncio.to_thread(self.call_audio.list_target_devices, phone_name)
+            elif action == "set_call_audio_device":
+                out_name = str(req.get("output_name", "auto") or "auto")
+                in_name = str(req.get("input_name", "") or "")
+                self.call_audio.set_preferred_devices(output_name=out_name, input_name=in_name)
+                if self.active_call.get("state") == "active":
+                    if not self.call_audio.is_active:
+                        phone_name = self._combined_phone_bt_label()
+                        await asyncio.to_thread(self.call_audio.start, phone_name)
+                    await asyncio.sleep(0.35)
+                resp = {
+                    "ok": True,
+                    "output_device": self.call_audio.output_device or "Laptop Speakers",
+                    "input_device": self.call_audio.input_device or "Laptop Mic",
+                    "message": "Call audio routing updated",
+                }
+            elif action == "get_phone_media_state":
+                if not self._is_feature_enabled("media_volume_control"):
+                    resp = {"ok": False, "message": "Media & Volume Control is OFF in Settings"}
+                elif not self.connected_clients:
+                    resp = {"ok": False, "message": "Phone is offline", "state": dict(self.phone_media_state)}
+                else:
+                    r = await self._request_from_phone(
+                        {"action": "media_request", "op": "get_state"},
+                        timeout=6.0,
+                    )
+                    if r.get("ok"):
+                        self._update_phone_media_state(r)
+                    resp = {"ok": bool(r.get("ok")), "state": dict(self.phone_media_state), "message": r.get("message", "")}
+            elif action == "phone_media_control":
+                if not self._is_feature_enabled("media_volume_control"):
+                    resp = {"ok": False, "message": "Media & Volume Control is OFF in Settings"}
+                else:
+                    cmd = str(req.get("command", "play_pause")).strip()
+                    r = await self._request_from_phone(
+                        {"action": "media_request", "op": "control", "command": cmd},
+                        timeout=6.0,
+                    )
+                    if r.get("ok"):
+                        self._update_phone_media_state(r)
+                    resp = r
+            elif action == "phone_volume_set":
+                if not self._is_feature_enabled("media_volume_control"):
+                    resp = {"ok": False, "message": "Media & Volume Control is OFF in Settings"}
+                elif bool(req.get("toggle_mute", False)):
+                    r = await self._request_from_phone(
+                        {"action": "media_request", "op": "toggle_mute"},
+                        timeout=6.0,
+                    )
+                    if r.get("ok"):
+                        self._update_phone_media_state(r)
+                    resp = r
+                else:
+                    stream = str(req.get("stream", "media")).strip()
+                    percent = int(req.get("percent", 50) or 0)
+                    r = await self._request_from_phone(
+                        {"action": "media_request", "op": "set_volume", "stream": stream, "percent": percent},
+                        timeout=6.0,
+                    )
+                    if r.get("ok"):
+                        self._update_phone_media_state(r)
+                    resp = r
+            elif action == "phone_ringer_mode":
+                if not self._is_feature_enabled("media_volume_control"):
+                    resp = {"ok": False, "message": "Media & Volume Control is OFF in Settings"}
+                else:
+                    mode = str(req.get("mode", "normal")).strip().lower()
+                    r = await self._request_from_phone(
+                        {"action": "media_request", "op": "set_ringer_mode", "mode": mode},
+                        timeout=6.0,
+                    )
+                    if r.get("ok"):
+                        self._update_phone_media_state(r)
+                    resp = r
             elif action == "set_toggle":
                 feature = str(req.get("feature", ""))
                 enabled = bool(req.get("enabled", False))
@@ -1889,9 +2030,13 @@ class AllConnectServer:
                 }
                 try:
                     self.bt_audio.set_paired_phone_bt(mac="", name="")
-                    self.bt_audio.stop_call_audio_bridge()
+                    self.call_audio.stop()
                 except Exception:
                     pass
+                self.phone_media_state["has_session"] = False
+                self.phone_media_state["is_playing"] = False
+                self.phone_media_state["title"] = ""
+                self.phone_media_state["artist"] = ""
                 for p in (
                     BASE_DIR / "unlock_enrollment_staging.json",
                     Path(r"C:\ProgramData\AllConnect\unlock\unlock_devices.json"),
@@ -2286,8 +2431,9 @@ class AllConnectServer:
                             "action": "sms_request",
                             "op": "threads",
                             "query": str(req.get("query", "")),
+                            "refresh": bool(req.get("refresh", False)),
                         },
-                        timeout=12.0,
+                        timeout=14.0,
                     )
             elif action == "get_sms_messages":
                 if not self._is_feature_enabled("sms_sync"):
@@ -2300,7 +2446,7 @@ class AllConnectServer:
                             "thread_id": str(req.get("thread_id", "")),
                             "address": str(req.get("address", "")),
                         },
-                        timeout=12.0,
+                        timeout=14.0,
                     )
             elif action == "send_sms":
                 if not self._is_feature_enabled("sms_sync"):
@@ -2314,7 +2460,7 @@ class AllConnectServer:
                             "body": str(req.get("body", "")),
                             "thread_id": str(req.get("thread_id", "")),
                         },
-                        timeout=12.0,
+                        timeout=14.0,
                     )
             elif action == "get_phone_apps":
                 resp = await self._request_from_phone(
@@ -2483,7 +2629,10 @@ class AllConnectServer:
         self.last_seen[device_id] = int(time.time())
 
         if action == "heartbeat":
-            pc_locked = await asyncio.to_thread(is_windows_workstation_locked)
+            pc_locked, hb_ips = await asyncio.gather(
+                asyncio.to_thread(is_windows_workstation_locked),
+                asyncio.to_thread(get_all_local_ips),
+            )
             await self._send_encrypted(
                 websocket,
                 device_id,
@@ -2493,6 +2642,7 @@ class AllConnectServer:
                     "mode": conn_mode,
                     "pc_id": self.security.identity["device_id"],
                     "pc_name": self.security.identity["device_name"],
+                    "local_ips": hb_ips,
                     "laptop_battery": get_laptop_battery_info(),
                     "pc_locked": pc_locked,
                     "global_ws_url": self.global_tunnel.wss_url,
@@ -2539,8 +2689,8 @@ class AllConnectServer:
 
         if action == "screen_cast_status":
             active = bool(payload.get("active", False))
-            w = int(payload.get("w", self.screen_width) or 0)
-            h = int(payload.get("h", self.screen_height) or 0)
+            w = int(payload.get("w") or 0)
+            h = int(payload.get("h") or 0)
             msg = str(payload.get("message", "")).strip()
             self.screen_cast_active = active
             if w > 0 and h > 0:
@@ -2565,6 +2715,8 @@ class AllConnectServer:
             self.phone_state["bluetooth_connected"] = connected
             self.phone_state["bt_call_audio_ready"] = connected
             self.phone_state["bt_pc_in_range"] = connected
+            if not connected:
+                self._bt_reconnect_backoff = 20.0
             p_mac = str(payload.get("phone_bt_mac") or "").strip().upper()
             p_name = str(payload.get("phone_bt_name") or "").strip()
             if p_mac:
@@ -2719,7 +2871,7 @@ class AllConnectServer:
 
                 self.phone_state["call_audio_on_pc"] = audio_on_pc
                 if audio_on_pc:
-                    phone_name = str(self.phone_state.get("phone_name", ""))
+                    phone_name = self._combined_phone_bt_label()
                     if not self.call_audio.is_active:
                         await asyncio.to_thread(self.call_audio.start, phone_name)
                     out_dev = self.call_audio.output_device or "Laptop Speakers"
@@ -3041,7 +3193,13 @@ class AllConnectServer:
             )
             return
 
-        if action in ("phone_fs_response", "sms_response", "apps_response"):
+        if action == "phone_media_state":
+            self._update_phone_media_state(payload)
+            return
+
+        if action in ("phone_fs_response", "sms_response", "apps_response", "media_response"):
+            if action == "media_response" and payload.get("ok"):
+                self._update_phone_media_state(payload)
             req_id = str(payload.get("req_id", ""))
             fut = self._pending_phone_requests.get(req_id)
             if fut is not None and not fut.done():
@@ -4307,6 +4465,79 @@ class AllConnectServer:
             self._vcam_phone_streaming = False
             self.phone_state["vcam_active"] = False
 
+    async def _handle_binary_phone_screen_ws(
+        self, websocket: websockets.ServerConnection, req_path: str
+    ) -> None:
+        ok, _ = await self._authenticate_ws_stream(websocket, req_path)
+        if not ok:
+            await websocket.close(code=4001, reason="Unauthorized stream")
+            return
+        if not self._is_feature_enabled("remote_phone_on_pc"):
+            await websocket.close(code=4003, reason="Feature disabled")
+            return
+
+        parsed_sc = urllib.parse.urlsplit(req_path)
+        sc_query = urllib.parse.parse_qs(parsed_sc.query)
+        try:
+            cur_w = int((sc_query.get("w") or ["0"])[0] or 0)
+            cur_h = int((sc_query.get("h") or ["0"])[0] or 0)
+        except Exception:
+            cur_w, cur_h = 0, 0
+
+        try:
+            async for msg in websocket:
+                if isinstance(msg, str):
+                    try:
+                        meta = json.loads(msg)
+                        if isinstance(meta, dict):
+                            nw = int(meta.get("w", cur_w) or 0)
+                            nh = int(meta.get("h", cur_h) or 0)
+                            if nw > 0 and nh > 0:
+                                cur_w, cur_h = nw, nh
+                    except Exception:
+                        pass
+                elif isinstance(msg, bytes):
+                    if not msg:
+                        continue
+                    was_active = self.screen_cast_active
+                    dims_changed = (cur_w > 0 and cur_h > 0) and (
+                        cur_w != self.screen_width or cur_h != self.screen_height
+                    )
+                    self.screen_cast_active = True
+                    if cur_w > 0 and cur_h > 0:
+                        self.screen_width = cur_w
+                        self.screen_height = cur_h
+                    self.phone_state["screen_cast_active"] = True
+                    if not was_active or dims_changed:
+                        await self._broadcast_screen_data(
+                            json.dumps(
+                                {
+                                    "type": "screen_state",
+                                    "active": True,
+                                    "w": self.screen_width,
+                                    "h": self.screen_height,
+                                }
+                            )
+                        )
+                    if self.screen_viewers:
+                        await self._broadcast_screen_data(msg)
+                    try:
+                        await websocket.send("a")
+                    except Exception:
+                        pass
+        except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
+            pass
+        finally:
+            if self.screen_cast_active:
+                self.screen_cast_active = False
+                self.phone_state["screen_cast_active"] = False
+                try:
+                    await self._broadcast_screen_data(
+                        json.dumps({"type": "screen_state", "active": False})
+                    )
+                except Exception:
+                    pass
+
     async def _connection_handler(self, websocket: websockets.ServerConnection) -> None:
         if getattr(websocket, "_gw_mode", None) == "http":
             return
@@ -4325,6 +4556,9 @@ class AllConnectServer:
             return
         if req_path.startswith("/stream/webcam"):
             await self._handle_binary_webcam_ws(websocket, req_path)
+            return
+        if req_path.startswith("/stream/phone_screen"):
+            await self._handle_binary_phone_screen_ws(websocket, req_path)
             return
 
         is_global = self._is_global_connection(websocket)
@@ -4436,6 +4670,7 @@ class AllConnectServer:
                             "toggles": asdict(self.settings.toggles),
                             "transfer_port": self.transfer_port,
                             "transfer_key": transfer_key,
+                            "local_ips": get_all_local_ips(),
                             "global_ws_url": self.global_tunnel.wss_url,
                             "firebase_db_url": self.firebase_sync.db_url,
                         },
@@ -4521,11 +4756,13 @@ class AllConnectServer:
                         self._vcam_last_start_ts = 0.0
                         self.last_seen[phone_id] = now
                         self._cancel_proximity_lock(reset_samples=True)
-                        asyncio.create_task(
-                            self.bt_audio.try_reconnect_profile(
-                                str(self.phone_state.get("phone_name", ""))
+                        self._bt_reconnect_backoff = 20.0
+                        if not self.phone_state.get("bt_call_audio_ready"):
+                            asyncio.create_task(
+                                self.bt_audio.try_reconnect_profile(
+                                    str(self.phone_state.get("phone_name", ""))
+                                )
                             )
-                        )
                         transfer_key = self.transfer_keys.get_or_create_key_b64(phone_id)
                         pc_locked_now = await asyncio.to_thread(is_windows_workstation_locked)
                         print(f"[ONLINE via {mode_tag}] Trusted device {phone_id} reconnected!")
@@ -4545,6 +4782,7 @@ class AllConnectServer:
                                 "toggles": asdict(self.settings.toggles),
                                 "transfer_port": self.transfer_port,
                                 "transfer_key": transfer_key,
+                                "local_ips": get_all_local_ips(),
                                 "global_ws_url": self.global_tunnel.wss_url,
                                 "firebase_db_url": self.firebase_sync.db_url,
                             },
@@ -4603,6 +4841,8 @@ class AllConnectServer:
                     await asyncio.to_thread(self.call_audio.stop)
                     self.phone_state["call_audio_on_pc"] = False
                     self.active_call = self._default_active_call()
+                    self.phone_media_state["has_session"] = False
+                    self.phone_media_state["is_playing"] = False
                 if not self.connected_clients:
                     await asyncio.to_thread(self.vlc_cinema.detach_phone)
                 if conn_mode == "local" and not any(
@@ -4833,6 +5073,7 @@ class AllConnectServer:
                 self.host,
                 self.port,
                 max_size=4 * 1024 * 1024,
+                compression=None,
                 ping_interval=15,
                 ping_timeout=15,
                 open_timeout=None,
@@ -4924,7 +5165,10 @@ async def run_self_test() -> None:
     )
 
     async with websockets.serve(
-        server._connection_handler, "127.0.0.1", test_port
+        server._connection_handler,
+        "127.0.0.1",
+        test_port,
+        compression=None,
     ):
         uri = f"ws://127.0.0.1:{test_port}"
 

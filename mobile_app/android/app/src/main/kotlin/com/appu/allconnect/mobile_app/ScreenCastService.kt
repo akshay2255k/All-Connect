@@ -47,6 +47,9 @@ class ScreenCastService : Service() {
         var isCasting: Boolean = false
 
         @Volatile
+        var onFrameBytes: ((ByteArray, Int, Int) -> Unit)? = null
+
+        @Volatile
         var onFrameCaptured: ((String, Int, Int) -> Unit)? = null
 
         @Volatile
@@ -135,7 +138,7 @@ class ScreenCastService : Service() {
             val densityDpi: Int
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bounds = wm.currentWindowMetrics.bounds
+                val bounds = wm.maximumWindowMetrics.bounds
                 realW = bounds.width()
                 realH = bounds.height()
                 densityDpi = resources.configuration.densityDpi
@@ -234,14 +237,24 @@ class ScreenCastService : Service() {
             finalBmp.compress(Bitmap.CompressFormat.JPEG, qual, baos)
             finalBmp.recycle()
 
-            val jpgB64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            val jpgBytes = baos.toByteArray()
             lastFrameMs = System.currentTimeMillis()
             val w = capWidth
             val h = capHeight
 
-            mainHandler.post {
-                if (isCasting) {
-                    onFrameCaptured?.invoke(jpgB64, w, h)
+            val bytesCb = onFrameBytes
+            if (bytesCb != null) {
+                mainHandler.post {
+                    if (isCasting) {
+                        bytesCb.invoke(jpgBytes, w, h)
+                    }
+                }
+            } else {
+                val jpgB64 = Base64.encodeToString(jpgBytes, Base64.NO_WRAP)
+                mainHandler.post {
+                    if (isCasting) {
+                        onFrameCaptured?.invoke(jpgB64, w, h)
+                    }
                 }
             }
         } catch (_: Exception) {

@@ -341,10 +341,18 @@ object PhoneCallMonitor {
             PhoneCompanionController.setCallAudioRoute(appCtx, true)
             mainHandler.postDelayed({
                 val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
-                if (stillPc) {
+                if (stillPc && !PhoneCompanionController.getTelemetry(appCtx)["call_audio_on_pc"].toString().toBoolean()) {
                     PhoneCompanionController.setCallAudioRoute(appCtx, true)
+                    emitState()
                 }
-            }, 600L)
+            }, 900L)
+            mainHandler.postDelayed({
+                val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
+                if (stillPc && !PhoneCompanionController.getTelemetry(appCtx)["call_audio_on_pc"].toString().toBoolean()) {
+                    PhoneCompanionController.setCallAudioRoute(appCtx, true)
+                    emitState()
+                }
+            }, 2400L)
         } else if (clearRouteNow) {
             PhoneCompanionController.setCallAudioRoute(appCtx, false)
             PhoneCompanionController.setCallMute(appCtx, false)

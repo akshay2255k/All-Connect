@@ -23,6 +23,11 @@ object CameraRequestNotifier {
     const val CHANNEL_ID = "all_connect_camera_security_v1"
     const val NOTIF_ID_VCAM = 4410
     const val NOTIF_ID_SCAN = 4411
+    const val NOTIF_ID_SCREEN_CAST = 4412
+    const val NOTIF_ID_SMS_PERM = 4413
+
+    @Volatile
+    private var lastSmsPromptAtMs: Long = 0L
 
     const val ACTION_VCAM_ALLOW = "com.appu.allconnect.ACTION_VCAM_ALLOW"
     const val ACTION_VCAM_REJECT = "com.appu.allconnect.ACTION_VCAM_REJECT"
@@ -209,6 +214,97 @@ object CameraRequestNotifier {
             .build()
 
         nm.notify(NOTIF_ID_SCAN, notif)
+    }
+
+    fun showScreenCastApproval(context: Context, pcName: String) {
+        val appCtx = context.applicationContext
+        ensureChannel(appCtx)
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val cleanPc = pcName.ifBlank { "Windows PC" }
+        val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+            putExtra("request_screen_cast", true)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+        }
+        val tapPi = PendingIntent.getActivity(
+            appCtx,
+            44121,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val summary = "$cleanPc requested live Phone Screen mirroring. Tap to Allow."
+        val builder = NotificationCompat.Builder(appCtx, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("PC requested Phone Screen — Tap to Allow")
+            .setContentText(summary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setDefaults(Notification.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(tapPi)
+            .addAction(0, "Allow Screen Mirror", tapPi)
+
+        try {
+            builder.setFullScreenIntent(tapPi, true)
+        } catch (_: Exception) {
+        }
+
+        nm.notify(NOTIF_ID_SCREEN_CAST, builder.build())
+    }
+
+    fun cancelScreenCastApproval(context: Context) {
+        val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIF_ID_SCREEN_CAST)
+    }
+
+    fun showSmsPermissionPrompt(context: Context, pcName: String = "Windows PC") {
+        val now = System.currentTimeMillis()
+        if (now - lastSmsPromptAtMs < 45_000L) return
+        lastSmsPromptAtMs = now
+        val appCtx = context.applicationContext
+        ensureChannel(appCtx)
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+            putExtra("request_sms_permission", true)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+        }
+        val tapPi = PendingIntent.getActivity(
+            appCtx,
+            44131,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val cleanPc = pcName.ifBlank { "Windows PC" }
+        val summary = "$cleanPc tried to sync SMS messages. Tap to grant SMS permission."
+        val notif = NotificationCompat.Builder(appCtx, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("SMS Permission Required")
+            .setContentText(summary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(tapPi)
+            .addAction(0, "Grant SMS Access", tapPi)
+            .build()
+        nm.notify(NOTIF_ID_SMS_PERM, notif)
+    }
+
+    fun cancelSmsPermissionPrompt(context: Context) {
+        val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIF_ID_SMS_PERM)
     }
 
     fun cancelWebcamApproval(context: Context) {

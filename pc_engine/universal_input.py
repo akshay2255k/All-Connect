@@ -13,10 +13,15 @@ if sys.platform == "win32":
     WH_KEYBOARD_LL = 13
     WH_MOUSE_LL = 14
     WM_QUIT = 0x0012
+    WM_HOTKEY = 0x0312
     WM_KEYDOWN = 0x0100
     WM_KEYUP = 0x0101
     WM_SYSKEYDOWN = 0x0104
     WM_SYSKEYUP = 0x0105
+
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_NOREPEAT = 0x4000
 
     WM_MOUSEMOVE = 0x0200
     WM_LBUTTONDOWN = 0x0201
@@ -26,6 +31,7 @@ if sys.platform == "win32":
     VK_SHIFT = 0x10
     VK_CONTROL = 0x11
     VK_MENU = 0x12
+    VK_CAPITAL = 0x14
     VK_LSHIFT = 0xA0
     VK_RSHIFT = 0xA1
     VK_LCONTROL = 0xA2
@@ -102,6 +108,17 @@ if sys.platform == "win32":
     user32.CallNextHookEx.restype = LRESULT
     user32.GetKeyState.argtypes = [ctypes.c_int]
     user32.GetKeyState.restype = ctypes.c_short
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.RegisterHotKey.argtypes = [
+        wintypes.HWND,
+        ctypes.c_int,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
     user32.ToUnicode.argtypes = [
         wintypes.UINT,
         wintypes.UINT,
@@ -126,7 +143,7 @@ if sys.platform == "win32":
     user32.PostThreadMessageW.restype = wintypes.BOOL
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-    kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
 
 class UniversalInputManager:
@@ -169,7 +186,29 @@ class UniversalInputManager:
         self._active = enable
         self._anchor_x = None
         self._anchor_y = None
+        if enable and sys.platform == "win32":
+            self._ctrl_down = bool(
+                (user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+                or (user32.GetAsyncKeyState(VK_LCONTROL) & 0x8000)
+                or (user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000)
+            )
+            self._alt_down = bool(
+                (user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                or (user32.GetAsyncKeyState(VK_LMENU) & 0x8000)
+                or (user32.GetAsyncKeyState(VK_RMENU) & 0x8000)
+            )
+            self._shift_down = bool(
+                (user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                or (user32.GetAsyncKeyState(VK_LSHIFT) & 0x8000)
+                or (user32.GetAsyncKeyState(VK_RSHIFT) & 0x8000)
+            )
+        else:
+            self._ctrl_down = False
+            self._alt_down = False
+            self._shift_down = False
         self._push_event({"cmd": "mode_changed", "active": self._active})
+        if self._active:
+            self._push_event({"cmd": "universal_show_cursor"})
         return self._active
 
     def start(self) -> None:
@@ -208,8 +247,14 @@ class UniversalInputManager:
     def _vk_to_char(self, vk: int, scan: int) -> str:
         try:
             key_state = (ctypes.c_ubyte * 256)()
-            if self._shift_down or (user32.GetKeyState(VK_SHIFT) & 0x8000):
+            if (
+                self._shift_down
+                or (user32.GetKeyState(VK_SHIFT) & 0x8000)
+                or (user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+            ):
                 key_state[VK_SHIFT] = 0x80
+            if user32.GetKeyState(VK_CAPITAL) & 0x0001:
+                key_state[VK_CAPITAL] = 0x01
             buf = ctypes.create_unicode_buffer(8)
             res = user32.ToUnicode(vk, scan, key_state, buf, 8, 0)
             if res > 0:
@@ -219,6 +264,19 @@ class UniversalInputManager:
         except Exception:
             pass
         return ""
+
+    def _trigger_doc_scan_shortcut(self) -> None:
+        now = time.monotonic()
+        if now - self._last_toggle_ts > 0.35:
+            self._last_toggle_ts = now
+            self._push_event({"cmd": "shortcut_doc_scan"})
+
+    def _trigger_universal_toggle(self, force_off: bool = False) -> None:
+        now = time.monotonic()
+        if now - self._last_toggle_ts > 0.35:
+            self._last_toggle_ts = now
+            next_state = False if force_off else (not self._active)
+            self.set_active(next_state)
 
     def _hook_loop(self) -> None:
         self._thread_id = int(kernel32.GetCurrentThreadId())
@@ -249,23 +307,29 @@ class UniversalInputManager:
                 elif vk in (VK_SHIFT, VK_LSHIFT, VK_RSHIFT):
                     self._shift_down = is_down if not is_up else False
 
-                    # KEYUP Windows- (Ctrl/Alt stuck )
+                # Always pass modifier KEYUP to Windows so Ctrl/Alt/Shift never get stuck
                 if is_up and is_mod_key:
                     return user32.CallNextHookEx(self._kb_hook, nCode, wParam, lParam)
 
-                if is_down and self._ctrl_down and self._alt_down and vk == VK_C:
-                    now = time.monotonic()
-                    if now - self._last_toggle_ts > 0.35:
-                        self._last_toggle_ts = now
-                        self._push_event({"cmd": "shortcut_doc_scan"})
+                ctrl_held = (
+                    self._ctrl_down
+                    or bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+                    or bool(user32.GetAsyncKeyState(VK_LCONTROL) & 0x8000)
+                    or bool(user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000)
+                )
+                alt_held = (
+                    self._alt_down
+                    or bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    or bool(user32.GetAsyncKeyState(VK_LMENU) & 0x8000)
+                    or bool(user32.GetAsyncKeyState(VK_RMENU) & 0x8000)
+                )
+
+                if is_down and ctrl_held and alt_held and vk == VK_C:
+                    self._trigger_doc_scan_shortcut()
                     return 1
 
-                if is_down and self._ctrl_down and self._alt_down and vk in (VK_P, VK_ESCAPE):
-                    now = time.monotonic()
-                    if now - self._last_toggle_ts > 0.35:
-                        self._last_toggle_ts = now
-                        next_state = False if vk == VK_ESCAPE else (not self._active)
-                        self.set_active(next_state)
+                if is_down and ctrl_held and alt_held and vk in (VK_P, VK_ESCAPE):
+                    self._trigger_universal_toggle(force_off=(vk == VK_ESCAPE))
                     return 1
 
                 if self._active:
@@ -294,7 +358,7 @@ class UniversalInputManager:
                             self._push_event(
                                 {"cmd": "universal_key", "key": arrow_map[vk]}
                             )
-                        elif not self._ctrl_down and not self._alt_down:
+                        elif not ctrl_held and not alt_held:
                             ch = self._vk_to_char(vk, int(info.scanCode))
                             if ch:
                                 self._push_event({"cmd": "universal_text", "text": ch})
@@ -340,13 +404,41 @@ class UniversalInputManager:
         self._mouse_proc = HOOKPROC(mouse_callback)
         h_mod = kernel32.GetModuleHandleW(None)
         self._kb_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, h_mod, 0)
+        if not self._kb_hook:
+            self._kb_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, 0, 0)
+        if not self._kb_hook:
+            print(f"[UNIVERSAL INPUT] Warning: keyboard hook failed (err={ctypes.get_last_error()})")
         self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc, h_mod, 0)
+        if not self._mouse_hook:
+            self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc, 0, 0)
+        if not self._mouse_hook:
+            print(f"[UNIVERSAL INPUT] Warning: mouse hook failed (err={ctypes.get_last_error()})")
+
+        # Register Win32 global hotkeys as resilient fallback if low-level hook is missed
+        hk_p = bool(user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_P))
+        hk_c = bool(user32.RegisterHotKey(None, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_C))
+        hk_esc = bool(user32.RegisterHotKey(None, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_ESCAPE))
 
         msg = MSG()
         while self._running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                hk_id = int(msg.wParam)
+                if hk_id == 1:
+                    self._trigger_universal_toggle(force_off=False)
+                elif hk_id == 2:
+                    self._trigger_doc_scan_shortcut()
+                elif hk_id == 3:
+                    self._trigger_universal_toggle(force_off=True)
+                continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
+        for hk_id, ok_reg in ((1, hk_p), (2, hk_c), (3, hk_esc)):
+            if ok_reg:
+                try:
+                    user32.UnregisterHotKey(None, hk_id)
+                except Exception:
+                    pass
         if self._kb_hook:
             user32.UnhookWindowsHookEx(self._kb_hook)
             self._kb_hook = None

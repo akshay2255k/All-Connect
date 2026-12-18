@@ -4,6 +4,19 @@ All notable changes to **All Connect** are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-18
+
+### Added
+- **Phone Media & Volume Control from Laptop:** Control active phone media playback (`Play/Pause`, `Previous`, `Next`, Now Playing metadata via `MediaSessionManager`), smooth `Media` and `Ring` volume sliders, Quick Media Mute, and `Normal` / `Vibrate` / `Silent` ringer modes directly from Windows over both Local Wi-Fi and Global Cloud, with live updates inside the Windows Media dialog (`ValueNotifier`).
+- **Live Active Call Audio Selector:** Added an interactive `Audio: <Active Device / BT Headset>` selector in the Windows Active Call Bar backed by dynamic CoreAudio default endpoint & Bluetooth headset routing.
+
+### Fixed
+- **Local Wi-Fi Detection & Disconnect/Reconnect Stability:** Deduplicated Android `NetworkCallback` transport/handle changes, raised LAN handshake probe timeouts (`1500ms`/`1200ms`) and dead-socket heartbeat thresholds (`25s`), verified `profile=any` Windows Firewall rules for Public Wi-Fi networks, and synced dynamic `local_ips` across `welcome`, `auth_ok`, and `heartbeat_ack` for fast Cloud-to-LAN recovery.
+- **Global Cloud Speed & Phone-to-PC Mirroring:** Disabled redundant WebSocket compression on both PC and phone, added binary `/stream/phone_screen` JPEG streaming with 2-frame `"a"` ack backpressure, coalesced touchpad/scroll/laser inputs at ~45Hz, preserved stream dimensions on Accessibility hints, and ensured clean stream reset on disconnect.
+- **Messages (SMS Inbox) & Permissions:** Raised Windows SMS IPC timeouts (`16s`), batched contact name resolution, fixed null cursor/column handling and OEM privacy detection (`permission_missing`), capped threads/messages safely (`60` threads / `300` messages), added a phone notification permission prompt, and auto-refreshed active conversations after send.
+- **Permanent Bluetooth & Call Audio Reliability:** Eliminated background A2DP/RFCOMM polling churn with exponential backoff, routed laptop-placed calls (`place_call`) to PC audio by default with VoLTE retries (`900ms`/`2400ms`), prevented PortAudio `_terminate`/`_initialize` mid-call crashes, filtered Bluetooth headsets out of phone HFP fallback, and explicitly bundled `call_audio` in `AllConnectEngine.spec`.
+- **Touch/Nav, Background App Launcher & Universal Input:** Added tap-to-allow Screen Cast notification prompt for background consent, UI-thread Accessibility virtual cursor overlays, Android 14/15 `MODE_BACKGROUND_ACTIVITY_START_ALLOWED` PendingIntent launch support with overlay contexts, and 64-bit `GetModuleHandleW` + synced Ctrl/Alt modifier tracking for `Ctrl+Alt+P` / `Ctrl+Alt+Esc`.
+
 ## [1.1.1] - 2026-12-18
 
 ### Fixed

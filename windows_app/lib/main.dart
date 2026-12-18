@@ -266,6 +266,26 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   int _callStartedTs = 0;
   bool _callActionBusy = false;
   Timer? _callDurationTimer;
+  List<JsonMap> _callAudioOutputOptions = const [];
+  String _selectedCallAudioOut = 'auto';
+
+  // Phone Media & Volume Control State
+  bool _mediaVolumeToggleEnabled = true;
+  bool _phoneMediaHasSession = false;
+  bool _phoneMediaPlaying = false;
+  String _phoneMediaTitle = '';
+  String _phoneMediaArtist = '';
+  String _phoneMediaApp = '';
+  bool _phoneMediaNotifAccess = false;
+  double _mediaVolumePct = 50;
+  double _ringVolumePct = 70;
+  String _ringerMode = 'normal';
+  bool _draggingMediaSlider = false;
+  bool _draggingRingSlider = false;
+  bool _mediaBusy = false;
+  Timer? _volumeDebounce;
+  final ValueNotifier<int> _mediaUiTick = ValueNotifier<int>(0);
+
   final WindowsUpdateService _updateService = WindowsUpdateService();
 
   // Wireless Phone Storage Explorer State
@@ -359,6 +379,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     _callsPollTimer?.cancel();
     _clockTimer?.cancel();
     _callDurationTimer?.cancel();
+    _volumeDebounce?.cancel();
+    _mediaUiTick.dispose();
     _updateService.dispose();
     _closeScreenViewerSocket();
     for (final c in _replyControllers.values) {
@@ -795,6 +817,28 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
           if (toggles['remote_pc_unlock'] is bool) {
             _remoteUnlockToggleEnabled = toggles['remote_pc_unlock'] as bool;
           }
+          if (toggles['media_volume_control'] is bool) {
+            _mediaVolumeToggleEnabled = toggles['media_volume_control'] as bool;
+          }
+        }
+        final mediaMap = status['phone_media_state'];
+        if (mediaMap is Map) {
+          _phoneMediaHasSession = mediaMap['has_session'] == true;
+          _phoneMediaPlaying = mediaMap['is_playing'] == true;
+          _phoneMediaTitle = (mediaMap['title'] ?? '').toString();
+          _phoneMediaArtist = (mediaMap['artist'] ?? '').toString();
+          _phoneMediaApp = (mediaMap['app_name'] ?? '').toString();
+          _phoneMediaNotifAccess = mediaMap['notification_access'] == true;
+          _ringerMode = (mediaMap['ringer_mode'] ?? _ringerMode).toString();
+          if (!_draggingMediaSlider && mediaMap['media_volume'] is num) {
+            _mediaVolumePct =
+                (mediaMap['media_volume'] as num).toDouble().clamp(0, 100);
+          }
+          if (!_draggingRingSlider && mediaMap['ring_volume'] is num) {
+            _ringVolumePct =
+                (mediaMap['ring_volume'] as num).toDouble().clamp(0, 100);
+          }
+          _mediaUiTick.value++;
         }
         final unlockStatus = status['unlock_status'];
         if (unlockStatus is Map) {
@@ -1087,14 +1131,15 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     if (resp is Map && resp['ok'] == true) {
       setState(() {
         _inCall = true;
+        _callAudioOnPc = true;
         _activeCallNumber = number;
         _activeCallName = displayName.trim();
       });
       final label = displayName.isNotEmpty ? displayName : number;
       _showBanner(
         _btCallAudioReady
-            ? 'Calling $label via Laptop Bluetooth Hands-Free...'
-            : 'Calling $label on phone...',
+            ? 'Calling $label (Audio: ${_callOutputDevice.isNotEmpty ? _callOutputDevice : "Laptop / BT Headset"})'
+            : 'Calling $label (routing audio to Laptop)...',
       );
     } else {
       final msg = (resp is Map ? resp['message'] : null) ?? 'Call failed';
@@ -1170,6 +1215,235 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         setState(() => _callActionBusy = false);
       }
     }
+  }
+
+  Future<void> _refreshCallAudioDevices() async {
+    final resp = await _sendIpc(
+      {'action': 'get_call_audio_devices'},
+      timeout: const Duration(seconds: 4),
+    );
+    if (!mounted || resp is! Map || resp['ok'] != true) return;
+    final raw = (resp['outputs'] as List?) ?? const [];
+    setState(() {
+      _callAudioOutputOptions = raw
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      _selectedCallAudioOut =
+          (resp['selected_output'] ?? 'auto').toString();
+      final outLbl = (resp['active_output_label'] ?? '').toString();
+      if (outLbl.isNotEmpty) {
+        _callOutputDevice = outLbl;
+      }
+    });
+  }
+
+  Future<void> _selectCallAudioDevice(String choice) async {
+    if (choice == '__phone__') {
+      await _sendCallAction('transfer_to_phone');
+      return;
+    }
+    if (!_callAudioOnPc) {
+      await _sendCallAction('switch_to_pc');
+    }
+    final resp = await _sendIpc(
+      {
+        'action': 'set_call_audio_device',
+        'output_name': choice,
+        'input_name': choice == 'auto' ? 'auto' : '',
+      },
+      timeout: const Duration(seconds: 5),
+    );
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      setState(() {
+        _selectedCallAudioOut = choice;
+        final outDev = (resp['output_device'] ?? '').toString();
+        if (outDev.isNotEmpty) _callOutputDevice = outDev;
+        final inDev = (resp['input_device'] ?? '').toString();
+        if (inDev.isNotEmpty) _callInputDevice = inDev;
+      });
+      _showBanner('Audio routed to ${_callOutputDevice.isNotEmpty ? _callOutputDevice : choice}');
+    }
+  }
+
+  void _applyPhoneMediaResponse(dynamic resp) {
+    if (!mounted || resp is! Map) return;
+    final stateMap = resp['state'] is Map ? resp['state'] as Map : resp;
+    setState(() {
+      if (stateMap.containsKey('has_session')) {
+        _phoneMediaHasSession = stateMap['has_session'] == true;
+      }
+      if (stateMap.containsKey('is_playing')) {
+        _phoneMediaPlaying = stateMap['is_playing'] == true;
+      }
+      if (stateMap['title'] != null) {
+        _phoneMediaTitle = stateMap['title'].toString();
+      }
+      if (stateMap['artist'] != null) {
+        _phoneMediaArtist = stateMap['artist'].toString();
+      }
+      if (stateMap['app_name'] != null) {
+        _phoneMediaApp = stateMap['app_name'].toString();
+      }
+      if (stateMap.containsKey('notification_access')) {
+        _phoneMediaNotifAccess = stateMap['notification_access'] == true;
+      }
+      if (stateMap['ringer_mode'] != null) {
+        _ringerMode = stateMap['ringer_mode'].toString();
+      }
+      if (!_draggingMediaSlider && stateMap['media_volume'] is num) {
+        _mediaVolumePct =
+            (stateMap['media_volume'] as num).toDouble().clamp(0, 100);
+      }
+      if (!_draggingRingSlider && stateMap['ring_volume'] is num) {
+        _ringVolumePct =
+            (stateMap['ring_volume'] as num).toDouble().clamp(0, 100);
+      }
+      _mediaUiTick.value++;
+    });
+  }
+
+  Future<void> _sendPhoneMediaControl(String command) async {
+    if (!_phoneConnected || _mediaBusy) return;
+    setState(() => _mediaBusy = true);
+    try {
+      final resp = await _sendIpc(
+        {'action': 'phone_media_control', 'command': command},
+        timeout: const Duration(seconds: 7),
+      );
+      if (!mounted) return;
+      if (resp is Map && resp['ok'] == true) {
+        _applyPhoneMediaResponse(resp);
+      } else {
+        final msg = (resp is Map ? resp['message']?.toString() : null) ??
+            'Media control failed';
+        _showBanner(msg);
+      }
+    } finally {
+      if (mounted) setState(() => _mediaBusy = false);
+    }
+  }
+
+  void _setPhoneVolume(String stream, int pct, {bool immediate = false}) {
+    if (!_phoneConnected) return;
+    _volumeDebounce?.cancel();
+    Future<void> run() async {
+      final resp = await _sendIpc(
+        {'action': 'phone_volume_set', 'stream': stream, 'percent': pct},
+        timeout: const Duration(seconds: 7),
+      );
+      if (!mounted) return;
+      if (resp is Map && resp['ok'] == true) {
+        _applyPhoneMediaResponse(resp);
+      } else {
+        final msg = (resp is Map ? resp['message']?.toString() : null) ?? '';
+        if (msg.isNotEmpty) _showBanner(msg);
+      }
+    }
+    if (immediate) {
+      unawaited(run());
+    } else {
+      _volumeDebounce = Timer(const Duration(milliseconds: 90), () {
+        unawaited(run());
+      });
+    }
+  }
+
+  Future<void> _togglePhoneMuteMedia() async {
+    if (!_phoneConnected) return;
+    final resp = await _sendIpc(
+      {'action': 'phone_volume_set', 'toggle_mute': true},
+      timeout: const Duration(seconds: 7),
+    );
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      _applyPhoneMediaResponse(resp);
+    } else {
+      final msg = (resp is Map ? resp['message']?.toString() : null) ??
+          'Mute toggle failed';
+      _showBanner(msg);
+    }
+  }
+
+  Future<void> _setPhoneRingerMode(String mode) async {
+    if (!_phoneConnected) return;
+    final prev = _ringerMode;
+    setState(() => _ringerMode = mode);
+    final resp = await _sendIpc(
+      {'action': 'phone_ringer_mode', 'mode': mode},
+      timeout: const Duration(seconds: 7),
+    );
+    if (!mounted) return;
+    if (resp is Map && resp['ok'] == true) {
+      _applyPhoneMediaResponse(resp);
+    } else {
+      setState(() => _ringerMode = prev);
+      final msg = (resp is Map ? resp['message']?.toString() : null) ??
+          'Could not switch ringer mode';
+      _showBanner(msg);
+    }
+  }
+
+  Future<void> _showMediaVolumeDialog() async {
+    unawaited(
+      _sendIpc(
+        {'action': 'get_phone_media_state'},
+        timeout: const Duration(seconds: 6),
+      ).then(_applyPhoneMediaResponse),
+    );
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        final isDark = Theme.of(ctx).brightness == Brightness.dark;
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          child: SizedBox(
+            width: 460,
+            child: StatefulBuilder(
+              builder: (_, setDlgState) => GlassContainer(
+                theme: widget.themeController.theme,
+                strong: true,
+                borderRadius: 20,
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          'Phone Media & Volume',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        const Spacer(),
+                        IconButton(
+                          icon: const Icon(Icons.close_rounded, size: 18),
+                          onPressed: () => Navigator.of(ctx).pop(),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ValueListenableBuilder<int>(
+                      valueListenable: _mediaUiTick,
+                      builder: (_, _, _) => _buildPhoneMediaVolumeCard(
+                        cs,
+                        isDark,
+                        onLocalChange: () => setDlgState(() {}),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   String _formatCallDuration() {
@@ -1748,14 +2022,87 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                       if (!isRinging) const SizedBox(width: 10),
                     ],
                     if (!isRinging)
-                      Tooltip(
-                        message: _callInputDevice.isNotEmpty
-                            ? 'Output: $routeBadgeLabel\nMic: $_callInputDevice'
-                            : routeBadgeLabel,
+                      PopupMenuButton<String>(
+                        tooltip: _callInputDevice.isNotEmpty
+                            ? 'Output: $routeBadgeLabel\nMic: $_callInputDevice\nClick to switch device'
+                            : 'Select call audio device',
+                        onOpened: () => unawaited(_refreshCallAudioDevices()),
+                        onSelected: (val) => unawaited(_selectCallAudioDevice(val)),
+                        itemBuilder: (_) {
+                          final items = <PopupMenuEntry<String>>[
+                            PopupMenuItem<String>(
+                              value: 'auto',
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    _selectedCallAudioOut == 'auto' && _callAudioOnPc
+                                        ? Icons.check_circle_rounded
+                                        : Icons.headset_mic_rounded,
+                                    size: 16,
+                                    color: routeBadgeColor,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  const Expanded(
+                                    child: Text(
+                                      'Auto (Active BT Headset / Default)',
+                                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ];
+                          for (final opt in _callAudioOutputOptions) {
+                            final rawName = (opt['name'] ?? '').toString();
+                            final lbl = (opt['label'] ?? rawName).toString();
+                            final isBt = opt['is_bt'] == true;
+                            items.add(
+                              PopupMenuItem<String>(
+                                value: rawName,
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      isBt
+                                          ? Icons.bluetooth_audio_rounded
+                                          : Icons.volume_up_rounded,
+                                      size: 16,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        '$lbl ($rawName)',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }
+                          items.add(const PopupMenuDivider());
+                          items.add(
+                            const PopupMenuItem<String>(
+                              value: '__phone__',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.phone_android_rounded, size: 16),
+                                  SizedBox(width: 8),
+                                  Text(
+                                    'Phone Earpiece',
+                                    style: TextStyle(fontSize: 12.5),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                          return items;
+                        },
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
+                            horizontal: 9,
+                            vertical: 3,
                           ),
                           decoration: BoxDecoration(
                             color: routeBadgeColor.withValues(alpha: 0.14),
@@ -1770,12 +2117,18 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                               Icon(routeBadgeIcon, size: 12.5, color: routeBadgeColor),
                               const SizedBox(width: 5),
                               Text(
-                                routeBadgeLabel,
+                                'Audio: $routeBadgeLabel',
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w600,
                                   color: routeBadgeColor,
                                 ),
+                              ),
+                              const SizedBox(width: 3),
+                              Icon(
+                                Icons.arrow_drop_down_rounded,
+                                size: 14,
+                                color: routeBadgeColor,
                               ),
                             ],
                           ),
@@ -2416,6 +2769,15 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
           active: false,
           accent: const Color(0xFF10B981),
           onTap: _showDocScanChooser,
+        ),
+        chip(
+          icon: _phoneMediaPlaying
+              ? Icons.music_note_rounded
+              : Icons.tune_rounded,
+          label: 'Media',
+          active: _phoneMediaPlaying,
+          accent: glassTheme.primary,
+          onTap: _showMediaVolumeDialog,
         ),
         if (includeWebcam) ...[
           Container(
@@ -3471,6 +3833,360 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     return Icons.notifications_rounded;
   }
 
+  Widget _buildPhoneMediaVolumeCard(
+    ColorScheme cs,
+    bool isDark, {
+    VoidCallback? onLocalChange,
+  }) {
+    final glassTheme = widget.themeController.theme;
+    final enabled = _phoneConnected && _mediaVolumeToggleEnabled;
+    final hasTrack = _phoneMediaTitle.trim().isNotEmpty;
+    final trackTitle = hasTrack
+        ? _phoneMediaTitle
+        : (_phoneMediaPlaying ? 'Playing on Phone' : 'No active media');
+    final trackSub = hasTrack
+        ? [
+            if (_phoneMediaArtist.isNotEmpty) _phoneMediaArtist,
+            if (_phoneMediaApp.isNotEmpty) _phoneMediaApp,
+          ].join(' • ')
+        : (_phoneMediaHasSession && _phoneMediaApp.isNotEmpty
+            ? _phoneMediaApp
+            : (_phoneConnected
+                ? (_phoneMediaNotifAccess
+                    ? 'Start Spotify, YouTube, or music on phone'
+                    : 'Enable Notification Access on phone for track metadata')
+                : 'Connect phone to control media & volume'));
+    final monoFill = isDark
+        ? Colors.white.withValues(alpha: 0.045)
+        : Colors.black.withValues(alpha: 0.035);
+    final monoBorder = glassTheme.glassBorder;
+
+    Widget ringerPill(String mode, String label, IconData icon) {
+      final selected = _ringerMode == mode;
+      return InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: enabled
+            ? () {
+                onLocalChange?.call();
+                unawaited(_setPhoneRingerMode(mode));
+              }
+            : null,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          decoration: BoxDecoration(
+            color: selected
+                ? cs.onSurface.withValues(alpha: isDark ? 0.16 : 0.12)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected
+                  ? cs.onSurface.withValues(alpha: 0.45)
+                  : monoBorder,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 13,
+                color: selected ? cs.onSurface : cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected ? cs.onSurface : cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: monoFill,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: monoBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: cs.onSurface.withValues(alpha: isDark ? 0.10 : 0.08),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: monoBorder),
+                ),
+                child: Icon(
+                  _phoneMediaPlaying
+                      ? Icons.equalizer_rounded
+                      : Icons.music_note_rounded,
+                  size: 17,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      trackTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    Text(
+                      trackSub,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: 'Previous Track',
+                onPressed: enabled
+                    ? () => unawaited(_sendPhoneMediaControl('previous'))
+                    : null,
+                icon: const Icon(Icons.skip_previous_rounded, size: 20),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor:
+                      cs.onSurface.withValues(alpha: isDark ? 0.16 : 0.88),
+                  foregroundColor: isDark ? Colors.white : Colors.white,
+                  minimumSize: const Size(38, 34),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: enabled
+                    ? () => unawaited(_sendPhoneMediaControl('play_pause'))
+                    : null,
+                child: Icon(
+                  _phoneMediaPlaying
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded,
+                  size: 19,
+                ),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: 'Next Track',
+                onPressed: enabled
+                    ? () => unawaited(_sendPhoneMediaControl('next'))
+                    : null,
+                icon: const Icon(Icons.skip_next_rounded, size: 20),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Icon(Icons.volume_up_rounded, size: 15, color: cs.onSurfaceVariant),
+              const SizedBox(width: 6),
+              SizedBox(
+                width: 42,
+                child: Text(
+                  'Media',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              Expanded(
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 3,
+                    thumbShape:
+                        const RoundSliderThumbShape(enabledThumbRadius: 6),
+                    overlayShape:
+                        const RoundSliderOverlayShape(overlayRadius: 12),
+                    activeTrackColor: cs.onSurface.withValues(alpha: 0.82),
+                    inactiveTrackColor: cs.onSurface.withValues(alpha: 0.16),
+                    thumbColor: cs.onSurface,
+                  ),
+                  child: Slider(
+                    value: _mediaVolumePct.clamp(0, 100),
+                    min: 0,
+                    max: 100,
+                    onChanged: enabled
+                        ? (v) {
+                            setState(() {
+                              _draggingMediaSlider = true;
+                              _mediaVolumePct = v;
+                            });
+                            onLocalChange?.call();
+                            _setPhoneVolume('media', v.round());
+                          }
+                        : null,
+                    onChangeEnd: enabled
+                        ? (v) {
+                            setState(() => _draggingMediaSlider = false);
+                            onLocalChange?.call();
+                            _setPhoneVolume('media', v.round(), immediate: true);
+                          }
+                        : null,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 34,
+                child: Text(
+                  '${_mediaVolumePct.round()}%',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Icon(Icons.notifications_rounded, size: 15, color: cs.onSurfaceVariant),
+              const SizedBox(width: 4),
+              SizedBox(
+                width: 34,
+                child: Text(
+                  'Ring',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              Expanded(
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 3,
+                    thumbShape:
+                        const RoundSliderThumbShape(enabledThumbRadius: 6),
+                    overlayShape:
+                        const RoundSliderOverlayShape(overlayRadius: 12),
+                    activeTrackColor: cs.onSurface.withValues(alpha: 0.72),
+                    inactiveTrackColor: cs.onSurface.withValues(alpha: 0.16),
+                    thumbColor: cs.onSurface,
+                  ),
+                  child: Slider(
+                    value: _ringVolumePct.clamp(0, 100),
+                    min: 0,
+                    max: 100,
+                    onChanged: enabled
+                        ? (v) {
+                            setState(() {
+                              _draggingRingSlider = true;
+                              _ringVolumePct = v;
+                            });
+                            onLocalChange?.call();
+                            _setPhoneVolume('ring', v.round());
+                          }
+                        : null,
+                    onChangeEnd: enabled
+                        ? (v) {
+                            setState(() => _draggingRingSlider = false);
+                            onLocalChange?.call();
+                            _setPhoneVolume('ring', v.round(), immediate: true);
+                          }
+                        : null,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 34,
+                child: Text(
+                  '${_ringVolumePct.round()}%',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: enabled
+                    ? () {
+                        onLocalChange?.call();
+                        unawaited(_togglePhoneMuteMedia());
+                      }
+                    : null,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: _mediaVolumePct == 0
+                        ? const Color(0xFFEF4444).withValues(alpha: 0.16)
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: monoBorder),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _mediaVolumePct == 0
+                            ? Icons.volume_off_rounded
+                            : Icons.volume_mute_rounded,
+                        size: 13,
+                        color: cs.onSurface,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        _mediaVolumePct == 0 ? 'Unmute' : 'Mute',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              ringerPill('normal', 'Normal', Icons.notifications_active_rounded),
+              ringerPill('vibrate', 'Vibrate', Icons.vibration_rounded),
+              ringerPill('silent', 'Silent', Icons.notifications_off_rounded),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildNotificationsWorkspace(ColorScheme cs, bool isDark) {
     final visible = _filteredNotifications();
     const filters = [
@@ -3519,7 +4235,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               ),
           ],
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
+        _buildPhoneMediaVolumeCard(cs, isDark),
+        const SizedBox(height: 12),
         Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -5572,19 +6290,30 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     );
   }
 
-  Future<void> _loadSmsThreads({String query = ''}) async {
+  Future<void> _loadSmsThreads({
+    String? query,
+    bool forceRefresh = false,
+  }) async {
     if (!_phoneConnected) {
-      setState(() => _smsError = 'Connect your phone to load SMS messages');
+      setState(() {
+        _smsLoading = false;
+        _smsError = 'Connect your phone to load SMS messages';
+      });
       return;
     }
+    final qText = (query ?? _smsSearchCtrl.text).trim();
     setState(() {
       _smsLoading = true;
       _smsError = '';
     });
-    final resp = await _sendIpc({
-      'action': 'get_sms_threads',
-      'query': query.isNotEmpty ? query : _smsSearchCtrl.text.trim(),
-    });
+    final resp = await _sendIpc(
+      {
+        'action': 'get_sms_threads',
+        'query': qText,
+        'refresh': forceRefresh,
+      },
+      timeout: const Duration(seconds: 16),
+    );
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
       final raw = (resp['threads'] as List?) ?? const [];
@@ -5597,15 +6326,36 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         _smsThreads = threads;
         _smsError = '';
       });
-      if (_selectedSmsThreadId.isEmpty && threads.isNotEmpty) {
-        final first = threads.first;
-        unawaited(
-          _openSmsThread(
-            (first['thread_id'] ?? '').toString(),
-            (first['address'] ?? '').toString(),
-            (first['name'] ?? first['address'] ?? '').toString(),
-          ),
-        );
+      if (threads.isNotEmpty) {
+        final hasSelected = _selectedSmsThreadId.isNotEmpty &&
+            threads.any(
+              (t) => (t['thread_id'] ?? '').toString() == _selectedSmsThreadId,
+            );
+        if (!hasSelected) {
+          final first = threads.first;
+          unawaited(
+            _openSmsThread(
+              (first['thread_id'] ?? '').toString(),
+              (first['address'] ?? '').toString(),
+              (first['name'] ?? first['address'] ?? '').toString(),
+            ),
+          );
+        } else if (forceRefresh && _selectedSmsAddress.isNotEmpty) {
+          unawaited(
+            _openSmsThread(
+              _selectedSmsThreadId,
+              _selectedSmsAddress,
+              _selectedSmsName,
+            ),
+          );
+        }
+      } else {
+        setState(() {
+          _selectedSmsThreadId = '';
+          _selectedSmsAddress = '';
+          _selectedSmsName = '';
+          _smsMessages = const [];
+        });
       }
     } else {
       setState(() {
@@ -5627,11 +6377,14 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
       _selectedSmsName = name;
       _smsThreadLoading = true;
     });
-    final resp = await _sendIpc({
-      'action': 'get_sms_messages',
-      'thread_id': threadId,
-      'address': address,
-    });
+    final resp = await _sendIpc(
+      {
+        'action': 'get_sms_messages',
+        'thread_id': threadId,
+        'address': address,
+      },
+      timeout: const Duration(seconds: 16),
+    );
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
       final raw = (resp['messages'] as List?) ?? const [];
@@ -5643,7 +6396,13 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
             .toList();
       });
     } else {
-      setState(() => _smsThreadLoading = false);
+      setState(() {
+        _smsThreadLoading = false;
+        final msg = (resp is Map ? resp['message']?.toString() : null) ?? '';
+        if (msg.isNotEmpty) {
+          _showBanner(msg);
+        }
+      });
     }
   }
 
@@ -5652,15 +6411,20 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     final body = _smsReplyCtrl.text.trim();
     if (addr.isEmpty || body.isEmpty || _smsSending) return;
     setState(() => _smsSending = true);
-    final resp = await _sendIpc({
-      'action': 'send_sms',
-      'address': addr,
-      'body': body,
-      'thread_id': _selectedSmsThreadId,
-    });
+    final resp = await _sendIpc(
+      {
+        'action': 'send_sms',
+        'address': addr,
+        'body': body,
+        'thread_id': _selectedSmsThreadId,
+      },
+      timeout: const Duration(seconds: 16),
+    );
     if (!mounted) return;
     setState(() => _smsSending = false);
     if (resp is Map && resp['ok'] == true) {
+      final sentThreadId = _selectedSmsThreadId;
+      final sentName = _selectedSmsName;
       _smsReplyCtrl.clear();
       _showBanner('SMS sent to $_selectedSmsName');
       setState(() {
@@ -5675,7 +6439,13 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
           },
         ];
       });
-      unawaited(_loadSmsThreads());
+      Future<void>.delayed(const Duration(milliseconds: 700), () {
+        if (!mounted) return;
+        unawaited(_loadSmsThreads(forceRefresh: true));
+        if (sentThreadId == _selectedSmsThreadId && addr == _selectedSmsAddress) {
+          unawaited(_openSmsThread(sentThreadId, addr, sentName));
+        }
+      });
     } else {
       _showBanner(
         (resp is Map ? resp['message']?.toString() : null) ??
@@ -5733,16 +6503,23 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     msgCtrl.dispose();
     if (ok != true || addr.isEmpty || body.isEmpty) return;
 
-    final resp = await _sendIpc({
-      'action': 'send_sms',
-      'address': addr,
-      'body': body,
-      'thread_id': '',
-    });
+    final resp = await _sendIpc(
+      {
+        'action': 'send_sms',
+        'address': addr,
+        'body': body,
+        'thread_id': '',
+      },
+      timeout: const Duration(seconds: 16),
+    );
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
       _showBanner('SMS sent to $addr');
-      unawaited(_loadSmsThreads());
+      Future<void>.delayed(const Duration(milliseconds: 700), () {
+        if (mounted) {
+          unawaited(_loadSmsThreads(forceRefresh: true));
+        }
+      });
     } else {
       _showBanner(
         (resp is Map ? resp['message']?.toString() : null) ??
@@ -5877,21 +6654,51 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
             const SizedBox(width: 8),
             IconButton(
               tooltip: 'Refresh SMS',
-              onPressed: _smsLoading ? null : () => _loadSmsThreads(),
+              onPressed: _smsLoading
+                  ? null
+                  : () => _loadSmsThreads(forceRefresh: true),
               icon: const Icon(Icons.refresh_rounded),
             ),
           ],
         ),
         const SizedBox(height: 12),
-        if (_smsError.isNotEmpty && _smsThreads.isEmpty)
-          Expanded(
-            child: Center(
-              child: Text(
-                _smsError,
-                style: TextStyle(color: cs.onSurfaceVariant),
+        if (_smsError.isNotEmpty)
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: const Color(0xFFEF4444).withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: const Color(0xFFEF4444).withValues(alpha: 0.35),
               ),
             ),
-          )
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.sms_failed_rounded,
+                  size: 16,
+                  color: Color(0xFFEF4444),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _smsError,
+                    style: TextStyle(fontSize: 12, color: cs.onSurface),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: _smsLoading
+                      ? null
+                      : () => _loadSmsThreads(forceRefresh: true),
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        if (_smsError.isNotEmpty && _smsThreads.isEmpty)
+          const Spacer()
         else
           Expanded(
             child: Row(
@@ -5903,6 +6710,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                     children: [
                       TextField(
                         controller: _smsSearchCtrl,
+                        onChanged: (_) => setState(() {}),
                         onSubmitted: (v) => _loadSmsThreads(query: v),
                         decoration: InputDecoration(
                           isDense: true,
@@ -5929,7 +6737,38 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                       Expanded(
                         child: _smsLoading && _smsThreads.isEmpty
                             ? const Center(child: CircularProgressIndicator())
-                            : ListView.separated(
+                            : _smsThreads.isEmpty
+                                ? Center(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.sms_outlined,
+                                          size: 32,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                        const SizedBox(height: 8),
+                                        Text(
+                                          'No SMS conversations found',
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 8),
+                                        OutlinedButton.icon(
+                                          onPressed: () =>
+                                              _loadSmsThreads(forceRefresh: true),
+                                          icon: const Icon(
+                                            Icons.refresh_rounded,
+                                            size: 16,
+                                          ),
+                                          label: const Text('Refresh'),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                : ListView.separated(
                                 itemCount: _smsThreads.length,
                                 separatorBuilder: (_, _) =>
                                     const SizedBox(height: 4),
