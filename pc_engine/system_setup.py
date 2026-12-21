@@ -24,6 +24,11 @@ import traceback
 
 from app_paths import get_data_dir, get_engine_dir, get_programdata_dir, is_frozen
 from bt_audio import get_pc_bluetooth_info
+from send_to_phone import (
+    check_windows_sendto_installed,
+    get_windows_sendto_shortcut_path,
+    install_windows_sendto,
+)
 
 
 ENGINE_DIR = get_engine_dir()
@@ -350,6 +355,149 @@ def _check_vault_saved() -> bool:
     return False
 
 
+def _find_share_target_assets() -> tuple[Path | None, Path | None, Path | None]:
+    """Locate AllConnectShareTarget.exe, AllConnectShareTarget.msix, and AllConnectShareTarget.cer."""
+    search_dirs = [
+        ENGINE_DIR.parent,
+        ENGINE_DIR,
+        ENGINE_DIR.parent / "installer" / "share_target" / "out",
+        Path(__file__).resolve().parent.parent / "installer" / "share_target" / "out",
+    ]
+    exe_path = next((d / "AllConnectShareTarget.exe" for d in search_dirs if (d / "AllConnectShareTarget.exe").is_file()), None)
+    msix_path = next((d / "AllConnectShareTarget.msix" for d in search_dirs if (d / "AllConnectShareTarget.msix").is_file()), None)
+    cer_path = next((d / "AllConnectShareTarget.cer" for d in search_dirs if (d / "AllConnectShareTarget.cer").is_file()), None)
+    return exe_path, msix_path, cer_path
+
+
+def _check_share_target_cert(cer_path: Path | None) -> bool:
+    if sys.platform != "win32":
+        return False
+    if cer_path is not None and cer_path.is_file():
+        try:
+            thumb = hashlib.sha1(cer_path.read_bytes()).hexdigest().lower()
+            rc, out, _ = _run_cmd(["certutil", "-store", "TrustedPeople", thumb])
+            if rc == 0 and thumb in (out or "").lower():
+                return True
+        except Exception:
+            pass
+    rc, out, _ = _run_cmd(["certutil", "-store", "TrustedPeople"])
+    return rc == 0 and "CN=Across" in (out or "")
+
+
+def _check_share_target_package() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        pkg_root = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, pkg_root) as key:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, idx)
+                    if sub.startswith("Across.AllConnect.ShareTarget_"):
+                        return True
+                    idx += 1
+                except OSError:
+                    break
+    except OSError:
+        pass
+    rc, out, _ = _run_cmd(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "(Get-AppxPackage -Name 'Across.AllConnect.ShareTarget' -ErrorAction SilentlyContinue | Measure-Object).Count",
+        ]
+    )
+    return rc == 0 and (out or "").strip().isdigit() and int((out or "0").strip()) > 0
+
+
+def register_share_target_user() -> tuple[bool, str]:
+    """Install classic Send To shortcut and register Sparse MSIX Share Target for the current user."""
+    if sys.platform != "win32":
+        return False, "Windows only"
+
+    notes: list[str] = []
+    try:
+        install_windows_sendto()
+        notes.append("SendTo shortcut OK")
+    except Exception as exc:
+        notes.append(f"SendTo failed: {exc}")
+
+    exe_path, msix_path, _ = _find_share_target_assets()
+    if msix_path is None or exe_path is None:
+        return False, "; ".join(notes + ["Share Target package/binary not found"])
+
+    ps_msix = str(msix_path.resolve()).replace("'", "''")
+    ps_ext = str(exe_path.resolve().parent).replace("'", "''")
+    cmd = (
+        f"Add-AppxPackage -Path '{ps_msix}' -ExternalLocation '{ps_ext}' "
+        "-ForceApplicationShutdown -ErrorAction Stop"
+    )
+    rc, out, err = _run_cmd(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+    if rc == 0:
+        notes.append("Windows 11 Share Sheet registered")
+        return True, "; ".join(notes)
+
+    err_txt = ((err or "") + " " + (out or "")).strip()
+    return False, "; ".join(notes + [f"Share Sheet register failed: {err_txt[:180]}"])
+
+
+def unregister_share_target_user() -> tuple[bool, str]:
+    """Remove Send To shortcut and unregister Sparse MSIX Share Target for the current user."""
+    if sys.platform != "win32":
+        return True, "Skipped"
+
+    try:
+        shortcut = get_windows_sendto_shortcut_path()
+        if shortcut is not None:
+            shortcut.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    rc, out, err = _run_cmd(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "Get-AppxPackage -Name 'Across.AllConnect.ShareTarget' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue",
+        ]
+    )
+    if rc == 0:
+        return True, "Share Sheet unregistered"
+    return False, (err or out or "Failed").strip()
+
+
+def _apply_share_target() -> tuple[bool, str]:
+    """Trust Share Target signing certificate machine-wide and register in interactive user context when available."""
+    if sys.platform != "win32":
+        return True, "Skipped"
+
+    _, msix_path, cer_path = _find_share_target_assets()
+    if cer_path is None:
+        return False, "AllConnectShareTarget.cer missing"
+
+    msgs: list[str] = []
+    for store in ("Root", "TrustedPeople"):
+        rc, out, err = _run_cmd(["certutil", "-addstore", "-f", store, str(cer_path)])
+        if rc != 0:
+            err_txt = ((err or "") + " " + (out or "")).strip()
+            return False, f"certutil {store} failed: {err_txt[:160]}"
+    msgs.append("Share Target cert trusted (Root + TrustedPeople)")
+
+    current_user = os.environ.get("USERNAME", "").strip().upper()
+    if current_user and current_user != "SYSTEM" and not current_user.endswith("$") and msix_path is not None:
+        u_ok, u_msg = register_share_target_user()
+        msgs.append(u_msg if u_ok else f"User registration note: {u_msg}")
+        return u_ok, "; ".join(msgs)
+
+    return True, "; ".join(msgs)
+
+
 def get_system_setup_status() -> dict:
     fw_local = _check_firewall_rule("AllConnect Local Ports", required_port="8768")
     fw_unlock = _check_firewall_rule("All Connect Biometric Unlock LAN 8769", required_port="8769")
@@ -361,6 +509,10 @@ def get_system_setup_status() -> dict:
     vault_saved = _check_vault_saved()
     vcam_ok = _check_vcam_ready()
     bt_mac, bt_name = get_pc_bluetooth_info()
+    _, _, cer_path = _find_share_target_assets()
+    share_cert_ok = _check_share_target_cert(cer_path)
+    share_pkg_ok = _check_share_target_package()
+    sendto_ok = check_windows_sendto_installed()
 
     return {
         "ok": True,
@@ -378,6 +530,10 @@ def get_system_setup_status() -> dict:
         "cloudflared_path": cf_path,
         "unlock_credentials_saved": vault_saved,
         "vcam_ready": vcam_ok,
+        "share_target": share_cert_ok and share_pkg_ok,
+        "share_target_cert": share_cert_ok,
+        "share_target_package": share_pkg_ok,
+        "sendto_shortcut": sendto_ok,
         "bluetooth_ready": bool(bt_mac),
         "pc_bt_name": bt_name,
     }
@@ -761,6 +917,7 @@ def run_apply_all() -> dict:
         ("unlock_service", _apply_unlock_service_and_cp),
         ("windows_hello_fix", _apply_windows_hello_fix),
         ("cloudflared", _ensure_cloudflared),
+        ("share_target", _apply_share_target),
     ):
         try:
             ok, msg = fn()
@@ -897,6 +1054,20 @@ def run_uninstall() -> dict:
         except Exception:
             pass
 
+    st_ok, st_msg = unregister_share_target_user()
+    steps["share_target"] = st_msg if st_ok else f"partial: {st_msg}"
+    if sys.platform == "win32":
+        _run_cmd(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Get-AppxPackage -AllUsers -Name 'Across.AllConnect.ShareTarget' -ErrorAction SilentlyContinue | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue",
+            ]
+        )
+
     return {"ok": True, "steps": steps}
 
 
@@ -904,6 +1075,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="All Connect System Setup & Diagnostics")
     parser.add_argument("--status", action="store_true", help="Print JSON status")
     parser.add_argument("--apply-all", action="store_true", help="Run all elevated setup steps")
+    parser.add_argument(
+        "--register-user-share",
+        action="store_true",
+        help="Register Sparse MSIX Windows 11 Share Target and Send To shortcut for current user",
+    )
+    parser.add_argument(
+        "--unregister-user-share",
+        action="store_true",
+        help="Unregister Sparse MSIX Windows 11 Share Target and remove Send To shortcut for current user",
+    )
     parser.add_argument(
         "--uninstall",
         action="store_true",
@@ -915,6 +1096,14 @@ def main() -> None:
         res = run_uninstall()
         print(json.dumps(res, indent=2))
         sys.exit(0)
+    elif args.register_user_share:
+        ok, msg = register_share_target_user()
+        print(json.dumps({"ok": ok, "message": msg}, indent=2))
+        sys.exit(0 if ok else 1)
+    elif args.unregister_user_share:
+        ok, msg = unregister_share_target_user()
+        print(json.dumps({"ok": ok, "message": msg}, indent=2))
+        sys.exit(0 if ok else 1)
     elif args.apply_all:
         res = run_apply_all()
         print(json.dumps(res, indent=2))

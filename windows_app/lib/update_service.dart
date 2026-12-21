@@ -13,6 +13,7 @@ class WindowsReleaseInfo {
   final String assetName;
   final String downloadUrl;
   final int assetSizeBytes;
+  final String checksumUrl;
 
   const WindowsReleaseInfo({
     required this.version,
@@ -23,6 +24,7 @@ class WindowsReleaseInfo {
     required this.assetName,
     required this.downloadUrl,
     required this.assetSizeBytes,
+    this.checksumUrl = '',
   });
 
   double get assetSizeMb => assetSizeBytes / (1024.0 * 1024.0);
@@ -42,7 +44,8 @@ class WindowsUpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.1.2';
+  static const String currentVersion = '1.1.3';
+  static const int _minExeBytes = 5 * 1024 * 1024;
 
   /// Strips raw Markdown/HTML formatting so release notes look native inside Flutter UI.
   static String formatReleaseNotes(String raw) {
@@ -217,12 +220,15 @@ class WindowsUpdateService extends ChangeNotifier {
           ? (jsonMap['assets'] as List)
           : const [];
       Map? exeAsset;
+      String sumsUrl = '';
       for (final a in assets) {
         if (a is Map) {
-          final aName = (a['name'] ?? '').toString().toLowerCase();
-          if (aName.endsWith('.exe')) {
+          final aName = (a['name'] ?? '').toString().trim();
+          final lower = aName.toLowerCase();
+          if (lower.endsWith('.exe') && exeAsset == null) {
             exeAsset = a;
-            break;
+          } else if (lower == 'sha256sums.txt') {
+            sumsUrl = (a['browser_download_url'] ?? '').toString().trim();
           }
         }
       }
@@ -259,6 +265,7 @@ class WindowsUpdateService extends ChangeNotifier {
         assetName: aName,
         downloadUrl: dlUrl,
         assetSizeBytes: aSize,
+        checksumUrl: sumsUrl,
       );
       _downloadedFilePath = '';
       _downloadedBytes = 0;
@@ -284,6 +291,62 @@ class WindowsUpdateService extends ChangeNotifier {
     }
   }
 
+  static String? parseExpectedSha256(String sumsBody, String assetName) {
+    final clean = sumsBody.replaceFirst('\uFEFF', '').replaceAll('\r\n', '\n');
+    final target = assetName.trim().toLowerCase();
+    for (final line in clean.split('\n')) {
+      final match = RegExp(
+        r'^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$',
+      ).firstMatch(line);
+      if (match == null) continue;
+      final filePart = match.group(2)!.trim().split(RegExp(r'[/\\]')).last.toLowerCase();
+      if (filePart == target) {
+        return match.group(1)!.toLowerCase();
+      }
+    }
+    return null;
+  }
+
+  static Future<bool> _hasPeHeader(File file) async {
+    final raf = await file.open();
+    try {
+      final hdr = await raf.read(2);
+      return hdr.length == 2 && hdr[0] == 0x4D && hdr[1] == 0x5A; // 'MZ'
+    } finally {
+      await raf.close();
+    }
+  }
+
+  static Future<String?> _computeWindowsSha256(File file) async {
+    final proc = await Process.run('certutil', ['-hashfile', file.path, 'SHA256']);
+    if (proc.exitCode != 0) return null;
+    final out = proc.stdout.toString().replaceAll('\r\n', '\n');
+    for (final line in out.split('\n')) {
+      final cleaned = line.replaceAll(' ', '').trim();
+      if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(cleaned)) {
+        return cleaned.toLowerCase();
+      }
+    }
+    return null;
+  }
+
+  Future<String?> _fetchExpectedSha256(WindowsReleaseInfo release) async {
+    if (release.checksumUrl.isEmpty) return null;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final req = await client.getUrl(Uri.parse(release.checksumUrl));
+      req.headers.set(HttpHeaders.userAgentHeader, 'AllConnect-Windows/$currentVersion');
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        throw HttpException('Checksum download failed (HTTP ${resp.statusCode})');
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      return parseExpectedSha256(body, release.assetName);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   Future<void> downloadUpdate() async {
     final release = _latestRelease;
     if (release == null || release.downloadUrl.isEmpty) return;
@@ -299,6 +362,7 @@ class WindowsUpdateService extends ChangeNotifier {
     notifyListeners();
 
     IOSink? sink;
+    File? partFile;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     _activeClient = client;
 
@@ -311,8 +375,12 @@ class WindowsUpdateService extends ChangeNotifier {
 
       final safeName = release.assetName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
       final outFile = File('${updateDir.path}${Platform.pathSeparator}$safeName');
+      partFile = File('${outFile.path}.part');
       if (await outFile.exists()) {
         await outFile.delete();
+      }
+      if (await partFile.exists()) {
+        await partFile.delete();
       }
 
       final req = await client.getUrl(Uri.parse(release.downloadUrl));
@@ -326,7 +394,7 @@ class WindowsUpdateService extends ChangeNotifier {
         _totalBytes = resp.contentLength;
       }
 
-      sink = outFile.openWrite();
+      sink = partFile.openWrite();
       var windowBytes = 0;
       var lastSampleTime = DateTime.now();
 
@@ -353,24 +421,60 @@ class WindowsUpdateService extends ChangeNotifier {
       await sink.close();
       sink = null;
 
-      final size = await outFile.length();
-      if (size <= 0) {
-        throw const FileSystemException('Downloaded installer is empty');
+      final size = await partFile.length();
+      if (size <= _minExeBytes) {
+        throw FileSystemException('Downloaded installer is incomplete (${formatMb(size)}).');
       }
+      if (_totalBytes > 0 && size != _totalBytes) {
+        throw FileSystemException('Download truncated ($size of $_totalBytes bytes).');
+      }
+      if (!await _hasPeHeader(partFile)) {
+        throw const FormatException('Downloaded file is not a valid Windows executable.');
+      }
+
+      if (release.checksumUrl.isNotEmpty) {
+        _statusMessage = 'Verifying SHA-256 checksum...';
+        notifyListeners();
+        final expectedSha = await _fetchExpectedSha256(release);
+        if (expectedSha == null) {
+          throw const FormatException('Installer checksum missing from SHA256SUMS.txt.');
+        }
+        final actualSha = await _computeWindowsSha256(partFile);
+        if (actualSha != expectedSha) {
+          throw const FormatException('Installer SHA-256 verification failed. Please retry.');
+        }
+      }
+
+      await partFile.rename(outFile.path);
+      partFile = null;
 
       _downloadedFilePath = outFile.path;
       _totalBytes = size;
       _downloadedBytes = size;
       _stage = WindowsUpdateStage.downloaded;
-      _statusMessage = 'Download complete. Ready to install & restart.';
+      _statusMessage = 'Download & SHA-256 verified. Ready to install & restart.';
       notifyListeners();
     } on _WinDownloadCancelled {
+      try {
+        await sink?.close();
+        sink = null;
+        if (partFile != null && await partFile.exists()) {
+          await partFile.delete();
+        }
+      } catch (_) {}
       _stage = WindowsUpdateStage.available;
       _statusMessage = 'Download cancelled.';
       notifyListeners();
     } catch (e) {
+      try {
+        await sink?.close();
+        sink = null;
+        if (partFile != null && await partFile.exists()) {
+          await partFile.delete();
+        }
+      } catch (_) {}
       _stage = WindowsUpdateStage.error;
-      _statusMessage = 'Download interrupted: $e';
+      _statusMessage = 'Download verification failed: $e';
       notifyListeners();
     } finally {
       try {

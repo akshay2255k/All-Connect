@@ -40,32 +40,60 @@ def _pick_files_dialog() -> list[str]:
     return list(selected)
 
 
+def get_windows_sendto_shortcut_path() -> Path | None:
+    if sys.platform != "win32":
+        return None
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return None
+    return Path(appdata) / "Microsoft" / "Windows" / "SendTo" / "All Connect.lnk"
+
+
+def check_windows_sendto_installed() -> bool:
+    shortcut_path = get_windows_sendto_shortcut_path()
+    return bool(shortcut_path and shortcut_path.is_file())
+
+
 def install_windows_sendto() -> None:
     """Windows- Right-Click > Send to 'All Connect' ."""
     if sys.platform != "win32":
         print("Windows Send To shortcut is supported on Windows only.")
         return
 
-    appdata = os.environ.get("APPDATA", "")
-    if not appdata:
+    shortcut_path = get_windows_sendto_shortcut_path()
+    if shortcut_path is None:
         print("Could not locate APPDATA folder.")
         return
 
-    sendto_dir = Path(appdata) / "Microsoft" / "Windows" / "SendTo"
-    sendto_dir.mkdir(parents=True, exist_ok=True)
-    shortcut_path = sendto_dir / "All Connect.lnk"
+    shortcut_path.parent.mkdir(parents=True, exist_ok=True)
 
-    script_path = Path(__file__).resolve()
-    python_exe = Path(sys.executable).resolve()
-    pythonw_exe = python_exe.with_name("pythonw.exe")
-    target_exe = pythonw_exe if pythonw_exe.is_file() else python_exe
+    exe_dir = Path(sys.executable).resolve().parent
+    share_target_candidates = [
+        exe_dir / "AllConnectShareTarget.exe",
+        exe_dir.parent / "AllConnectShareTarget.exe",
+        Path(__file__).resolve().parent / "share_target_cpp" / "AllConnectShareTarget.exe",
+    ]
+    share_target_exe = next((p for p in share_target_candidates if p.is_file()), None)
+
+    if getattr(sys, "frozen", False) and share_target_exe is not None:
+        target_path = str(share_target_exe)
+        arguments = ""
+        working_dir = str(share_target_exe.parent)
+    else:
+        script_path = Path(__file__).resolve()
+        python_exe = Path(sys.executable).resolve()
+        pythonw_exe = python_exe.with_name("pythonw.exe")
+        target_exe = pythonw_exe if pythonw_exe.is_file() else python_exe
+        target_path = str(target_exe)
+        arguments = f'"{str(script_path)}"'
+        working_dir = str(script_path.parent)
 
     ps_script = (
         "$ws = New-Object -ComObject WScript.Shell; "
         f"$sc = $ws.CreateShortcut('{str(shortcut_path).replace(chr(39), chr(39)*2)}'); "
-        f"$sc.TargetPath = '{str(target_exe).replace(chr(39), chr(39)*2)}'; "
-        f"$sc.Arguments = '\"{str(script_path)}\"'; "
-        f"$sc.WorkingDirectory = '{str(script_path.parent).replace(chr(39), chr(39)*2)}'; "
+        f"$sc.TargetPath = '{target_path.replace(chr(39), chr(39)*2)}'; "
+        f"$sc.Arguments = '{arguments.replace(chr(39), chr(39)*2)}'; "
+        f"$sc.WorkingDirectory = '{working_dir.replace(chr(39), chr(39)*2)}'; "
         "$sc.Description = 'Send files to phone with All Connect Turbo'; "
         "$sc.Save();"
     )

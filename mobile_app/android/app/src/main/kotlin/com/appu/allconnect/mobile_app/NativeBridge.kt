@@ -3,10 +3,16 @@ package com.appu.allconnect.mobile_app
 import android.Manifest
 import android.app.Activity
 import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import java.io.FileInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -1423,33 +1429,22 @@ object NativeBridge {
                 "installApk" -> {
                     val filePath = call.argument<String>("filePath") ?: ""
                     val apkFile = java.io.File(filePath)
-                    if (filePath.isBlank() || !apkFile.exists() || apkFile.length() <= 0L) {
-                        result.success(mapOf("ok" to false, "message" to "Update APK file not found"))
-                    } else {
-                        try {
-                            val authority = "${appCtx.packageName}.fileprovider"
-                            val contentUri = androidx.core.content.FileProvider.getUriForFile(
-                                appCtx,
-                                authority,
-                                apkFile
+                    if (filePath.isBlank() || !apkFile.exists() || apkFile.length() <= 5L * 1024L * 1024L) {
+                        result.success(mapOf("ok" to false, "message" to "Downloaded APK is missing or incomplete. Please retry download."))
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        !try { appCtx.packageManager.canRequestPackageInstalls() } catch (_: Exception) { false }
+                    ) {
+                        OemSettingsRouter.openInstallUnknownAppsSettings(appCtx)
+                        result.success(
+                            mapOf(
+                                "ok" to false,
+                                "needsPermission" to true,
+                                "message" to "Allow 'Install unknown apps' for All Connect, then tap Install Update again."
                             )
-                            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(contentUri, "application/vnd.android.package-archive")
-                                addFlags(
-                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                                        Intent.FLAG_ACTIVITY_NEW_TASK
-                                )
-                            }
-                            // Pause foreground service (without clearing AppPowerState) so Android's
-                            // package installer cleanly replaces the running APK without stalled locks.
-                            try {
-                                appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
-                            } catch (_: Exception) {
-                            }
-                            appCtx.startActivity(installIntent)
-                            result.success(mapOf("ok" to true, "message" to "Installer launched"))
-                        } catch (e: Exception) {
-                            result.success(mapOf("ok" to false, "message" to "Installer failed: ${e.message}"))
+                        )
+                    } else {
+                        bgExecutor.execute {
+                            installApkWithPackageInstaller(appCtx, apkFile, result)
                         }
                     }
                 }
@@ -1482,6 +1477,216 @@ object NativeBridge {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    private fun resumeKeepAliveIfEnabled(appCtx: Context) {
+        if (!AppPowerState.isEnabled(appCtx)) return
+        try {
+            val intent = Intent(appCtx, KeepAliveService::class.java).apply {
+                action = KeepAliveService.ACTION_START
+                putExtra(KeepAliveService.EXTRA_STATUS, "Background sync active")
+            }
+            ContextCompat.startForegroundService(appCtx, intent)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun launchApkViaFileProvider(
+        appCtx: Context,
+        apkFile: java.io.File,
+        result: MethodChannel.Result,
+        responded: AtomicBoolean
+    ) {
+        try {
+            val authority = "${appCtx.packageName}.fileprovider"
+            val contentUri = androidx.core.content.FileProvider.getUriForFile(appCtx, authority, apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            mainHandler.post {
+                try {
+                    (currentActivity() ?: appCtx).startActivity(installIntent)
+                    if (responded.compareAndSet(false, true)) {
+                        result.success(mapOf("ok" to true, "message" to "Installer launched"))
+                    }
+                } catch (e: Exception) {
+                    resumeKeepAliveIfEnabled(appCtx)
+                    if (responded.compareAndSet(false, true)) {
+                        result.success(mapOf("ok" to false, "message" to "Installer failed: ${e.message}"))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            resumeKeepAliveIfEnabled(appCtx)
+            mainHandler.post {
+                if (responded.compareAndSet(false, true)) {
+                    result.success(mapOf("ok" to false, "message" to "Installer failed: ${e.message}"))
+                }
+            }
+        }
+    }
+
+    private fun installApkWithPackageInstaller(
+        appCtx: Context,
+        apkFile: java.io.File,
+        result: MethodChannel.Result
+    ) {
+        // Stop foreground service cleanly and wait briefly off the UI thread before package replacement.
+        try {
+            appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
+        } catch (_: Exception) {
+        }
+        try {
+            Thread.sleep(350)
+        } catch (_: InterruptedException) {
+        }
+
+        val responded = AtomicBoolean(false)
+        var session: PackageInstaller.Session? = null
+        var receiver: BroadcastReceiver? = null
+        val receiverUnregistered = AtomicBoolean(false)
+
+        fun safeUnregister() {
+            val rec = receiver ?: return
+            if (receiverUnregistered.compareAndSet(false, true)) {
+                try {
+                    appCtx.unregisterReceiver(rec)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        try {
+            val pi = appCtx.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    setAppPackageName(appCtx.packageName)
+                }
+            }
+            val sessionId = pi.createSession(params)
+            session = pi.openSession(sessionId)
+
+            FileInputStream(apkFile).use { input ->
+                session.openWrite("base.apk", 0, apkFile.length()).use { out ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                    }
+                    session.fsync(out)
+                }
+            }
+
+            val action = "${appCtx.packageName}.ACTION_INSTALL_COMMIT_$sessionId"
+            receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, cbIntent: Intent?) {
+                    if (cbIntent == null) return
+                    val status = cbIntent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                    val extraMsg = cbIntent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)?.trim().orEmpty()
+
+                    when (status) {
+                        PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                            val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                cbIntent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                cbIntent.getParcelableExtra(Intent.EXTRA_INTENT)
+                            }
+                            if (confirmIntent != null) {
+                                confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                try {
+                                    (currentActivity() ?: appCtx).startActivity(confirmIntent)
+                                    if (responded.compareAndSet(false, true)) {
+                                        result.success(
+                                            mapOf(
+                                                "ok" to true,
+                                                "pendingUserAction" to true,
+                                                "message" to "Confirm the update prompt to complete installation."
+                                            )
+                                        )
+                                    }
+                                    return
+                                } catch (e: Exception) {
+                                    safeUnregister()
+                                    launchApkViaFileProvider(appCtx, apkFile, result, responded)
+                                    return
+                                }
+                            } else {
+                                safeUnregister()
+                                launchApkViaFileProvider(appCtx, apkFile, result, responded)
+                            }
+                        }
+
+                        PackageInstaller.STATUS_SUCCESS -> {
+                            safeUnregister()
+                            if (responded.compareAndSet(false, true)) {
+                                result.success(mapOf("ok" to true, "message" to "Update installed successfully."))
+                            } else {
+                                methodChannel?.invokeMethod(
+                                    "onInstallUpdateResult",
+                                    mapOf("ok" to true, "message" to "Update installed successfully.")
+                                )
+                            }
+                        }
+
+                        else -> {
+                            safeUnregister()
+                            val reason = when (status) {
+                                PackageInstaller.STATUS_FAILURE_ABORTED -> "Update cancelled."
+                                PackageInstaller.STATUS_FAILURE_BLOCKED -> "Update blocked by system or policy${if (extraMsg.isNotEmpty()) ": $extraMsg" else "."}"
+                                PackageInstaller.STATUS_FAILURE_CONFLICT -> "Update conflicts with existing app signature${if (extraMsg.isNotEmpty()) ": $extraMsg" else "."}"
+                                PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "Incompatible APK package${if (extraMsg.isNotEmpty()) ": $extraMsg" else "."}"
+                                PackageInstaller.STATUS_FAILURE_INVALID -> "Invalid APK file${if (extraMsg.isNotEmpty()) ": $extraMsg" else "."}"
+                                PackageInstaller.STATUS_FAILURE_STORAGE -> "Insufficient phone storage for update."
+                                else -> if (extraMsg.isNotEmpty()) "Install failed: $extraMsg" else "Install failed (code $status)."
+                            }
+                            resumeKeepAliveIfEnabled(appCtx)
+                            if (responded.compareAndSet(false, true)) {
+                                result.success(mapOf("ok" to false, "message" to reason))
+                            } else {
+                                methodChannel?.invokeMethod(
+                                    "onInstallUpdateResult",
+                                    mapOf("ok" to false, "message" to reason)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            ContextCompat.registerReceiver(
+                appCtx,
+                receiver,
+                IntentFilter(action),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+
+            val callbackIntent = Intent(action).setPackage(appCtx.packageName)
+            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getBroadcast(appCtx, sessionId, callbackIntent, piFlags)
+
+            mainHandler.postDelayed({
+                if (responded.get()) return@postDelayed
+                safeUnregister()
+                launchApkViaFileProvider(appCtx, apkFile, result, responded)
+            }, 12_000L)
+
+            session.commit(pendingIntent.intentSender)
+            session.close()
+        } catch (_: Exception) {
+            safeUnregister()
+            try {
+                session?.abandon()
+            } catch (_: Exception) {
+            }
+            launchApkViaFileProvider(appCtx, apkFile, result, responded)
         }
     }
 }

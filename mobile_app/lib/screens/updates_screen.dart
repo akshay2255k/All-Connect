@@ -35,6 +35,7 @@ class _UpdatesScreenState extends State<UpdatesScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      widget.updateService.clearStaleInstallingState();
       _checkInstallPerm();
     }
   }
@@ -289,11 +290,20 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                               backgroundColor: p.onlineColor,
                               foregroundColor: Colors.white,
                             ),
-                            onPressed: _handleInstall,
-                            icon: const Icon(Icons.install_mobile_rounded),
-                            label: const Text(
-                              'Install Update',
-                              style: TextStyle(fontWeight: FontWeight.w800),
+                            onPressed: u.isInstalling ? null : _handleInstall,
+                            icon: u.isInstalling
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.install_mobile_rounded),
+                            label: Text(
+                              u.isInstalling ? 'Preparing Installer...' : 'Install Update',
+                              style: const TextStyle(fontWeight: FontWeight.w800),
                             ),
                           ),
                         ),

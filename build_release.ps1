@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$Version = "1.1.2"
+$Version = "1.1.3"
 $Root = $PSScriptRoot
 $ReleaseDir = Join-Path $Root "release\v$Version"
 $PyInstaller = Join-Path $Root "pc_engine\venv\Scripts\pyinstaller.exe"
@@ -33,6 +33,18 @@ if ($cfFound) {
     Copy-Item -Force $cfFound (Join-Path $EngineDistDir "cloudflared.exe")
     Write-Host "Bundled cloudflared.exe from $cfFound" -ForegroundColor DarkGray
 }
+
+Write-Host "=== Building Windows 11 Share Target Sparse MSIX ===" -ForegroundColor Cyan
+$ShareBuildScript = Join-Path $Root "installer\share_target\build_share_target.ps1"
+& $ShareBuildScript -Version $Version
+if ($LASTEXITCODE -ne 0) { throw "Share Target MSIX build failed ($LASTEXITCODE)" }
+
+$ShareOutDir = Join-Path $Root "installer\share_target\out"
+Copy-Item -Force (Join-Path $ShareOutDir "AllConnectShareTarget.exe") (Join-Path $EngineDistDir "AllConnectShareTarget.exe")
+Copy-Item -Force (Join-Path $ShareOutDir "AllConnectShareTarget.msix") (Join-Path $EngineDistDir "AllConnectShareTarget.msix")
+Copy-Item -Force (Join-Path $ShareOutDir "AllConnectShareTarget.cer") (Join-Path $EngineDistDir "AllConnectShareTarget.cer")
+New-Item -ItemType Directory -Force -Path (Join-Path $EngineDistDir "Assets") | Out-Null
+Copy-Item -Force (Join-Path $ShareOutDir "Assets\*.png") (Join-Path $EngineDistDir "Assets")
 
 Write-Host "=== Smoke-testing Frozen Engine (--mode system-setup --status) ===" -ForegroundColor Yellow
 $statusOut = (& $EngineExe --mode system-setup --status | Out-String)

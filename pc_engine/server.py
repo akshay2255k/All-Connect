@@ -2347,6 +2347,49 @@ class AllConnectServer:
                                 }
                         except Exception as exc:
                             resp = {"ok": False, "message": str(exc)}
+            elif action == "send_link":
+                if not self.connected_clients:
+                    resp = {
+                        "ok": False,
+                        "message": "No phone connected. Make sure All Connect is Online on your phone.",
+                    }
+                else:
+                    url = str(req.get("url", "")).strip()
+                    if not url:
+                        resp = {"ok": False, "message": "No link provided."}
+                    else:
+                        sent = await self._forward_to_phone(
+                            {
+                                "action": "open_url",
+                                "url": url,
+                            }
+                        )
+                        resp = {
+                            "ok": sent,
+                            "message": "Sent link to phone." if sent else "Failed to notify connected phone.",
+                        }
+            elif action == "send_text":
+                if not self.connected_clients:
+                    resp = {
+                        "ok": False,
+                        "message": "No phone connected. Make sure All Connect is Online on your phone.",
+                    }
+                else:
+                    text = str(req.get("text", ""))
+                    if not text.strip():
+                        resp = {"ok": False, "message": "No text provided."}
+                    else:
+                        trimmed = text[:MAX_CLIPBOARD_CHARS]
+                        sent = await self._forward_to_phone(
+                            {
+                                "action": "clipboard_sync_update",
+                                "text": trimmed,
+                            }
+                        )
+                        resp = {
+                            "ok": sent,
+                            "message": "Sent text to phone clipboard." if sent else "Failed to notify connected phone.",
+                        }
             elif action == "phone_fs_list":
                 resp = await self._request_from_phone(
                     {

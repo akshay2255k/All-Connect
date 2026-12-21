@@ -226,7 +226,7 @@ class AboutScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        'Version 1.1.2',
+                        'Version 1.1.3',
                         style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                       ),
                     ],
@@ -253,8 +253,12 @@ class AboutScreen extends StatelessWidget {
                 'Auto-stream original 4K/HDR movies with audio and subtitles directly from VLC over LAN (port 8768) or Global Cloud HTTP 206 ranges, with zero-copy MediaCodec decode and a single Lock Screen ↔ Unlock Screen toggle.',
               ),
               _BulletLine(
-                'Background Turbo Files & Remote PC Browser',
-                'Browse PC drives remotely and send/receive photos, videos, APKs, and folders in the background via Android Share Sheet, Local Wi-Fi, USB Turbo, or Global Cloud HTTP 206 streaming.',
+                'Background Turbo Files & Windows 11 Share Sheet',
+                'Send files, photos, videos, links, and text straight from Windows 11 Share menu or Android Share Sheet, and browse PC drives over Local Wi-Fi, USB Turbo, or Global Cloud HTTP 206.',
+              ),
+              _BulletLine(
+                'Verified In-App Self-Updater',
+                'Checks GitHub Releases, verifies APK size, ZIP header, and SHA-256 checksums, checks Unknown Apps permission, and updates cleanly using Android PackageInstaller.',
               ),
               _BulletLine(
                 'Adaptive Screen Mirroring & Phone Webcam',

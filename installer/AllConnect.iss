@@ -1,6 +1,6 @@
 ; Inno Setup 6 Script for All Connect (Windows 11)
 #define MyAppName "All Connect"
-#define MyAppVersion "1.1.2"
+#define MyAppVersion "1.1.3"
 #define MyAppPublisher "Across"
 #define MyAppURL "https://github.com/akshay2255k/All-Connect"
 #define MyAppExeName "AllConnect.exe"
@@ -52,6 +52,12 @@ Source: "..\pc_engine\unlock_cpp\AllConnectUnlock.dll"; DestDir: "{app}\credenti
 Source: "..\pc_engine\unlock_cpp\AllConnectUnlockSvcHost.exe"; DestDir: "{app}\credential_provider"; Flags: ignoreversion
 Source: "..\pc_engine\vcam_cpp\AllConnectVCam.dll"; DestDir: "{app}\credential_provider"; Flags: ignoreversion
 
+; Native Windows 11 Share Target Handler & Signed Sparse MSIX Package -> {app}\
+Source: "..\installer\share_target\out\AllConnectShareTarget.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\installer\share_target\out\AllConnectShareTarget.msix"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\installer\share_target\out\AllConnectShareTarget.cer"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\installer\share_target\out\Assets\*.png"; DestDir: "{app}\Assets"; Flags: ignoreversion
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
@@ -59,6 +65,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode system-setup --apply-all"; StatusMsg: "Configuring Windows Firewall, Auto-Start, and Biometric Unlock Service..."; Flags: runhidden waituntilterminated
+Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode system-setup --register-user-share"; StatusMsg: "Registering Windows 11 Share Sheet target..."; Flags: runasoriginaluser runhidden waituntilterminated
 Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode server"; Flags: runhidden nowait
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
@@ -75,6 +82,7 @@ begin
   Exec('taskkill.exe', '/F /IM windows_app.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnectEngine.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnectServer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM AllConnectShareTarget.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM AllConnectUnlockSvcHost.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM cloudflared.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(1200);

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -14,6 +15,7 @@ class AppReleaseInfo {
   final String assetName;
   final String downloadUrl;
   final int assetSizeBytes;
+  final String checksumUrl;
 
   const AppReleaseInfo({
     required this.version,
@@ -24,6 +26,7 @@ class AppReleaseInfo {
     required this.assetName,
     required this.downloadUrl,
     required this.assetSizeBytes,
+    this.checksumUrl = '',
   });
 
   double get assetSizeMb => assetSizeBytes / (1024.0 * 1024.0);
@@ -43,7 +46,25 @@ class UpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.1.2';
+  static const String currentVersion = '1.1.3';
+  static const int _minApkBytes = 5 * 1024 * 1024;
+  static final Set<UpdateService> _instances = <UpdateService>{};
+
+  UpdateService() {
+    _instances.add(this);
+  }
+
+  @override
+  void dispose() {
+    _instances.remove(this);
+    super.dispose();
+  }
+
+  static void handleNativeInstallResult(bool ok, String message) {
+    for (final inst in List<UpdateService>.from(_instances)) {
+      inst._onNativeInstallResult(ok, message);
+    }
+  }
 
   /// Strips raw Markdown/HTML formatting so release notes look native inside Flutter UI.
   static String formatReleaseNotes(String raw) {
@@ -108,6 +129,7 @@ class UpdateService extends ChangeNotifier {
   int _totalBytes = 0;
   double _speedBytesPerSec = 0.0;
   bool _cancelRequested = false;
+  bool _isInstalling = false;
   HttpClient? _activeClient;
 
   UpdateStage get stage => _stage;
@@ -117,10 +139,28 @@ class UpdateService extends ChangeNotifier {
   int get downloadedBytes => _downloadedBytes;
   int get totalBytes => _totalBytes;
   double get speedBytesPerSec => _speedBytesPerSec;
+  bool get isInstalling => _isInstalling;
   bool get hasUpdateAvailable =>
       _stage == UpdateStage.available ||
       _stage == UpdateStage.downloading ||
       _stage == UpdateStage.downloaded;
+
+  void clearStaleInstallingState() {
+    if (_isInstalling) {
+      _isInstalling = false;
+      notifyListeners();
+    }
+  }
+
+  void _onNativeInstallResult(bool ok, String message) {
+    _isInstalling = false;
+    if (message.isNotEmpty) {
+      _statusMessage = message;
+    } else if (!ok) {
+      _statusMessage = 'Installation did not complete. Tap Install Update to retry.';
+    }
+    notifyListeners();
+  }
 
   double get progress {
     if (_totalBytes <= 0) return 0.0;
@@ -226,12 +266,15 @@ class UpdateService extends ChangeNotifier {
           ? (jsonMap['assets'] as List)
           : const [];
       Map? apkAsset;
+      String sumsUrl = '';
       for (final a in assets) {
         if (a is Map) {
-          final aName = (a['name'] ?? '').toString().toLowerCase();
-          if (aName.endsWith('.apk')) {
+          final aName = (a['name'] ?? '').toString().trim();
+          final lower = aName.toLowerCase();
+          if (lower.endsWith('.apk') && apkAsset == null) {
             apkAsset = a;
-            break;
+          } else if (lower == 'sha256sums.txt') {
+            sumsUrl = (a['browser_download_url'] ?? '').toString().trim();
           }
         }
       }
@@ -268,6 +311,7 @@ class UpdateService extends ChangeNotifier {
         assetName: aName,
         downloadUrl: dlUrl,
         assetSizeBytes: aSize,
+        checksumUrl: sumsUrl,
       );
       _downloadedFilePath = '';
       _downloadedBytes = 0;
@@ -293,10 +337,67 @@ class UpdateService extends ChangeNotifier {
     }
   }
 
+  static String? parseExpectedSha256(String sumsBody, String assetName) {
+    final clean = sumsBody.replaceFirst('\uFEFF', '').replaceAll('\r\n', '\n');
+    final target = assetName.trim().toLowerCase();
+    for (final line in clean.split('\n')) {
+      final match = RegExp(
+        r'^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$',
+      ).firstMatch(line);
+      if (match == null) continue;
+      final filePart = match.group(2)!.trim().split(RegExp(r'[/\\]')).last.toLowerCase();
+      if (filePart == target) {
+        return match.group(1)!.toLowerCase();
+      }
+    }
+    return null;
+  }
+
+  static Future<bool> _hasZipMagicHeader(File file) async {
+    final raf = await file.open();
+    try {
+      final hdr = await raf.read(4);
+      return hdr.length == 4 &&
+          hdr[0] == 0x50 &&
+          hdr[1] == 0x4B &&
+          hdr[2] == 0x03 &&
+          hdr[3] == 0x04;
+    } finally {
+      await raf.close();
+    }
+  }
+
+  static Future<String> _computeFileSha256(File file) async {
+    final sink = Sha256().newHashSink();
+    await for (final chunk in file.openRead()) {
+      sink.add(chunk);
+    }
+    sink.close();
+    final hash = await sink.hash();
+    return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  Future<String?> _fetchExpectedSha256(AppReleaseInfo release) async {
+    if (release.checksumUrl.isEmpty) return null;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final req = await client.getUrl(Uri.parse(release.checksumUrl));
+      req.headers.set(HttpHeaders.userAgentHeader, 'AllConnect-Android/$currentVersion');
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        throw HttpException('Checksum download failed (HTTP ${resp.statusCode})');
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      return parseExpectedSha256(body, release.assetName);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   Future<void> downloadUpdate() async {
     final release = _latestRelease;
     if (release == null || release.downloadUrl.isEmpty) return;
-    if (_stage == UpdateStage.downloading) return;
+    if (_stage == UpdateStage.downloading || _isInstalling) return;
 
     _cancelRequested = false;
     _downloadedBytes = 0;
@@ -308,6 +409,7 @@ class UpdateService extends ChangeNotifier {
     notifyListeners();
 
     IOSink? sink;
+    File? partFile;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     _activeClient = client;
 
@@ -322,6 +424,16 @@ class UpdateService extends ChangeNotifier {
 
       final safeName = release.assetName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
       final outFile = File('${updateDir.path}/$safeName');
+      partFile = File('${outFile.path}.part');
+
+      // Clean only stale files that are not the current install target.
+      await for (final entity in updateDir.list(followLinks: false)) {
+        if (entity is File && entity.path != outFile.path) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
       if (await outFile.exists()) {
         await outFile.delete();
       }
@@ -337,7 +449,8 @@ class UpdateService extends ChangeNotifier {
         _totalBytes = resp.contentLength;
       }
 
-      sink = outFile.openWrite();
+      final hashSink = Sha256().newHashSink();
+      sink = partFile.openWrite();
       var windowBytes = 0;
       var lastSampleTime = DateTime.now();
 
@@ -346,6 +459,7 @@ class UpdateService extends ChangeNotifier {
           throw const _DownloadCancelled();
         }
         sink.add(chunk);
+        hashSink.add(chunk);
         _downloadedBytes += chunk.length;
         windowBytes += chunk.length;
 
@@ -363,25 +477,75 @@ class UpdateService extends ChangeNotifier {
       await sink.flush();
       await sink.close();
       sink = null;
+      hashSink.close();
 
-      final size = await outFile.length();
-      if (size <= 0) {
-        throw const FileSystemException('Downloaded APK file is empty');
+      final size = await partFile.length();
+      if (size <= _minApkBytes) {
+        throw FileSystemException(
+          'Downloaded APK is incomplete (${formatMb(size)}). Please retry.',
+        );
       }
+      if (_totalBytes > 0 && size != _totalBytes) {
+        throw FileSystemException(
+          'Download truncated ($size of $_totalBytes bytes). Please retry.',
+        );
+      }
+      if (!await _hasZipMagicHeader(partFile)) {
+        throw const FormatException(
+          'Downloaded file is not a valid APK package. Please retry.',
+        );
+      }
+
+      if (release.checksumUrl.isNotEmpty) {
+        _statusMessage = 'Verifying APK SHA-256 checksum...';
+        notifyListeners();
+        final expectedSha = await _fetchExpectedSha256(release);
+        if (expectedSha == null) {
+          throw const FormatException(
+            'Could not find APK checksum in SHA256SUMS.txt. Please retry.',
+          );
+        }
+        final digest = await hashSink.hash();
+        final actualSha = digest.bytes
+            .map((b) => b.toRadixString(16).padLeft(2, '0'))
+            .join();
+        if (actualSha != expectedSha) {
+          throw const FormatException(
+            'APK SHA-256 verification failed (corrupted download). Please retry.',
+          );
+        }
+      }
+
+      await partFile.rename(outFile.path);
+      partFile = null;
 
       _downloadedFilePath = outFile.path;
       _totalBytes = size;
       _downloadedBytes = size;
       _stage = UpdateStage.downloaded;
-      _statusMessage = 'Download complete. Ready to install.';
+      _statusMessage = 'Download & SHA-256 verified. Ready to install.';
       notifyListeners();
     } on _DownloadCancelled {
+      try {
+        await sink?.close();
+        sink = null;
+        if (partFile != null && await partFile.exists()) {
+          await partFile.delete();
+        }
+      } catch (_) {}
       _stage = UpdateStage.available;
       _statusMessage = 'Download cancelled.';
       notifyListeners();
     } catch (e) {
+      try {
+        await sink?.close();
+        sink = null;
+        if (partFile != null && await partFile.exists()) {
+          await partFile.delete();
+        }
+      } catch (_) {}
       _stage = UpdateStage.error;
-      _statusMessage = 'Download interrupted: $e';
+      _statusMessage = 'Download verification failed: $e';
       notifyListeners();
     } finally {
       try {
@@ -420,27 +584,72 @@ class UpdateService extends ChangeNotifier {
     if (_downloadedFilePath.isEmpty) {
       return (false, 'Download the update APK first.');
     }
+    if (_isInstalling) {
+      return (false, 'Installer is already starting...');
+    }
+    final apkFile = File(_downloadedFilePath);
+    if (!await apkFile.exists() ||
+        await apkFile.length() <= _minApkBytes ||
+        !await _hasZipMagicHeader(apkFile)) {
+      _stage = UpdateStage.error;
+      _statusMessage = 'Downloaded APK is invalid or missing. Tap Retry Download.';
+      notifyListeners();
+      return (false, _statusMessage);
+    }
+
+    final release = _latestRelease;
+    if (release != null && release.checksumUrl.isNotEmpty) {
+      try {
+        final expectedSha = await _fetchExpectedSha256(release);
+        if (expectedSha != null) {
+          final actualSha = await _computeFileSha256(apkFile);
+          if (actualSha != expectedSha) {
+            _stage = UpdateStage.error;
+            _statusMessage = 'APK checksum mismatch. Tap Retry Download.';
+            notifyListeners();
+            return (false, _statusMessage);
+          }
+        }
+      } catch (_) {}
+    }
+
     final allowed = await canInstallPackages();
     if (!allowed) {
       await openInstallUnknownAppsSettings();
-      return (
-        false,
-        'Enable "Allow from this source" for All Connect, then tap Install Update again.',
-      );
+      const msg =
+          'Allow "Install unknown apps" for All Connect, then tap Install Update again.';
+      _statusMessage = msg;
+      notifyListeners();
+      return (false, msg);
     }
+
+    _isInstalling = true;
+    _statusMessage = 'Preparing Android package installer...';
+    notifyListeners();
     try {
-      final res = await _nativeChannel.invokeMethod<dynamic>(
-        'installApk',
-        {'filePath': _downloadedFilePath},
-      );
+      final res = await _nativeChannel
+          .invokeMethod<dynamic>('installApk', {'filePath': _downloadedFilePath})
+          .timeout(const Duration(seconds: 18));
       if (res is Map && res['ok'] == true) {
-        return (true, 'Launching Android package installer...');
+        final msg = res['message']?.toString() ?? 'Launching Android package installer...';
+        _statusMessage = msg;
+        return (true, msg);
       }
       final msg = (res is Map ? res['message']?.toString() : null) ??
           'Could not launch package installer';
+      _statusMessage = msg;
+      return (false, msg);
+    } on TimeoutException {
+      const msg = 'Package installer timed out. Tap Install Update to retry.';
+      _statusMessage = msg;
       return (false, msg);
     } catch (e) {
-      return (false, 'Install failed: $e');
+      final msg = 'Install failed: $e';
+      _statusMessage = msg;
+      return (false, msg);
+    } finally {
+      _isInstalling = false;
+      notifyListeners();
     }
   }
 

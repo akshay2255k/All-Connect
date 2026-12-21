@@ -4,6 +4,14 @@ All notable changes to **All Connect** are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] - 2026-12-21
+
+### Added
+- **Native Windows 11 Share Sheet Integration (`windows.shareTarget`):** Added a C++/WinRT Share Target handler (`AllConnectShareTarget.exe`) and signed Sparse MSIX package (`AllConnectShareTarget.msix`) so **All Connect** appears natively inside the Windows 11 **Share** menu for single/multi-file transfers, photos/bitmaps, web links (`send_link` -> phone URL open/clipboard), and plain text (`send_text`), integrated into `system_setup.py` and Inno Setup.
+
+### Fixed & Hardened
+- **Bulletproof Android & Windows In-App Updater:** Added download size (`> 5 MB`), header (`PK\x03\x04` / `MZ`), and `SHA256SUMS.txt` verification via `cryptography` (Android) and `certutil` (Windows), pre-checked `canRequestPackageInstalls()` with direct `ACTION_MANAGE_UNKNOWN_APP_SOURCES` launch, stopped `KeepAliveService` off the UI thread (`350ms`), switched Android APK installation to `PackageInstaller.Session` with explicit `RECEIVER_NOT_EXPORTED` `BroadcastReceiver` status forwarding + `FileProvider` fallback so installs never hang, and killed `AllConnectShareTarget.exe` during Windows upgrades.
+
 ## [1.1.2] - 2026-12-18
 
 ### Added

@@ -2,6 +2,7 @@
 mobile_app/android/key.properties
 *.jks
 *.keystore
+*.pfx
 
 # Release & Build Outputs
 release/
@@ -10,6 +11,9 @@ pc_engine_build/
 windows_app/build/
 mobile_app/build/
 installer/Output/
+installer/share_target/out/
+pc_engine/share_target_cpp/*.exe
+pc_engine/share_target_cpp/*.obj
 build/
 dist/
 

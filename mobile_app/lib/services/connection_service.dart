@@ -10,6 +10,7 @@ import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'security_service.dart';
+import 'update_service.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 typedef PermissionStatusMap = Map<String, dynamic>;
@@ -1733,6 +1734,16 @@ class ConnectionService extends ChangeNotifier {
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'onInstallUpdateResult') {
+      final args = call.arguments;
+      if (args is Map) {
+        UpdateService.handleNativeInstallResult(
+          args['ok'] == true,
+          (args['message'] ?? '').toString(),
+        );
+      }
+      return null;
+    }
     if (!_appServiceEnabled) {
       return null;
     }
@@ -5067,6 +5078,17 @@ class ConnectionService extends ChangeNotifier {
             await _writeClipboardNative(text);
             notifyListeners();
             _emitFeedback('Clipboard synced from PC');
+          }
+        }
+      } else if (action == 'open_url') {
+        final url = (payload['url'] as String?)?.trim() ?? '';
+        if (url.isNotEmpty) {
+          final opened = await openExternalUrl(url);
+          if (!opened) {
+            await _writeClipboardNative(url);
+            _emitFeedback('Link copied from PC: $url');
+          } else {
+            _emitFeedback('Opened link from PC');
           }
         }
       } else if (action == 'clipboard_data') {

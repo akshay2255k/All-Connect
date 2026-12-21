@@ -356,6 +356,7 @@ class _WindowsSetupAndUnlockCardsState
                       _sysStatus['windows_hello_ready'] != false,
                     ),
                     _statusPill('Virtual Camera', _sysStatus['vcam_ready'] == true),
+                    _statusPill('Share Sheet', _sysStatus['share_target'] == true),
                     if (needsKeySync) _statusPill('Unlock Keys Unsynced', false),
                   ],
                 ),

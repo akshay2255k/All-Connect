@@ -221,7 +221,7 @@ Future<void> showWindowsAboutDialog(
                             ),
                           ),
                           const Text(
-                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.1.2',
+                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.1.3',
                             style: TextStyle(
                               fontSize: 11.5,
                               color: Color(0xFF00D2B8),
@@ -260,8 +260,12 @@ Future<void> showWindowsAboutDialog(
                           'Stream original 4K/HDR videos with audio and subtitles directly from VLC over LAN (port 8768) or Global HTTP 206, plus lock/unlock the PC display effortlessly while streaming.'
                         ),
                         (
-                          'Background Turbo Files & Remote PC File Browser',
-                          'Transfer files and folders seamlessly via Local Wi-Fi, USB Turbo, Share Sheet, or Global 5G HTTP 206 downloads while browsing phone and PC storage remotely.'
+                          'Background Turbo Files, Windows 11 Share Sheet & PC Browser',
+                          'Share files, photos, videos, links, and text directly to your phone from the native Windows 11 Share menu or browse/transfer storage remotely over LAN, USB Turbo, and Global 5G.'
+                        ),
+                        (
+                          'Verified In-App Updater',
+                          'Check GitHub Releases, verify exact SHA-256 checksums, and install Windows and Android updates directly inside the app.'
                         ),
                         (
                           'Screen Mirroring & Windows Virtual Webcam (AllConnectVCam)',
