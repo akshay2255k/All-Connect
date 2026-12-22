@@ -20,6 +20,8 @@ hiddenimports = [
     "system_setup",
     "setup_unlock_admin",
     "setup_autostart",
+    "additional_packs",
+    "volume_booster",
     "app_paths",
     "bt_audio",
     "call_audio",

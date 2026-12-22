@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'about_view.dart';
+import 'additional_features_view.dart';
 import 'system_setup_cards.dart';
 import 'theme/windows_glass_theme.dart';
 import 'update_service.dart';
@@ -530,6 +531,23 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     }
   }
 
+  Rect _computeContainedImageRect(Size containerSize) {
+    if (_screenWidth <= 0 || _screenHeight <= 0) {
+      return Offset.zero & containerSize;
+    }
+    final imgAspect = _screenWidth / _screenHeight;
+    final boxAspect = containerSize.width / containerSize.height;
+    if (boxAspect > imgAspect) {
+      final h = containerSize.height;
+      final w = h * imgAspect;
+      return Rect.fromLTWH((containerSize.width - w) * 0.5, 0, w, h);
+    } else {
+      final w = containerSize.width;
+      final h = w / imgAspect;
+      return Rect.fromLTWH(0, (containerSize.height - h) * 0.5, w, h);
+    }
+  }
+
   void _handleScreenPointerUp(Offset endPos, Size stageSize) {
     final startPos = _pointerDownPos;
     final startTime = _pointerDownTime;
@@ -538,16 +556,21 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     if (!_screenCastActive || startPos == null || startTime == null) return;
     if (stageSize.width <= 0 || stageSize.height <= 0) return;
 
+    final imgRect = _computeContainedImageRect(stageSize);
+    if (imgRect.width <= 1 || imgRect.height <= 1) return;
+
     final dist = (endPos - startPos).distance;
     if (dist < 10.0) {
-      final nx = (endPos.dx / stageSize.width).clamp(0.0, 1.0);
-      final ny = (endPos.dy / stageSize.height).clamp(0.0, 1.0);
+      if (!imgRect.contains(endPos)) return;
+      final nx = ((endPos.dx - imgRect.left) / imgRect.width).clamp(0.0, 1.0);
+      final ny = ((endPos.dy - imgRect.top) / imgRect.height).clamp(0.0, 1.0);
       _sendScreenCmd({'cmd': 'tap', 'x': nx, 'y': ny});
     } else {
-      final nx1 = (startPos.dx / stageSize.width).clamp(0.0, 1.0);
-      final ny1 = (startPos.dy / stageSize.height).clamp(0.0, 1.0);
-      final nx2 = (endPos.dx / stageSize.width).clamp(0.0, 1.0);
-      final ny2 = (endPos.dy / stageSize.height).clamp(0.0, 1.0);
+      if (!imgRect.contains(startPos) && !imgRect.contains(endPos)) return;
+      final nx1 = ((startPos.dx - imgRect.left) / imgRect.width).clamp(0.0, 1.0);
+      final ny1 = ((startPos.dy - imgRect.top) / imgRect.height).clamp(0.0, 1.0);
+      final nx2 = ((endPos.dx - imgRect.left) / imgRect.width).clamp(0.0, 1.0);
+      final ny2 = ((endPos.dy - imgRect.top) / imgRect.height).clamp(0.0, 1.0);
       final ms = DateTime.now()
           .difference(startTime)
           .inMilliseconds
@@ -1434,6 +1457,14 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                         cs,
                         isDark,
                         onLocalChange: () => setDlgState(() {}),
+                      ),
+                    ),
+                    ValueListenableBuilder<int>(
+                      valueListenable: _mediaUiTick,
+                      builder: (_, _, _) => WindowsSelfVolumeBoostCard(
+                        key: ValueKey(_mediaUiTick.value),
+                        sendIpc: _sendIpc,
+                        onBanner: _showBanner,
                       ),
                     ),
                   ],
@@ -2440,6 +2471,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     (3, Icons.folder_outlined, Icons.folder_rounded, 'Phone Files'),
     (4, Icons.sms_outlined, Icons.sms_rounded, 'Messages'),
     (5, Icons.apps_outlined, Icons.apps_rounded, 'Apps'),
+    (7, Icons.extension_outlined, Icons.extension_rounded, 'Additional'),
   ];
 
   Widget _buildNavigationPill(
@@ -3744,6 +3776,13 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
       3 => _buildPhoneFilesWorkspace(cs, isDark),
       4 => _buildMessagesWorkspace(cs, isDark),
       5 => _buildAppsWorkspace(cs, isDark),
+      7 => AdditionalFeaturesView(
+        sendIpc: _sendIpc,
+        onBanner: _showBanner,
+        onPacksChanged: () {
+          _mediaUiTick.value++;
+        },
+      ),
       _ => _buildSettingsWorkspace(cs, isDark),
     };
 
@@ -4235,8 +4274,6 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               ),
           ],
         ),
-        const SizedBox(height: 12),
-        _buildPhoneMediaVolumeCard(cs, isDark),
         const SizedBox(height: 12),
         Wrap(
           spacing: 8,
@@ -5410,7 +5447,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                         },
                                         child: Image.memory(
                                           _screenFrameBytes!,
-                                          fit: BoxFit.fill,
+                                          fit: BoxFit.contain,
                                           gaplessPlayback: true,
                                           filterQuality: FilterQuality.medium,
                                         ),

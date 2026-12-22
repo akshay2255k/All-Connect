@@ -151,9 +151,11 @@ class ConnectionService extends ChangeNotifier {
   bool _appServiceEnabled = true;
   bool _manualDisconnect = false;
   bool _isConnecting = false;
+  DateTime? _connectingStartedAt;
   bool _checkingClipboard = false;
   bool _isAppInForeground = true;
   bool _handlingNetworkSwitch = false;
+  DateTime? _networkSwitchStartedAt;
   bool _syncingCallsData = false;
   Map<String, dynamic>? _latestScreenArgs;
   bool _screenSendLoopRunning = false;
@@ -1578,7 +1580,10 @@ class ConnectionService extends ChangeNotifier {
         final reqGw = await client.getUrl(devUri).timeout(const Duration(seconds: 4));
         final respGw = await reqGw.close().timeout(const Duration(seconds: 4));
         if (respGw.statusCode == 200) {
-          final rawGw = await respGw.transform(utf8.decoder).join();
+          final rawGw = await respGw
+              .transform(utf8.decoder)
+              .join()
+              .timeout(const Duration(seconds: 4));
           final decGw = jsonDecode(rawGw);
           if (decGw is Map) {
             gotEndpoint = await _applyDeviceGatewayMetadata(
@@ -1928,15 +1933,33 @@ class ConnectionService extends ChangeNotifier {
       if (_initCompleter != null && !_initCompleter!.isCompleted) {
         await _initCompleter!.future;
       }
+      _recoverStuckLocks();
       if (!isOnline && _pairedPc != null) {
         unawaited(_probeUnlockPort8769());
       }
-      if (_appServiceEnabled &&
-          !_manualDisconnect &&
-          _pairedPc != null &&
-          !isOnline &&
-          !_isConnecting) {
-        unawaited(connectToSavedPc());
+      if (!_appServiceEnabled || _manualDisconnect || _pairedPc == null) {
+        return null;
+      }
+      if (!isOnline) {
+        if (!_isConnecting) {
+          unawaited(connectToSavedPc());
+        }
+      } else {
+        final idleSec = DateTime.now().difference(_lastServerActivity).inSeconds;
+        if (idleSec >= 18) {
+          final probeStart = DateTime.now();
+          unawaited(_sendEncrypted({'action': 'heartbeat'}));
+          Future<void>.delayed(const Duration(milliseconds: 2500), () {
+            if (_appServiceEnabled &&
+                !_manualDisconnect &&
+                isOnline &&
+                _lastServerActivity.isBefore(probeStart)) {
+              _statusMessage = 'Connection stalled — reconnecting...';
+              _closeSocketOnly(notify: true);
+              unawaited(connectToSavedPc(supersede: true));
+            }
+          });
+        }
       }
     } else if (call.method == 'onTransferProgress') {
       final args = call.arguments;
@@ -2411,7 +2434,25 @@ class ConnectionService extends ChangeNotifier {
     return false;
   }
 
+  void _recoverStuckLocks() {
+    final now = DateTime.now();
+    if (_isConnecting &&
+        _connectingStartedAt != null &&
+        now.difference(_connectingStartedAt!).inSeconds >= 12) {
+      _isConnecting = false;
+      _connectingStartedAt = null;
+      _connectGen++;
+    }
+    if (_handlingNetworkSwitch &&
+        _networkSwitchStartedAt != null &&
+        now.difference(_networkSwitchStartedAt!).inSeconds >= 12) {
+      _handlingNetworkSwitch = false;
+      _networkSwitchStartedAt = null;
+    }
+  }
+
   Future<void> _handleNetworkSwitch({String transport = ''}) async {
+    _recoverStuckLocks();
     final cleanTransport = transport.trim().toLowerCase();
     if (cleanTransport.isNotEmpty) {
       _activeNetworkTransport = cleanTransport;
@@ -2429,6 +2470,7 @@ class ConnectionService extends ChangeNotifier {
       return;
     }
     _handlingNetworkSwitch = true;
+    _networkSwitchStartedAt = DateTime.now();
     _reconnectAttempts = 0;
 
     try {
@@ -2513,6 +2555,7 @@ class ConnectionService extends ChangeNotifier {
       }
     } finally {
       _handlingNetworkSwitch = false;
+      _networkSwitchStartedAt = null;
       final queued = _queuedNetworkTransport;
       _queuedNetworkTransport = null;
       if (queued != null) {
@@ -2555,11 +2598,25 @@ class ConnectionService extends ChangeNotifier {
       _startFirebaseDeviceWatch();
       unawaited(_syncLastTransferState());
       if (_pairedPc != null && !_manualDisconnect && !isOnline) {
+        _recoverStuckLocks();
         _reconnectTimer?.cancel();
         _reconnectAttempts = 0;
         unawaited(_fetchEndpointsFromFirebase(force: true));
-        unawaited(connectToSavedPc());
+        unawaited(connectToSavedPc(supersede: true));
       } else if (isOnline) {
+        _recoverStuckLocks();
+        final probeStart = DateTime.now();
+        unawaited(_sendEncrypted({'action': 'heartbeat'}));
+        Future<void>.delayed(const Duration(milliseconds: 2500), () {
+          if (_appServiceEnabled &&
+              !_manualDisconnect &&
+              isOnline &&
+              _lastServerActivity.isBefore(probeStart)) {
+            _statusMessage = 'Resuming connection...';
+            _closeSocketOnly(notify: true);
+            unawaited(connectToSavedPc(supersede: true));
+          }
+        });
         unawaited(_handleNetworkSwitch());
         unawaited(_sendPhoneTelemetry());
         unawaited(
@@ -2853,6 +2910,7 @@ class ConnectionService extends ChangeNotifier {
       _reconnectAttempts = 0;
     }
 
+    _recoverStuckLocks();
     if (_manualDisconnect || isOnline) {
       return isOnline;
     }
@@ -2862,6 +2920,7 @@ class ConnectionService extends ChangeNotifier {
 
     final myGen = ++_connectGen;
     _isConnecting = true;
+    _connectingStartedAt = DateTime.now();
     _reconnectTimer?.cancel();
     _localProbeTimer?.cancel();
 
@@ -3007,6 +3066,7 @@ class ConnectionService extends ChangeNotifier {
     } finally {
       if (myGen == _connectGen) {
         _isConnecting = false;
+        _connectingStartedAt = null;
       }
     }
   }
@@ -3052,12 +3112,13 @@ class ConnectionService extends ChangeNotifier {
             : 'Reconnecting to ${_pairedPc!.pcName}...',
       ),
     );
-    const backoffSeconds = [1, 2, 4, 8, 10];
+    const backoffSeconds = [2, 4, 8, 15];
     final delaySec = backoffSeconds[_reconnectAttempts.clamp(0, backoffSeconds.length - 1)];
     if (_reconnectAttempts < backoffSeconds.length - 1) {
       _reconnectAttempts++;
     }
     _reconnectTimer = Timer(Duration(seconds: delaySec), () {
+      _recoverStuckLocks();
       if (_appServiceEnabled &&
           !_manualDisconnect &&
           !isOnline &&

@@ -4,6 +4,17 @@ All notable changes to **All Connect** are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.1.4] - 2026-12-22
+
+### Added
+- **Additional Features Store (Cloud-Only, Zero Install Bloat):** Added the **Additional** tab in Windows (`index 7`) and **Settings → Additional Features** on Android with **Available Features** / **Downloaded Features** sections, **Where to Access** detail cards, live HTTPS cloud download progress with SHA-256 verification, and full-space **Uninstall** cleanup.
+- **Volume Booster Pack (`v1.0.0`, Separate Cloud Download):** Download `volume_booster_pack.zip` (`1,919` bytes) directly from GitHub on demand to self-boost **Phone** background audio up to **300%** (`LoudnessEnhancer` + `DynamicsProcessing` multi-band limiter & clarity EQ) and **Laptop** background audio up to **400%** (Equalizer APO live DSP with `70 Hz` HPQ speaker protection, vocal clarity EQ, harsh-treble taming, and soft-limiter headroom).
+
+### Fixed
+- **Connection Drops & Stuck Reconnects:** Added `12s` staleness watchdogs for `_isConnecting` and `_handlingNetworkSwitch`, hard timeout on Firebase gateway reads, bounded `[2, 4, 8, 15]` reconnect backoff, `20s` background health-probe ticks in `KeepAliveService`, `2.5s` resume heartbeat checks, and `ping_interval=20, ping_timeout=25` on the PC server.
+- **Phone Screen → PC Touch & Navigation Control:** Switched the Windows Phone Screen preview to `BoxFit.contain` with exact rendered-image rectangle coordinate mapping (ignoring outer letterboxing), bumped Android tap stroke duration to `75ms` clamped to `[1, size-2]`, added `GestureResultCallback` logging/latch reporting, and guaranteed `performGlobalAction` executes on the main UI thread.
+- **Cleaner PC Notifications Tab:** Removed the duplicate inline Phone Media card from the Notifications workspace while preserving the bottom Media Controller dialog.
+
 ## [1.1.3] - 2026-12-21
 
 ### Added

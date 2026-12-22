@@ -221,7 +221,7 @@ Future<void> showWindowsAboutDialog(
                             ),
                           ),
                           const Text(
-                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.1.3',
+                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.1.4',
                             style: TextStyle(
                               fontSize: 11.5,
                               color: Color(0xFF00D2B8),
@@ -266,6 +266,10 @@ Future<void> showWindowsAboutDialog(
                         (
                           'Verified In-App Updater',
                           'Check GitHub Releases, verify exact SHA-256 checksums, and install Windows and Android updates directly inside the app.'
+                        ),
+                        (
+                          'Additional Features Store & Volume Booster',
+                          'Browse Available and Downloaded packs on demand with zero install bloat. Download Volume Booster (v1.0.0) to self-boost laptop audio up to 400% and phone audio up to 300% with AI Clarity anti-clipping protection.'
                         ),
                         (
                           'Screen Mirroring & Windows Virtual Webcam (AllConnectVCam)',

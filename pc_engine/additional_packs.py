@@ -1,0 +1,243 @@
+"""Additional downloadable feature packs registry & disk manager for All Connect."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import time
+from typing import Any
+import urllib.request
+import zipfile
+
+from app_paths import get_data_dir
+
+PACKS_ROOT = get_data_dir() / "additional_packs"
+STATE_FILE = PACKS_ROOT / "registry_state.json"
+
+PACK_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "volume_booster",
+        "name": "Volume Booster",
+        "version": "1.0.0",
+        "icon": "volume_up",
+        "catalog_size_bytes": 1919,
+        "archive_name": "volume_booster_pack.zip",
+        "sha256": "dfb7f751c962b9ba1427c1b058f8c085dc3968a1361d50b70dcc943a4d82252f",
+        "download_url": (
+            "https://raw.githubusercontent.com/akshay2255k/All-Connect/"
+            "main/packs/volume_booster/v1.0.0/volume_booster_pack.zip"
+        ),
+        "description": (
+            "Boost your laptop (up to 400%) or phone (up to 300%) audio output cleanly "
+            "with real-time AI Clarity EQ, speaker-protection high-pass filtering, and "
+            "soft-limiting anti-distortion protection."
+        ),
+        "where_to_access_pc": "Open the Media Controller from the bottom bar → Self Volume Boost",
+        "where_to_access_mobile": "Open Media & Volume → scroll to Self Boost at the bottom",
+    },
+]
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def _load_state() -> dict[str, dict[str, Any]]:
+    try:
+        if STATE_FILE.is_file():
+            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _save_state(state: dict[str, dict[str, Any]]) -> None:
+    PACKS_ROOT.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for child in path.rglob("*"):
+        if child.is_file():
+            try:
+                total += child.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest().lower()
+
+
+def _fetch_pack_archive_bytes(item: dict[str, Any]) -> tuple[bytes, str]:
+    """Stream-download pack archive over HTTPS from the GitHub Cloud store and verify SHA-256."""
+    url = str(item.get("download_url", "")).strip()
+    if not url:
+        raise ValueError(f"Cloud download URL not configured for {item['id']}.")
+
+    expected_sha = str(item.get("sha256", "")).strip().lower()
+    req = urllib.request.Request(url, headers={"User-Agent": "AllConnect-Packs/1.0"})
+    try:
+        chunks: list[bytes] = []
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            while True:
+                chunk = resp.read(32768)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        raw = b"".join(chunks)
+    except Exception as exc:
+        raise ConnectionError(
+            f"Could not download {item['name']} from cloud. Check your internet connection and retry ({exc})."
+        ) from exc
+
+    if not raw:
+        raise ValueError(f"Downloaded pack archive for {item['name']} is empty.")
+    if expected_sha and _sha256_bytes(raw) != expected_sha:
+        raise ValueError("Downloaded pack archive SHA-256 verification failed.")
+    return raw, "cloud"
+
+
+def is_pack_installed(pack_id: str) -> bool:
+    pack_dir = PACKS_ROOT / pack_id
+    state = _load_state()
+    entry = state.get(pack_id)
+    return bool(entry and entry.get("active", True) and pack_dir.is_dir())
+
+
+def list_packs() -> list[dict[str, Any]]:
+    state = _load_state()
+    result: list[dict[str, Any]] = []
+    for item in PACK_CATALOG:
+        pid = item["id"]
+        pack_dir = PACKS_ROOT / pid
+        entry = state.get(pid)
+        downloaded = bool(entry and pack_dir.is_dir() and (pack_dir / "pack_manifest.json").is_file())
+        installed_size = _dir_size_bytes(pack_dir) if downloaded else 0
+        display_size = installed_size if downloaded and installed_size > 0 else int(item["catalog_size_bytes"])
+        result.append(
+            {
+                **item,
+                "downloaded": downloaded,
+                "installed": downloaded,
+                "active": bool(downloaded and entry.get("active", True)) if entry else False,
+                "installed_at": int(entry.get("installed_at", 0)) if (downloaded and entry) else 0,
+                "installed_size_bytes": installed_size,
+                "size_bytes": display_size,
+                "size_label": _format_bytes(display_size),
+            }
+        )
+    return result
+
+
+def install_pack(pack_id: str) -> tuple[bool, str, dict[str, Any]]:
+    catalog_item = next((p for p in PACK_CATALOG if p["id"] == pack_id), None)
+    if catalog_item is None:
+        return False, f"Unknown feature pack: {pack_id}", {"packs": list_packs()}
+
+    try:
+        archive_bytes, source = _fetch_pack_archive_bytes(catalog_item)
+    except Exception as exc:
+        return False, f"Failed to fetch {catalog_item['name']}: {exc}", {"packs": list_packs()}
+
+    PACKS_ROOT.mkdir(parents=True, exist_ok=True)
+    tmp_zip = PACKS_ROOT / f".{pack_id}.tmp.zip"
+    pack_dir = PACKS_ROOT / pack_id
+    try:
+        tmp_zip.write_bytes(archive_bytes)
+        if pack_dir.exists():
+            shutil.rmtree(pack_dir)
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            # Safe extraction (prevent zip-slip)
+            root_resolved = pack_dir.resolve()
+            for info in zf.infolist():
+                target = (pack_dir / info.filename).resolve()
+                if not str(target).startswith(str(root_resolved)):
+                    raise ValueError(f"Unsafe zip entry: {info.filename}")
+            zf.extractall(pack_dir)
+    except Exception as exc:
+        if pack_dir.exists():
+            shutil.rmtree(pack_dir, ignore_errors=True)
+        return False, f"Failed to extract {catalog_item['name']}: {exc}", {"packs": list_packs()}
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+
+    installed_at = int(time.time())
+    state = _load_state()
+    state[pack_id] = {
+        "active": True,
+        "version": catalog_item["version"],
+        "installed_at": installed_at,
+        "source": source,
+    }
+    _save_state(state)
+
+    if pack_id == "volume_booster":
+        try:
+            import volume_booster
+
+            volume_booster.set_boost(100, ai_clarity=True)
+        except Exception:
+            pass
+
+    installed_bytes = _dir_size_bytes(pack_dir)
+    return (
+        True,
+        f"{catalog_item['name']} downloaded & verified successfully!",
+        {
+            "pack_id": pack_id,
+            "source": source,
+            "installed_size_bytes": installed_bytes,
+            "size_label": _format_bytes(installed_bytes),
+            "packs": list_packs(),
+        },
+    )
+
+
+def uninstall_pack(pack_id: str) -> tuple[bool, str, dict[str, Any]]:
+    catalog_item = next((p for p in PACK_CATALOG if p["id"] == pack_id), None)
+    if catalog_item is None:
+        return False, f"Unknown feature pack: {pack_id}", {"packs": list_packs()}
+
+    if pack_id == "volume_booster":
+        try:
+            import volume_booster
+
+            volume_booster.reset_and_cleanup()
+        except Exception:
+            pass
+
+    pack_dir = PACKS_ROOT / pack_id
+    freed_bytes = _dir_size_bytes(pack_dir)
+    if pack_dir.exists():
+        shutil.rmtree(pack_dir, ignore_errors=False)
+
+    remaining = _dir_size_bytes(pack_dir)
+    state = _load_state()
+    state.pop(pack_id, None)
+    _save_state(state)
+
+    return (
+        remaining == 0 and not pack_dir.exists(),
+        f"{catalog_item['name']} uninstalled ({_format_bytes(freed_bytes)} freed).",
+        {
+            "pack_id": pack_id,
+            "freed_bytes": freed_bytes,
+            "freed_label": _format_bytes(freed_bytes),
+            "remaining_bytes": remaining,
+            "packs": list_packs(),
+        },
+    )

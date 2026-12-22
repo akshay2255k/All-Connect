@@ -226,7 +226,7 @@ class AboutScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        'Version 1.1.3',
+                        'Version 1.1.4',
                         style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                       ),
                     ],
@@ -259,6 +259,10 @@ class AboutScreen extends StatelessWidget {
               _BulletLine(
                 'Verified In-App Self-Updater',
                 'Checks GitHub Releases, verifies APK size, ZIP header, and SHA-256 checksums, checks Unknown Apps permission, and updates cleanly using Android PackageInstaller.',
+              ),
+              _BulletLine(
+                'Additional Features Store & Volume Booster',
+                'Download optional feature packs separately on demand from the cloud. Install Volume Booster (v1.0.0) to self-boost phone background audio up to 300% and laptop audio up to 400% with AI Clarity distortion protection.',
               ),
               _BulletLine(
                 'Adaptive Screen Mirroring & Phone Webcam',

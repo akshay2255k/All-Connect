@@ -1475,6 +1475,70 @@ object NativeBridge {
                     PhoneCompanionController.reconnectPcBluetoothProfiles(appCtx, force = true)
                     result.success(true)
                 }
+                "getVolumeBoosterState" -> {
+                    result.success(VolumeBoosterEngine.getState(appCtx))
+                }
+                "setVolumeBooster" -> {
+                    val pct = (call.argument<Number>("boost_percent")?.toInt() ?: 100).coerceIn(100, 300)
+                    val clarity = call.argument<Boolean>("ai_clarity") ?: true
+                    bgExecutor.execute {
+                        val resp = VolumeBoosterEngine.setBoost(appCtx, pct, clarity)
+                        if (pct > 100 && AppPowerState.isEnabled(appCtx)) {
+                            resumeKeepAliveIfEnabled(appCtx)
+                        }
+                        mainHandler.post { result.success(resp) }
+                    }
+                }
+                "resetVolumeBooster" -> {
+                    bgExecutor.execute {
+                        VolumeBoosterEngine.resetAndRelease(appCtx)
+                        mainHandler.post { result.success(true) }
+                    }
+                }
+                "extractZip" -> {
+                    val zipPath = call.argument<String>("zipPath") ?: ""
+                    val destDir = call.argument<String>("destDir") ?: ""
+                    bgExecutor.execute {
+                        try {
+                            val zf = java.io.File(zipPath)
+                            val targetRoot = java.io.File(destDir)
+                            if (!zf.isFile) {
+                                mainHandler.post { result.success(false) }
+                                return@execute
+                            }
+                            if (!targetRoot.exists()) targetRoot.mkdirs()
+                            val canonicalRoot = targetRoot.canonicalPath + java.io.File.separator
+                            java.util.zip.ZipInputStream(java.io.FileInputStream(zf)).use { zis ->
+                                var entry = zis.nextEntry
+                                val buf = ByteArray(16384)
+                                while (entry != null) {
+                                    val outFile = java.io.File(targetRoot, entry.name)
+                                    val canonicalOut = outFile.canonicalPath
+                                    if (!canonicalOut.startsWith(canonicalRoot)) {
+                                        throw SecurityException("Unsafe zip entry: ${entry.name}")
+                                    }
+                                    if (entry.isDirectory) {
+                                        outFile.mkdirs()
+                                    } else {
+                                        outFile.parentFile?.mkdirs()
+                                        java.io.FileOutputStream(outFile).use { fos ->
+                                            while (true) {
+                                                val read = zis.read(buf)
+                                                if (read <= 0) break
+                                                fos.write(buf, 0, read)
+                                            }
+                                        }
+                                    }
+                                    zis.closeEntry()
+                                    entry = zis.nextEntry
+                                }
+                            }
+                            mainHandler.post { result.success(true) }
+                        } catch (_: Exception) {
+                            mainHandler.post { result.success(false) }
+                        }
+                    }
+                }
                 else -> result.notImplemented()
             }
         }

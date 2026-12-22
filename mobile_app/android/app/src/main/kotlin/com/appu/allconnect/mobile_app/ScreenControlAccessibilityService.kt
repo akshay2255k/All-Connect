@@ -15,6 +15,10 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.Log
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -305,30 +309,52 @@ class ScreenControlAccessibilityService : AccessibilityService() {
     }
 
     private fun dispatchGestureSafe(gesture: GestureDescription): Boolean {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return dispatchGesture(gesture, null, null)
-        }
-        uiHandler.post {
-            try {
-                dispatchGesture(gesture, null, null)
-            } catch (_: Exception) {
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                Log.d("AllConnectTouch", "dispatchGesture onCompleted")
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                Log.w("AllConnectTouch", "dispatchGesture onCancelled")
             }
         }
-        return true
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val accepted = dispatchGesture(gesture, callback, uiHandler)
+            Log.d("AllConnectTouch", "dispatchGesture(main) accepted=$accepted")
+            return accepted
+        }
+        val accepted = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        uiHandler.post {
+            try {
+                accepted.set(dispatchGesture(gesture, callback, uiHandler))
+            } catch (e: Exception) {
+                Log.w("AllConnectTouch", "dispatchGesture exception: ${e.message}")
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(250L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        val ok = accepted.get()
+        Log.d("AllConnectTouch", "dispatchGesture(bg) accepted=$ok")
+        return ok
     }
 
     fun performTap(normX: Float, normY: Float): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val (w, h) = getScreenSize()
-        val x = (normX.coerceIn(0f, 1f) * w).coerceIn(1f, w - 1f)
-        val y = (normY.coerceIn(0f, 1f) * h).coerceIn(1f, h - 1f)
+        val x = (normX.coerceIn(0f, 1f) * w).coerceIn(1f, (w - 2f).coerceAtLeast(1f))
+        val y = (normY.coerceIn(0f, 1f) * h).coerceIn(1f, (h - 2f).coerceAtLeast(1f))
 
         val path = Path().apply {
             moveTo(x, y)
             lineTo(x + 0.5f, y + 0.5f)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 45L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 75L))
             .build()
         return dispatchGestureSafe(gesture)
     }
@@ -342,11 +368,11 @@ class ScreenControlAccessibilityService : AccessibilityService() {
     ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val (w, h) = getScreenSize()
-        val x1 = (normX1.coerceIn(0f, 1f) * w).coerceIn(1f, w - 1f)
-        val y1 = (normY1.coerceIn(0f, 1f) * h).coerceIn(1f, h - 1f)
-        val x2 = (normX2.coerceIn(0f, 1f) * w).coerceIn(1f, w - 1f)
-        val y2 = (normY2.coerceIn(0f, 1f) * h).coerceIn(1f, h - 1f)
-        val safeMs = durationMs.coerceIn(70L, 1200L)
+        val x1 = (normX1.coerceIn(0f, 1f) * w).coerceIn(1f, (w - 2f).coerceAtLeast(1f))
+        val y1 = (normY1.coerceIn(0f, 1f) * h).coerceIn(1f, (h - 2f).coerceAtLeast(1f))
+        val x2 = (normX2.coerceIn(0f, 1f) * w).coerceIn(1f, (w - 2f).coerceAtLeast(1f))
+        val y2 = (normY2.coerceIn(0f, 1f) * h).coerceIn(1f, (h - 2f).coerceAtLeast(1f))
+        val safeMs = durationMs.coerceIn(75L, 1200L)
 
         val path = Path().apply {
             moveTo(x1, y1)
@@ -359,20 +385,37 @@ class ScreenControlAccessibilityService : AccessibilityService() {
     }
 
     fun performNav(key: String): Boolean {
-        return when (key.lowercase()) {
-            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
-            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
-            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
-            "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-            "lock" -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
-                } else {
-                    false
-                }
-            }
-            else -> false
+        val actionId = when (key.lowercase()) {
+            "back" -> GLOBAL_ACTION_BACK
+            "home" -> GLOBAL_ACTION_HOME
+            "recents" -> GLOBAL_ACTION_RECENTS
+            "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
+            "lock" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) GLOBAL_ACTION_LOCK_SCREEN else return false
+            else -> return false
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val ok = performGlobalAction(actionId)
+            Log.d("AllConnectTouch", "performNav($key) main ok=$ok")
+            return ok
+        }
+        val result = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        uiHandler.post {
+            try {
+                result.set(performGlobalAction(actionId))
+            } catch (e: Exception) {
+                Log.w("AllConnectTouch", "performNav($key) exception: ${e.message}")
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(250L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        val ok = result.get()
+        Log.d("AllConnectTouch", "performNav($key) bg ok=$ok")
+        return ok
     }
 
     fun performTextInput(text: String): Boolean {

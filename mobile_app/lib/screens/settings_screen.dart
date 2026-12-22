@@ -4,6 +4,7 @@ import '../services/connection_service.dart';
 import '../services/update_service.dart';
 import '../theme/mobile_glass_theme.dart';
 import 'about_screen.dart';
+import 'additional_features_screen.dart';
 import 'permissions_hub_screen.dart';
 import 'updates_screen.dart';
 
@@ -1039,6 +1040,39 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     ListTile(
                       leading: Icon(
+                        Icons.extension_rounded,
+                        color: p.primary,
+                      ),
+                      title: Text(
+                        'Additional Features',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                      subtitle: Text(
+                        'Download optional feature packs & manage storage',
+                        style: TextStyle(fontSize: 12, color: p.textSecondary),
+                      ),
+                      trailing: Icon(
+                        Icons.chevron_right_rounded,
+                        color: p.textSecondary,
+                      ),
+                      onTap: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const AdditionalFeaturesScreen(),
+                          ),
+                        );
+                      },
+                    ),
+                    Divider(
+                      height: 1,
+                      color: Colors.white.withValues(alpha: 0.06),
+                    ),
+                    ListTile(
+                      leading: Icon(
                         Icons.info_outline_rounded,
                         color: p.primary,
                       ),
@@ -1085,7 +1119,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      'All Connect • Version 1.1.3',
+                      'All Connect • Version 1.1.4',
                       style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],

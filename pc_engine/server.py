@@ -2569,6 +2569,45 @@ class AllConnectServer:
                 pkgs = req.get("favorites", [])
                 saved = self._save_favorite_apps(pkgs if isinstance(pkgs, list) else [])
                 resp = {"ok": True, "favorites": saved}
+            elif action == "get_additional_packs":
+                import additional_packs
+
+                packs = await asyncio.to_thread(additional_packs.list_packs)
+                resp = {"ok": True, "packs": packs}
+            elif action == "install_additional_pack":
+                import additional_packs
+
+                pack_id = str(req.get("pack_id", "")).strip()
+                ok, msg, extra = await asyncio.to_thread(additional_packs.install_pack, pack_id)
+                resp = {"ok": ok, "message": msg, **extra}
+            elif action == "uninstall_additional_pack":
+                import additional_packs
+
+                pack_id = str(req.get("pack_id", "")).strip()
+                ok, msg, extra = await asyncio.to_thread(additional_packs.uninstall_pack, pack_id)
+                resp = {"ok": ok, "message": msg, **extra}
+            elif action == "get_volume_booster_state":
+                import volume_booster
+
+                st = await asyncio.to_thread(volume_booster.get_state)
+                resp = {"ok": True, **st}
+            elif action == "set_volume_booster":
+                import volume_booster
+
+                pct = int(req.get("boost_percent", 100) or 100)
+                clarity = req.get("ai_clarity") if "ai_clarity" in req else None
+                res = await asyncio.to_thread(
+                    volume_booster.set_boost,
+                    pct,
+                    None if clarity is None else bool(clarity),
+                )
+                resp = res
+            elif action == "setup_volume_booster_engine":
+                import volume_booster
+
+                ok, msg = await asyncio.to_thread(volume_booster.trigger_apo_setup)
+                st = await asyncio.to_thread(volume_booster.get_state)
+                resp = {"ok": ok, "message": msg, **st}
             elif action == "get_vcam_status":
                 resp = {
                     "ok": True,
@@ -5117,8 +5156,8 @@ class AllConnectServer:
                 self.port,
                 max_size=4 * 1024 * 1024,
                 compression=None,
-                ping_interval=15,
-                ping_timeout=15,
+                ping_interval=20,
+                ping_timeout=25,
                 open_timeout=None,
                 create_connection=_UnifiedGatewayConnection,
             ):

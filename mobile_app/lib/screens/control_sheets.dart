@@ -1,8 +1,12 @@
-import 'package:flutter/services.dart';
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../services/connection_service.dart';
 import '../theme/mobile_glass_theme.dart';
+import 'additional_features_screen.dart';
 
 Future<void> showClipboardSheet(
   BuildContext context,
@@ -233,10 +237,10 @@ Future<void> showMediaSheet(
 ) {
   return showLiquidGlassBottomSheet<void>(
     context: context,
-    isScrollControlled: false,
+    isScrollControlled: true,
     builder: (ctx) {
       final p = MobileGlassPalette.of(ctx);
-      return Padding(
+      return SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -257,7 +261,7 @@ Future<void> showMediaSheet(
                   color: p.primary,
                 ),
                 const SizedBox(width: 10),
-                Text(
+                const Text(
                   'Media & Volume Control',
                   style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                 ),
@@ -323,11 +327,254 @@ Future<void> showMediaSheet(
                 ],
               ),
             ),
+            ValueListenableBuilder<int>(
+              valueListenable: MobilePackStore.packStoreTick,
+              builder: (_, _, _) => const _PhoneSelfBoostSlot(),
+            ),
           ],
         ),
       );
     },
   );
+}
+
+class _PhoneSelfBoostSlot extends StatelessWidget {
+  const _PhoneSelfBoostSlot();
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<bool>(
+      future: MobilePackStore.isPackInstalled('volume_booster'),
+      builder: (context, snap) {
+        if (snap.data != true) return const SizedBox.shrink();
+        return const Padding(
+          padding: EdgeInsets.only(top: 16),
+          child: _PhoneSelfBoostCard(),
+        );
+      },
+    );
+  }
+}
+
+class _PhoneSelfBoostCard extends StatefulWidget {
+  const _PhoneSelfBoostCard();
+
+  @override
+  State<_PhoneSelfBoostCard> createState() => _PhoneSelfBoostCardState();
+}
+
+class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
+  static const MethodChannel _channel = MethodChannel('all_connect/native');
+  double _boostPct = 100.0;
+  bool _aiClarity = true;
+  bool _loading = true;
+  String _status = 'Standard (100%)';
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadState());
+  }
+
+  Future<void> _loadState() async {
+    try {
+      final res = await _channel.invokeMethod<dynamic>('getVolumeBoosterState');
+      if (res is Map && mounted) {
+        final pct = ((res['boost_percent'] as num?)?.toDouble() ?? 100.0)
+            .clamp(100.0, 300.0);
+        final clarity = res['ai_clarity'] != false;
+        setState(() {
+          _boostPct = pct;
+          _aiClarity = clarity;
+          _loading = false;
+          _status = _labelFor(pct, clarity);
+        });
+        return;
+      }
+    } catch (_) {}
+    if (mounted) setState(() => _loading = false);
+  }
+
+  double _dbFor(double pct) {
+    if (pct <= 100.0) return 0.0;
+    return 20.0 * (math.log(pct / 100.0) / math.ln10);
+  }
+
+  String _labelFor(double pct, bool clarity) {
+    if (pct <= 100.0) return 'Standard (100%)';
+    final db = _dbFor(pct).toStringAsFixed(1);
+    return 'Active +$db dB${clarity ? " • AI Clarity" : ""}';
+  }
+
+  Color _accentFor(double pct) {
+    if (pct <= 150.0) return const Color(0xFF00D2B8);
+    if (pct <= 225.0) return const Color(0xFFF59E0B);
+    return const Color(0xFFFB7185);
+  }
+
+  Future<void> _apply(double pct, bool clarity) async {
+    final rounded = pct.round().clamp(100, 300);
+    setState(() {
+      _boostPct = rounded.toDouble();
+      _aiClarity = clarity;
+      _status = _labelFor(_boostPct, clarity);
+    });
+    try {
+      final res = await _channel.invokeMethod<dynamic>('setVolumeBooster', {
+        'boost_percent': rounded,
+        'ai_clarity': clarity,
+      });
+      if (res is Map && mounted && res['message'] != null) {
+        setState(() => _status = res['message'].toString());
+      }
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
+    final accent = _accentFor(_boostPct);
+    final dbText = '+${_dbFor(_boostPct).toStringAsFixed(1)} dB';
+
+    return LiquidGlassCard(
+      padding: const EdgeInsets.all(14),
+      borderRadius: 16,
+      borderOverride: accent.withValues(alpha: _boostPct > 100 ? 0.55 : 0.25),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(Icons.graphic_eq_rounded, color: accent, size: 19),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Self Boost',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      _loading ? 'Loading audio engine...' : _status,
+                      style: TextStyle(fontSize: 11, color: p.textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: accent.withValues(alpha: 0.45)),
+                ),
+                child: Text(
+                  '${_boostPct.round()}% • $dbText',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    color: accent,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              activeTrackColor: accent,
+              thumbColor: accent,
+              overlayColor: accent.withValues(alpha: 0.2),
+              inactiveTrackColor: Colors.white.withValues(alpha: 0.12),
+              trackHeight: 5,
+            ),
+            child: Slider(
+              value: _boostPct,
+              min: 100,
+              max: 300,
+              divisions: 40,
+              onChanged: (v) => setState(() {
+                _boostPct = v;
+                _status = _labelFor(v, _aiClarity);
+              }),
+              onChangeEnd: (v) => _apply(v, _aiClarity),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: const ['100%', '150%', '200%', '250%', '300%']
+                  .map(
+                    (t) => Text(
+                      t,
+                      style: const TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white54,
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: Row(
+                  children: [
+                    Icon(Icons.auto_awesome_rounded, size: 15, color: accent),
+                    const SizedBox(width: 6),
+                    Text(
+                      'AI Clarity Boost',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    Switch.adaptive(
+                      value: _aiClarity,
+                      activeTrackColor: accent.withValues(alpha: 0.6),
+                      onChanged: (v) => _apply(_boostPct, v),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: const Size(0, 32),
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
+                ),
+                onPressed: _boostPct <= 100.0 ? null : () => _apply(100, _aiClarity),
+                child: const Text(
+                  'Reset (100%)',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _MediaRoundButton extends StatelessWidget {

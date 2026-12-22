@@ -1,0 +1,16 @@
+{
+  "id": "volume_booster",
+  "name": "Volume Booster",
+  "version": "1.0.0",
+  "default_boost_percent": 100,
+  "max_boost_pc_percent": 400,
+  "max_boost_mobile_percent": 300,
+  "where_to_access_pc": "Open the Media Controller from the bottom bar \u2192 Self Volume Boost",
+  "where_to_access_mobile": "Open Media & Volume \u2192 scroll to Self Boost at the bottom",
+  "archive_name": "volume_booster_pack.zip",
+  "size_bytes": 1919,
+  "sha256": "dfb7f751c962b9ba1427c1b058f8c085dc3968a1361d50b70dcc943a4d82252f",
+  "download_url": "https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v1.0.0/volume_booster_pack.zip",
+  "description": "Boost your laptop (up to 400%) or phone (up to 300%) audio output cleanly with real-time AI Clarity EQ, speaker-protection high-pass filtering, and soft-limiting anti-distortion protection.",
+  "icon": "volume_up"
+}

@@ -418,7 +418,7 @@ class KeepAliveService : Service() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
             NativeBridge.triggerBackgroundReconnect(this@KeepAliveService)
             onBackgroundReconnectTick?.invoke()
-            mainHandler.postDelayed(this, 8_000L)
+            mainHandler.postDelayed(this, 20_000L)
         }
     }
 
@@ -690,6 +690,7 @@ class KeepAliveService : Service() {
             ACTION_START, null -> {
                 currentStatus = intent?.getStringExtra(EXTRA_STATUS) ?: currentStatus
                 startAsForeground(currentStatus)
+                VolumeBoosterEngine.reapplyIfActive(this)
                 return START_STICKY
             }
             else -> {
@@ -1095,6 +1096,7 @@ class KeepAliveService : Service() {
         mainHandler.removeCallbacks(networkNotifyRunnable)
         mainHandler.removeCallbacks(reconnectTickRunnable)
         mainHandler.removeCallbacks(btReconnectRunnable)
+        VolumeBoosterEngine.releaseHandlesOnly(this)
         bluetoothReceiver?.let { br ->
             try {
                 unregisterReceiver(br)
