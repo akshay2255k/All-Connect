@@ -6,10 +6,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -136,6 +138,9 @@ class KeepAliveService : Service() {
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wifi"
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "wifi"
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "wifi"
                     else -> "none"
                 }
             } catch (_: Exception) {
@@ -417,7 +422,6 @@ class KeepAliveService : Service() {
         override fun run() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
             NativeBridge.triggerBackgroundReconnect(this@KeepAliveService)
-            onBackgroundReconnectTick?.invoke()
             mainHandler.postDelayed(this, 20_000L)
         }
     }
@@ -508,6 +512,42 @@ class KeepAliveService : Service() {
         }
     }
 
+    private var audioSessionReceiver: BroadcastReceiver? = null
+
+    private fun registerAudioSessionWatcher() {
+        if (audioSessionReceiver != null) return
+        val filter = IntentFilter().apply {
+            addAction(android.media.audiofx.AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+            addAction(android.media.audiofx.AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+        }
+        val rec = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val act = intent?.action ?: return
+                val sessionId = intent.getIntExtra(
+                    android.media.audiofx.AudioEffect.EXTRA_AUDIO_SESSION,
+                    -1
+                )
+                if (sessionId <= 0) return
+                when (act) {
+                    android.media.audiofx.AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION ->
+                        VolumeBoosterEngine.attachControlSession(this@KeepAliveService, sessionId)
+                    android.media.audiofx.AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION ->
+                        VolumeBoosterEngine.detachControlSession(sessionId)
+                }
+            }
+        }
+        try {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                rec,
+                filter,
+                androidx.core.content.ContextCompat.RECEIVER_EXPORTED
+            )
+            audioSessionReceiver = rec
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         runningInstance = this
@@ -521,6 +561,8 @@ class KeepAliveService : Service() {
         registerNetworkWatcher()
         registerBluetoothWatcher()
         registerVolumeWatcher()
+        registerAudioSessionWatcher()
+        VolumeBoosterEngine.reapplyIfActive(this)
         PhoneMediaController.attachSessionListener(this)
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
@@ -690,7 +732,6 @@ class KeepAliveService : Service() {
             ACTION_START, null -> {
                 currentStatus = intent?.getStringExtra(EXTRA_STATUS) ?: currentStatus
                 startAsForeground(currentStatus)
-                VolumeBoosterEngine.reapplyIfActive(this)
                 return START_STICKY
             }
             else -> {
@@ -1096,6 +1137,13 @@ class KeepAliveService : Service() {
         mainHandler.removeCallbacks(networkNotifyRunnable)
         mainHandler.removeCallbacks(reconnectTickRunnable)
         mainHandler.removeCallbacks(btReconnectRunnable)
+        audioSessionReceiver?.let { r ->
+            try {
+                unregisterReceiver(r)
+            } catch (_: Exception) {
+            }
+        }
+        audioSessionReceiver = null
         VolumeBoosterEngine.releaseHandlesOnly(this)
         bluetoothReceiver?.let { br ->
             try {

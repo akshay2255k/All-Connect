@@ -88,11 +88,13 @@ class _AdditionalFeaturesViewState extends State<AdditionalFeaturesView> {
     unawaited(_refreshPacks());
   }
 
-  Future<void> _refreshPacks() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _refreshPacks({bool silent = false}) async {
+    if (!silent) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     final resp = await widget.sendIpc({'action': 'get_additional_packs'});
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true && resp['packs'] is List) {
@@ -103,8 +105,9 @@ class _AdditionalFeaturesViewState extends State<AdditionalFeaturesView> {
       setState(() {
         _packs = parsed;
         _loading = false;
+        _error = null;
       });
-    } else {
+    } else if (!silent) {
       setState(() {
         _loading = false;
         _error = (resp is Map ? resp['message']?.toString() : null) ??
@@ -132,6 +135,7 @@ class _AdditionalFeaturesViewState extends State<AdditionalFeaturesView> {
   Future<void> _openPackDetail(AdditionalFeaturePack pack) async {
     await showDialog<void>(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => _FeatureDetailDialog(
         initialPack: pack,
         sendIpc: widget.sendIpc,
@@ -142,7 +146,7 @@ class _AdditionalFeaturesViewState extends State<AdditionalFeaturesView> {
       ),
     );
     if (mounted) {
-      await _refreshPacks();
+      await _refreshPacks(silent: true);
     }
   }
 
@@ -459,7 +463,6 @@ class _FeatureDetailDialog extends StatefulWidget {
 class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
   late AdditionalFeaturePack _pack;
   bool _busy = false;
-  double _progress = 0.0;
   String? _statusBanner;
   bool _bannerSuccess = true;
 
@@ -472,14 +475,8 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
   Future<void> _downloadPack() async {
     setState(() {
       _busy = true;
-      _progress = 0.08;
       _statusBanner = null;
     });
-    for (final step in const [0.28, 0.56, 0.82]) {
-      await Future<void>.delayed(const Duration(milliseconds: 140));
-      if (!mounted) return;
-      setState(() => _progress = step);
-    }
     final resp = await widget.sendIpc({
       'action': 'install_additional_pack',
       'pack_id': _pack.id,
@@ -492,7 +489,6 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
           .map(AdditionalFeaturePack.fromMap)
           .firstWhere((p) => p.id == _pack.id, orElse: () => _pack);
       setState(() {
-        _progress = 1.0;
         _busy = false;
         _pack = updated;
         _bannerSuccess = true;
@@ -504,7 +500,6 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
           'Failed to download feature pack.';
       setState(() {
         _busy = false;
-        _progress = 0.0;
         _bannerSuccess = false;
         _statusBanner = msg;
       });
@@ -530,7 +525,6 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
       final msg = (resp['message'] ?? '${_pack.name} uninstalled.').toString();
       setState(() {
         _busy = false;
-        _progress = 0.0;
         _pack = updated;
         _bannerSuccess = true;
         _statusBanner = msg;
@@ -550,7 +544,6 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final pct = (_progress * 100).round();
 
     return Dialog(
       backgroundColor: cs.surface,
@@ -679,10 +672,10 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
               ],
               if (_busy && !_pack.downloaded) ...[
                 const SizedBox(height: 14),
-                LinearProgressIndicator(value: _progress),
+                const LinearProgressIndicator(),
                 const SizedBox(height: 6),
                 Text(
-                  'Downloading... $pct%',
+                  'Downloading from cloud & verifying SHA-256...',
                   style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
               ],
@@ -715,7 +708,7 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
                         onPressed: _busy ? null : _downloadPack,
                         icon: const Icon(Icons.download_rounded, size: 18),
                         label: Text(
-                          _busy ? 'Downloading... $pct%' : 'Download',
+                          _busy ? 'Downloading...' : 'Download',
                           style: const TextStyle(fontWeight: FontWeight.w800),
                         ),
                       ),
@@ -731,11 +724,13 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
 class WindowsSelfVolumeBoostCard extends StatefulWidget {
   final PackIpcSender sendIpc;
   final void Function(String message)? onBanner;
+  final ValueNotifier<int>? packsTick;
 
   const WindowsSelfVolumeBoostCard({
     super.key,
     required this.sendIpc,
     this.onBanner,
+    this.packsTick,
   });
 
   @override
@@ -747,7 +742,10 @@ class _WindowsSelfVolumeBoostCardState
     extends State<WindowsSelfVolumeBoostCard> {
   bool _loading = true;
   bool _installed = false;
-  bool _apoInstalled = false;
+  bool _apoReady = false;
+  bool _settingUp = false;
+  Timer? _setupPollTimer;
+  int _setupPollCount = 0;
   double _boostPct = 100.0;
   bool _aiClarity = true;
   String _statusLabel = 'Checking audio engine...';
@@ -755,6 +753,18 @@ class _WindowsSelfVolumeBoostCardState
   @override
   void initState() {
     super.initState();
+    widget.packsTick?.addListener(_onPacksChanged);
+    unawaited(_loadState());
+  }
+
+  @override
+  void dispose() {
+    widget.packsTick?.removeListener(_onPacksChanged);
+    _setupPollTimer?.cancel();
+    super.dispose();
+  }
+
+  void _onPacksChanged() {
     unawaited(_loadState());
   }
 
@@ -762,16 +772,23 @@ class _WindowsSelfVolumeBoostCardState
     final resp = await widget.sendIpc({'action': 'get_volume_booster_state'});
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
+      final ready = resp['apo_ready'] == true ||
+          (resp['apo_installed'] == true && resp['apo_writable'] == true);
       setState(() {
         _installed = resp['installed'] == true;
-        _apoInstalled = resp['apo_installed'] == true;
+        _apoReady = ready;
+        if (ready && _settingUp) {
+          _settingUp = false;
+          _setupPollTimer?.cancel();
+          widget.onBanner?.call('System Audio Engine is ready!');
+        }
         _boostPct = ((resp['boost_percent'] as num?)?.toDouble() ?? 100.0)
             .clamp(100.0, 400.0);
         _aiClarity = resp['ai_clarity'] != false;
         _statusLabel = (resp['status_label'] ?? '').toString();
         _loading = false;
       });
-    } else {
+    } else if (_loading) {
       setState(() {
         _installed = false;
         _loading = false;
@@ -791,6 +808,8 @@ class _WindowsSelfVolumeBoostCardState
   }
 
   Future<void> _apply(double pct, bool clarity) async {
+    final prevPct = _boostPct;
+    final prevClarity = _aiClarity;
     final rounded = pct.round().clamp(100, 400);
     setState(() {
       _boostPct = rounded.toDouble();
@@ -802,21 +821,47 @@ class _WindowsSelfVolumeBoostCardState
       'ai_clarity': clarity,
     });
     if (!mounted) return;
-    if (resp is Map) {
+    if (resp is Map && resp['ok'] == true) {
+      final ready = resp['apo_ready'] == true ||
+          (resp['apo_installed'] == true && resp['apo_writable'] == true);
       setState(() {
-        _apoInstalled = resp['apo_installed'] == true;
+        _apoReady = ready;
         _statusLabel = (resp['status_label'] ?? resp['message'] ?? '').toString();
       });
+    } else {
+      final msg = (resp is Map ? resp['message']?.toString() : null) ??
+          'Failed to apply volume boost.';
+      setState(() {
+        _boostPct = prevPct;
+        _aiClarity = prevClarity;
+        _statusLabel = msg;
+      });
+      widget.onBanner?.call(msg);
     }
   }
 
   Future<void> _setupEngine() async {
+    setState(() {
+      _settingUp = true;
+      _setupPollCount = 0;
+      _statusLabel = 'Setting up audio engine...';
+    });
     final resp = await widget.sendIpc({'action': 'setup_volume_booster_engine'});
     if (!mounted) return;
     final msg = (resp is Map ? resp['message']?.toString() : null) ??
         'Launched System Audio Engine setup.';
     widget.onBanner?.call(msg);
-    await _loadState();
+    _setupPollTimer?.cancel();
+    _setupPollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      _setupPollCount++;
+      await _loadState();
+      if (_apoReady || _setupPollCount >= 23) {
+        _setupPollTimer?.cancel();
+        if (mounted && _settingUp) {
+          setState(() => _settingUp = false);
+        }
+      }
+    });
   }
 
   @override
@@ -961,16 +1006,24 @@ class _WindowsSelfVolumeBoostCardState
               ),
             ],
           ),
-          if (!_apoInstalled) ...[
+          if (!_apoReady) ...[
             const SizedBox(height: 8),
             SizedBox(
               width: double.infinity,
               child: FilledButton.tonalIcon(
-                onPressed: _setupEngine,
-                icon: const Icon(Icons.admin_panel_settings_rounded, size: 16),
-                label: const Text(
-                  'Enable System Audio Engine (Admin)',
-                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                onPressed: _settingUp ? null : _setupEngine,
+                icon: _settingUp
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.admin_panel_settings_rounded, size: 16),
+                label: Text(
+                  _settingUp
+                      ? 'Setting up audio engine...'
+                      : 'Enable System Audio Engine (Admin)',
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
                 ),
               ),
             ),

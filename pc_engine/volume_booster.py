@@ -22,6 +22,7 @@ APO_BOOSTER_FILE = APO_CONFIG_DIR / APO_INCLUDE_NAME
 _MEMORY_STATE: dict[str, Any] = {
     "boost_percent": 100,
     "ai_clarity": True,
+    "engine_setup_done": False,
 }
 
 
@@ -53,10 +54,28 @@ def is_apo_installed() -> bool:
     return sys.platform == "win32" and APO_MAIN_CONFIG.is_file()
 
 
+def is_apo_writable() -> bool:
+    if not is_apo_installed():
+        return False
+    probe = APO_CONFIG_DIR / ".ac_write_probe"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        # Also verify main config.txt is writable
+        existing = APO_MAIN_CONFIG.read_text(encoding="utf-8", errors="replace")
+        APO_MAIN_CONFIG.write_text(existing, encoding="utf-8")
+        return True
+    except Exception:
+        try:
+            probe.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+
+
 def build_apo_dsp_config(percent: int, ai_clarity: bool) -> str:
     clamped = max(100, min(400, int(percent)))
     raw_db = percent_to_db(clamped)
-    # Apply subtle anti-clipping ceiling trim at higher boosts when AI Clarity is enabled.
     limiter_trim = -0.6 if (ai_clarity and clamped > 200) else (-0.2 if (ai_clarity and clamped > 100) else 0.0)
     effective_db = round(max(0.0, raw_db + limiter_trim), 2) if clamped > 100 else 0.0
 
@@ -64,6 +83,7 @@ def build_apo_dsp_config(percent: int, ai_clarity: bool) -> str:
         "# All Connect Self Volume Booster (auto-generated)",
         f"# Boost: {clamped}% (raw +{raw_db:.2f} dB, effective +{effective_db:.2f} dB)",
         f"# AI Clarity & Anti-Noise: {'ON' if ai_clarity else 'OFF'}",
+        "Device: all",
     ]
     if clamped > 100:
         lines.append(f"Preamp: {effective_db:.2f} dB")
@@ -74,7 +94,7 @@ def build_apo_dsp_config(percent: int, ai_clarity: bool) -> str:
         lines.extend(
             [
                 "# Speaker protection HPF (removes laptop speaker rattle/buzz)",
-                "Filter 1: ON HPQ Fc 70 Hz Q 0.707",
+                "Filter 1: ON HPQ Fc 75 Hz Q 0.707",
                 "# Cut muddy lower-mid resonance",
                 "Filter 2: ON PK Fc 250 Hz Gain -1.5 dB Q 1.0",
                 "# Vocal & dialogue clarity lift",
@@ -90,29 +110,42 @@ def build_apo_dsp_config(percent: int, ai_clarity: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _load_persisted_state() -> tuple[int, bool]:
+def _load_persisted_state() -> tuple[int, bool, bool]:
     sf = _state_file()
     if sf.is_file():
         try:
             data = json.loads(sf.read_text(encoding="utf-8"))
             pct = max(100, min(400, int(data.get("boost_percent", 100))))
             clarity = bool(data.get("ai_clarity", True))
+            done = bool(data.get("engine_setup_done", False))
             _MEMORY_STATE["boost_percent"] = pct
             _MEMORY_STATE["ai_clarity"] = clarity
-            return pct, clarity
+            _MEMORY_STATE["engine_setup_done"] = done
+            return pct, clarity, done
         except Exception:
             pass
-    return int(_MEMORY_STATE["boost_percent"]), bool(_MEMORY_STATE["ai_clarity"])
+    return (
+        int(_MEMORY_STATE["boost_percent"]),
+        bool(_MEMORY_STATE["ai_clarity"]),
+        bool(_MEMORY_STATE.get("engine_setup_done", False)),
+    )
 
 
-def _save_persisted_state(percent: int, ai_clarity: bool) -> None:
+def _save_persisted_state(percent: int, ai_clarity: bool, engine_setup_done: bool | None = None) -> None:
+    if engine_setup_done is None:
+        _, _, engine_setup_done = _load_persisted_state()
     _MEMORY_STATE["boost_percent"] = percent
     _MEMORY_STATE["ai_clarity"] = ai_clarity
+    _MEMORY_STATE["engine_setup_done"] = bool(engine_setup_done)
     pdir = _pack_dir()
     if pdir.is_dir():
         _state_file().write_text(
             json.dumps(
-                {"boost_percent": percent, "ai_clarity": ai_clarity},
+                {
+                    "boost_percent": percent,
+                    "ai_clarity": ai_clarity,
+                    "engine_setup_done": bool(engine_setup_done),
+                },
                 indent=2,
             ),
             encoding="utf-8",
@@ -132,7 +165,7 @@ def _ensure_apo_include(enable: bool) -> tuple[bool, str]:
             APO_MAIN_CONFIG.write_text(new_text, encoding="utf-8")
         return True, "ok"
     except PermissionError:
-        return False, "admin_required"
+        return False, "Run 'Enable System Audio Engine (Admin)' to grant config write access."
     except Exception as exc:
         return False, str(exc)
 
@@ -140,7 +173,6 @@ def _ensure_apo_include(enable: bool) -> tuple[bool, str]:
 def _apply_dsp_to_disk(percent: int, ai_clarity: bool) -> tuple[bool, str]:
     dsp_text = build_apo_dsp_config(percent, ai_clarity)
 
-    # Always write local preview/active DSP file inside pack folder when installed.
     pdir = _pack_dir()
     if pdir.is_dir():
         try:
@@ -149,7 +181,7 @@ def _apply_dsp_to_disk(percent: int, ai_clarity: bool) -> tuple[bool, str]:
             pass
 
     if not is_apo_installed():
-        return False, "Install Equalizer APO (Admin) to apply system-wide Windows boost"
+        return False, "System Audio Engine not installed. Click 'Enable System Audio Engine (Admin)'."
 
     if percent <= 100:
         _ensure_apo_include(False)
@@ -158,7 +190,7 @@ def _apply_dsp_to_disk(percent: int, ai_clarity: bool) -> tuple[bool, str]:
                 APO_BOOSTER_FILE.unlink(missing_ok=True)
         except Exception:
             pass
-        return True, "Bypassed (100% standard volume)"
+        return True, "Standby (100% standard volume)"
 
     try:
         APO_BOOSTER_FILE.write_text(dsp_text, encoding="utf-8")
@@ -167,26 +199,34 @@ def _apply_dsp_to_disk(percent: int, ai_clarity: bool) -> tuple[bool, str]:
             return False, inc_msg
         return True, f"Active (+{percent_to_db(percent):.1f} dB system-wide)"
     except PermissionError:
-        return False, "admin_required"
+        return False, "Run 'Enable System Audio Engine (Admin)' to grant config write access."
     except Exception as exc:
         return False, str(exc)
 
 
 def get_state() -> dict[str, Any]:
     installed = is_pack_installed()
-    pct, clarity = _load_persisted_state() if installed else (100, True)
+    pct, clarity, done = _load_persisted_state() if installed else (100, True, False)
     apo_ok = is_apo_installed()
-    apo_active = bool(apo_ok and installed and pct > 100 and APO_BOOSTER_FILE.is_file())
+    apo_write = is_apo_writable() if apo_ok else False
+    apo_ready = apo_ok and apo_write
+    if apo_ready and installed and not done:
+        _save_persisted_state(pct, clarity, engine_setup_done=True)
+        done = True
+
+    apo_active = bool(apo_ready and installed and pct > 100 and APO_BOOSTER_FILE.is_file())
     if not installed:
         status_label = "Not installed"
     elif not apo_ok:
         status_label = "System Audio Engine setup needed (Admin)"
+    elif not apo_write:
+        status_label = "Grant audio engine write access (Admin)"
     elif pct <= 100:
         status_label = "Standby (100% standard)"
     elif apo_active:
         status_label = f"Boosting {pct}% (+{percent_to_db(pct):.1f} dB){' • AI Clarity' if clarity else ''}"
     else:
-        status_label = "Enable System Audio Engine (Admin)"
+        status_label = "Ready — move slider to boost"
 
     return {
         "installed": installed,
@@ -194,6 +234,9 @@ def get_state() -> dict[str, Any]:
         "gain_db": percent_to_db(pct),
         "ai_clarity": clarity,
         "apo_installed": apo_ok,
+        "apo_writable": apo_write,
+        "apo_ready": apo_ready,
+        "engine_setup_done": done,
         "apo_active": apo_active,
         "apo_config_path": str(APO_BOOSTER_FILE),
         "active_dsp_path": str(_local_dsp_file()),
@@ -205,11 +248,23 @@ def set_boost(percent: int, ai_clarity: bool | None = None) -> dict[str, Any]:
     if not is_pack_installed():
         return {"ok": False, "message": "Volume Booster pack is not downloaded.", **get_state()}
 
-    _, cur_clarity = _load_persisted_state()
+    _, cur_clarity, done = _load_persisted_state()
     next_pct = max(100, min(400, int(percent)))
     next_clarity = cur_clarity if ai_clarity is None else bool(ai_clarity)
-    _save_persisted_state(next_pct, next_clarity)
     applied, msg = _apply_dsp_to_disk(next_pct, next_clarity)
+
+    # Return clear error when user tries boosting >100% without a working system-wide engine.
+    if next_pct > 100 and not applied:
+        _save_persisted_state(next_pct, next_clarity, engine_setup_done=done)
+        st = get_state()
+        return {
+            "ok": False,
+            "applied_system_wide": False,
+            "message": msg,
+            **st,
+        }
+
+    _save_persisted_state(next_pct, next_clarity, engine_setup_done=(done or applied))
     st = get_state()
     return {
         "ok": True,
@@ -223,6 +278,7 @@ def reset_and_cleanup() -> None:
     """Reset self-boost to 100% and cleanly remove all Equalizer APO includes/files."""
     _MEMORY_STATE["boost_percent"] = 100
     _MEMORY_STATE["ai_clarity"] = True
+    _MEMORY_STATE["engine_setup_done"] = False
     try:
         if is_apo_installed():
             _ensure_apo_include(False)

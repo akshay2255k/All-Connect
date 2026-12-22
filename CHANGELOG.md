@@ -4,6 +4,13 @@ All notable changes to **All Connect** are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.2.5] - 2026-12-22
+
+### Fixed & Upgraded
+- **Unbreakable 24/7 Connection & Auto-Reconnect:** Guarded stale socket `onError`/`onDone` callbacks with `identical(_channel, channel)`, removed stale-generation `_closeSocketOnly()` calls, added `pingInterval = 15s` and `6s` Cloud WS connect timeout, refreshed active transport before skipping LAN probes, handled VPN transport (`TRANSPORT_VPN`), eliminated duplicate `ACTION_START` & reconnect tick loops, tolerated minor clock drift (`180s`) without rate-limit bans, and added IPC error replies & dead-socket pruning on the PC server.
+- **Zero-Blink Windows UI & Additional Features Store Polish:** Added dedicated `_packsUiTick` notifier so `WindowsSelfVolumeBoostCard` never rebuilds/blinks on 2-second polls, only bumped `_mediaUiTick` when media values actually change, moved Android pack storage to persistent `filesDir`, added `threading.Lock` + `is_relative_to()` zip-slip guard in `additional_packs.py`, cached mobile Self Boost slot state, and wrapped `showPowerSheet` in `ListenableBuilder`.
+- **Real Phone 300% & Laptop 400% AI Volume Booster:** Raised Android `LoudnessEnhancer` ceiling to `+1500 mB` (`+15 dB`) with stereo peak-only `DynamicsProcessing` (fixing MBC attenuation cancelling boost), official `ACTION_OPEN/CLOSE_AUDIO_EFFECT_CONTROL_SESSION` tracking + `USAGE_MEDIA`/`USAGE_GAME` filtering on a dedicated executor; added `Device: all`, `apo_writable`/`apo_ready` checks, reliable `setup_equalizer_apo.ps1` with `apo_setup.log`, and permanent auto-hide of the Admin setup button once the system audio engine is active.
+
 ## [1.1.4] - 2026-12-22
 
 ### Added

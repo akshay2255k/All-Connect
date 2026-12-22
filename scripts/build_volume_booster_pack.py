@@ -17,61 +17,119 @@ def main() -> None:
     PACK_OUT.mkdir(parents=True, exist_ok=True)
 
     ai_clarity_eq = {
-        "profile": "all_connect_ai_clarity_v1",
-        "speaker_protection_hpf_hz": 70,
+        "profile": "all_connect_ai_clarity_v2",
+        "speaker_protection_hpf_hz": 75,
         "bands": [
             {"freq_hz": 250, "gain_db": -1.5, "q": 1.0, "purpose": "cut_mud"},
             {"freq_hz": 1800, "gain_db": 2.0, "q": 1.1, "purpose": "vocal_clarity"},
             {"freq_hz": 3500, "gain_db": -1.8, "q": 1.8, "purpose": "tame_harshness"},
             {"freq_hz": 8000, "gain_db": -1.5, "q": 1.5, "purpose": "smooth_sibilance"},
         ],
-        "soft_limiter_ceiling_db": -0.6,
+        "soft_limiter_ceiling_db": -0.5,
     }
 
     android_profile = {
         "max_boost_percent": 300,
-        "loudness_enhancer_max_mb": 954,
+        "loudness_enhancer_max_mb": 1500,
         "dynamics_processing": {
-            "pre_eq_hpf_hz": 70,
-            "clarity_boost_hz": 2000,
+            "channels": 2,
+            "pre_eq_hpf_hz": 90,
+            "clarity_boost_hz": 2200,
             "clarity_boost_db": 2.0,
-            "limiter_attack_ms": 2.0,
-            "limiter_release_ms": 80.0,
-            "limiter_ratio": 12.0,
-            "limiter_threshold_db": -1.0,
+            "mbc_threshold_db": -6.0,
+            "mbc_ratio": 1.8,
+            "mbc_post_gain_db": 2.0,
+            "limiter_threshold_db": -0.5,
         },
     }
 
     windows_apo_template = (
         "# All Connect Volume Booster AI Clarity Template\n"
+        "Device: all\n"
         "Preamp: {gain_db} dB\n"
-        "Filter 1: ON HPQ Fc 70 Hz Q 0.707\n"
+        "Filter 1: ON HPQ Fc 75 Hz Q 0.707\n"
         "Filter 2: ON PK Fc 250 Hz Gain -1.5 dB Q 1.0\n"
         "Filter 3: ON PK Fc 1800 Hz Gain 2.0 dB Q 1.1\n"
         "Filter 4: ON PK Fc 3500 Hz Gain -1.8 dB Q 1.8\n"
         "Filter 5: ON PK Fc 8000 Hz Gain -1.5 dB Q 1.5\n"
+        "Preamp: -0.40 dB\n"
     )
 
-    setup_ps1 = r"""# All Connect - Equalizer APO System Audio Engine Helper (Admin)
-$ErrorActionPreference = 'Stop'
+    setup_ps1 = r"""# All Connect - Equalizer APO System Audio Engine Setup (Admin)
+$ErrorActionPreference = 'Continue'
+$LogDir = Join-Path $env:LOCALAPPDATA 'AllConnect\additional_packs\volume_booster'
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$LogFile = Join-Path $LogDir 'apo_setup.log'
+
+function Write-Log([string]$msg) {
+    $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg"
+    Write-Host $line
+    Add-Content -Path $LogFile -Value $line
+}
+
 $ApoDir = 'C:\Program Files\EqualizerAPO'
-$ApoConfig = Join-Path $ApoDir 'config\config.txt'
-if (Test-Path $ApoConfig) {
-    Write-Host 'Equalizer APO is already installed and ready!' -ForegroundColor Green
-    $cfgDir = Split-Path -Parent $ApoConfig
-    icacls $cfgDir /grant "*S-1-5-32-545:(OI)(CI)M" /T | Out-Null
-    Write-Host 'Granted Users modify permission on Equalizer APO config folder for live slider updates.'
-    Start-Sleep -Seconds 2
-    exit 0
+$ApoConfigDir = Join-Path $ApoDir 'config'
+$ApoConfig = Join-Path $ApoConfigDir 'config.txt'
+$Configurator = Join-Path $ApoDir 'Configurator.exe'
+
+Write-Log 'Starting All Connect System Audio Engine setup...'
+
+if (-not (Test-Path $ApoConfig)) {
+    $installed = $false
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Log 'Installing Equalizer APO via winget...'
+        winget install --id EqualizerAPO.EqualizerAPO -e --silent --accept-package-agreements --accept-source-agreements 2>&1 | Tee-Object -FilePath $LogFile -Append
+        Start-Sleep -Seconds 3
+        $installed = Test-Path $ApoConfig
+    }
+    if (-not $installed) {
+        Write-Log 'winget did not complete installation. Downloading official Equalizer APO 64-bit installer...'
+        $tmpExe = Join-Path $env:TEMP 'EqualizerAPO64-Setup.exe'
+        $urls = @(
+            'https://downloads.sourceforge.net/project/equalizerapo/1.4.2/EqualizerAPO-x64-1.4.2.exe',
+            'https://downloads.sourceforge.net/project/equalizerapo/1.3.2/EqualizerAPO64-1.3.2.exe'
+        )
+        foreach ($u in $urls) {
+            try {
+                Invoke-WebRequest -Uri $u -OutFile $tmpExe -UseBasicParsing -MaximumRedirection 8 -TimeoutSec 60
+                if ((Test-Path $tmpExe) -and (Get-Item $tmpExe).Length -gt 1000000) {
+                    Write-Log "Running silent installer from $u..."
+                    Start-Process -FilePath $tmpExe -ArgumentList '/S' -Wait
+                    Start-Sleep -Seconds 3
+                    if (Test-Path $ApoConfig) { $installed = $true; break }
+                }
+            } catch {
+                Write-Log "Download/install failed from $u : $($_.Exception.Message)"
+            }
+        }
+        Remove-Item -Path $tmpExe -Force -ErrorAction SilentlyContinue
+    }
 }
-Write-Host 'Equalizer APO is not yet installed on this PC.' -ForegroundColor Yellow
-if (Get-Command winget -ErrorAction SilentlyContinue) {
-    Write-Host 'Attempting winget install for Equalizer APO...' -ForegroundColor Cyan
-    winget install --id EqualizerAPO.EqualizerAPO --accept-package-agreements --accept-source-agreements
-} else {
+
+if (-not (Test-Path $ApoConfig)) {
+    Write-Log 'Equalizer APO could not be installed automatically. Opening official download page...'
     Start-Process 'https://sourceforge.net/projects/equalizerapo/'
+    exit 1
 }
-Start-Sleep -Seconds 2
+
+Write-Log 'Granting Users modify permission on Equalizer APO config folder...'
+icacls $ApoConfigDir /grant '*S-1-5-32-545:(OI)(CI)M' /T /C | Out-Null
+
+if (Test-Path $Configurator) {
+    Write-Log 'Launching Equalizer APO Configurator — select your speakers/headphones if prompted, then close.'
+    Start-Process -FilePath $Configurator -Wait
+}
+
+Write-Log 'Restarting Windows Audio service cleanly...'
+try {
+    Restart-Service -Name audiosrv -Force -ErrorAction Stop
+    Write-Log 'Windows Audio service restarted.'
+} catch {
+    Write-Log "Audio service restart note: $($_.Exception.Message)"
+}
+
+Write-Log 'Equalizer APO setup complete!'
+exit 0
 """
 
     pack_manifest = {

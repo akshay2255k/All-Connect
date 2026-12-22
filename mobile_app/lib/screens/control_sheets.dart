@@ -338,20 +338,42 @@ Future<void> showMediaSheet(
   );
 }
 
-class _PhoneSelfBoostSlot extends StatelessWidget {
+class _PhoneSelfBoostSlot extends StatefulWidget {
   const _PhoneSelfBoostSlot();
 
   @override
+  State<_PhoneSelfBoostSlot> createState() => _PhoneSelfBoostSlotState();
+}
+
+class _PhoneSelfBoostSlotState extends State<_PhoneSelfBoostSlot> {
+  bool _installed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    MobilePackStore.packStoreTick.addListener(_check);
+    unawaited(_check());
+  }
+
+  @override
+  void dispose() {
+    MobilePackStore.packStoreTick.removeListener(_check);
+    super.dispose();
+  }
+
+  Future<void> _check() async {
+    final ok = await MobilePackStore.isPackInstalled('volume_booster');
+    if (mounted && ok != _installed) {
+      setState(() => _installed = ok);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return FutureBuilder<bool>(
-      future: MobilePackStore.isPackInstalled('volume_booster'),
-      builder: (context, snap) {
-        if (snap.data != true) return const SizedBox.shrink();
-        return const Padding(
-          padding: EdgeInsets.only(top: 16),
-          child: _PhoneSelfBoostCard(),
-        );
-      },
+    if (!_installed) return const SizedBox.shrink();
+    return const Padding(
+      padding: EdgeInsets.only(top: 16),
+      child: _PhoneSelfBoostCard(),
     );
   }
 }
@@ -369,6 +391,13 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
   bool _aiClarity = true;
   bool _loading = true;
   String _status = 'Standard (100%)';
+  Timer? _dragThrottleTimer;
+
+  @override
+  void dispose() {
+    _dragThrottleTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -424,10 +453,32 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
         'boost_percent': rounded,
         'ai_clarity': clarity,
       });
-      if (res is Map && mounted && res['message'] != null) {
-        setState(() => _status = res['message'].toString());
+      if (res is Map && mounted) {
+        final msg = res['message']?.toString();
+        if (res['ok'] == false) {
+          setState(() => _status = msg ?? 'Boost failed on this device');
+        } else if (msg != null && msg.isNotEmpty) {
+          setState(() => _status = msg);
+        }
       }
-    } catch (_) {}
+    } catch (e) {
+      if (mounted) {
+        setState(() => _status = 'Boost error: $e');
+      }
+    }
+  }
+
+  void _onDragChanged(double v) {
+    setState(() {
+      _boostPct = v;
+      _status = _labelFor(v, _aiClarity);
+    });
+    if (_dragThrottleTimer?.isActive ?? false) return;
+    _dragThrottleTimer = Timer(const Duration(milliseconds: 90), () {
+      if (mounted) {
+        unawaited(_apply(_boostPct, _aiClarity));
+      }
+    });
   }
 
   @override
@@ -506,11 +557,11 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
               min: 100,
               max: 300,
               divisions: 40,
-              onChanged: (v) => setState(() {
-                _boostPct = v;
-                _status = _labelFor(v, _aiClarity);
-              }),
-              onChangeEnd: (v) => _apply(v, _aiClarity),
+              onChanged: _onDragChanged,
+              onChangeEnd: (v) {
+                _dragThrottleTimer?.cancel();
+                unawaited(_apply(v, _aiClarity));
+              },
             ),
           ),
           Padding(
@@ -737,7 +788,9 @@ Future<void> showPowerSheet(
       var statusNote = '';
       var statusOk = true;
 
-      return StatefulBuilder(
+      return ListenableBuilder(
+        listenable: connection,
+        builder: (ctx, _) => StatefulBuilder(
         builder: (ctx, setSheetState) {
           final isOnline = connection.isOnline;
           final hasPaired = connection.pairedPc != null;
@@ -1007,6 +1060,7 @@ Future<void> showPowerSheet(
             ),
           );
         },
+        ),
       );
     },
   );

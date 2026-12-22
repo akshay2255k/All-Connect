@@ -81,11 +81,11 @@ class MobilePackStore {
           'real-time AI Clarity EQ, speaker protection, and soft-limiting anti-distortion.',
       whereToAccessMobile: 'Open Media & Volume → scroll to Self Boost at the bottom',
       icon: Icons.volume_up_rounded,
-      catalogSizeBytes: 1919,
+      catalogSizeBytes: 2712,
       downloadUrl:
           'https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v1.0.0/volume_booster_pack.zip',
       expectedSha256:
-          'dfb7f751c962b9ba1427c1b058f8c085dc3968a1361d50b70dcc943a4d82252f',
+          'ef3eefa0f6c15eb8b35d6aeefaff097bc6da4b72a9aa5887a0f0b31a8b00a4c8',
       downloaded: false,
       installedSizeBytes: 0,
     ),
@@ -94,10 +94,10 @@ class MobilePackStore {
   static Future<Directory> _packsRoot() async {
     String basePath;
     try {
-      final updateDir =
-          await _channel.invokeMethod<String>('getUpdateDownloadDir');
-      if (updateDir != null && updateDir.isNotEmpty) {
-        basePath = File(updateDir).parent.path;
+      final filesDir =
+          await _channel.invokeMethod<String>('getPersistentDataDir');
+      if (filesDir != null && filesDir.isNotEmpty) {
+        basePath = filesDir;
       } else {
         basePath = Directory.systemTemp.path;
       }
@@ -186,7 +186,7 @@ class MobilePackStore {
       final hashSink = Sha256().newHashSink();
       var received = 0;
 
-      await for (final chunk in resp) {
+      await for (final chunk in resp.timeout(const Duration(seconds: 25))) {
         sink.add(chunk);
         hashSink.add(chunk);
         received += chunk.length;

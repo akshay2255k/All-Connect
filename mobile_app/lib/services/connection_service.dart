@@ -2442,6 +2442,8 @@ class ConnectionService extends ChangeNotifier {
       _isConnecting = false;
       _connectingStartedAt = null;
       _connectGen++;
+      _closeSocketOnly(notify: false, stopActiveMedia: false);
+      _finishHandshake(false);
     }
     if (_handlingNetworkSwitch &&
         _networkSwitchStartedAt != null &&
@@ -2466,7 +2468,7 @@ class ConnectionService extends ChangeNotifier {
       }
       return;
     }
-    if (_transferState.active) {
+    if (_transferState.active && isOnline) {
       return;
     }
     _handlingNetworkSwitch = true;
@@ -2928,9 +2930,15 @@ class ConnectionService extends ChangeNotifier {
       _deviceId ??= await _security.getOrCreateDeviceId();
       var pc = _pairedPc!;
 
-      unawaited(_startKeepAliveService('Connecting to ${pc.pcName}...'));
+      unawaited(_updateKeepAliveNotification('Connecting to ${pc.pcName}...'));
 
-      final oldGlobal = _globalWsUrl;
+      try {
+        final t = await _nativeChannel.invokeMethod<String>('getActiveNetworkTransport');
+        if (t != null && t.trim().isNotEmpty) {
+          _activeNetworkTransport = t.trim().toLowerCase();
+        }
+      } catch (_) {}
+
       bool opened = false;
       String attemptedMode = 'local';
       final skipLanProbe = _activeNetworkTransport == 'cellular';
@@ -2949,10 +2957,7 @@ class ConnectionService extends ChangeNotifier {
           'Connecting via Local LAN...',
           timeout: const Duration(milliseconds: 2200),
         );
-        if (myGen != _connectGen) {
-          _closeSocketOnly(notify: false);
-          return false;
-        }
+        if (myGen != _connectGen) return false;
         attemptedMode = 'local';
       }
 
@@ -2960,12 +2965,9 @@ class ConnectionService extends ChangeNotifier {
         opened = await _openSocketUri(
           Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
           'Connecting via Global Cloud...',
-          timeout: const Duration(milliseconds: 3000),
+          timeout: const Duration(milliseconds: 6000),
         );
-        if (myGen != _connectGen) {
-          _closeSocketOnly(notify: false);
-          return false;
-        }
+        if (myGen != _connectGen) return false;
         attemptedMode = 'global';
       }
 
@@ -2992,31 +2994,22 @@ class ConnectionService extends ChangeNotifier {
               'Connecting via Local LAN...',
               timeout: const Duration(milliseconds: 2200),
             );
-            if (myGen != _connectGen) {
-              _closeSocketOnly(notify: false);
-              return false;
-            }
+            if (myGen != _connectGen) return false;
             attemptedMode = 'local';
           }
-          if (!opened &&
-              _globalWsUrl.isNotEmpty &&
-              _globalWsUrl != oldGlobal) {
+          if (!opened && _globalWsUrl.isNotEmpty) {
             opened = await _openSocketUri(
               Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
               'Connecting via Global Cloud...',
-              timeout: const Duration(seconds: 5),
+              timeout: const Duration(milliseconds: 6000),
             );
-            if (myGen != _connectGen) {
-              _closeSocketOnly(notify: false);
-              return false;
-            }
+            if (myGen != _connectGen) return false;
             attemptedMode = 'global';
           }
         }
       }
 
       if (myGen != _connectGen) {
-        _closeSocketOnly(notify: false);
         return false;
       }
 
@@ -3091,8 +3084,8 @@ class ConnectionService extends ChangeNotifier {
       if (pc == null) return;
       if (await _isLocalReachable(pc)) {
         _localProbeTimer?.cancel();
-        _closeSocketOnly(notify: false);
-        unawaited(connectToSavedPc());
+        _closeSocketOnly(notify: false, stopActiveMedia: false);
+        unawaited(connectToSavedPc(supersede: true));
       }
     });
   }
@@ -4509,7 +4502,7 @@ class ConnectionService extends ChangeNotifier {
     unawaited(_stopKeepAliveService());
   }
 
-  void _closeSocketOnly({bool notify = true}) {
+  void _closeSocketOnly({bool notify = true, bool stopActiveMedia = false}) {
     final pendingPower = _powerAckCompleter;
     _powerAckCompleter = null;
     if (pendingPower != null && !pendingPower.isCompleted) {
@@ -4557,12 +4550,14 @@ class ConnectionService extends ChangeNotifier {
     _vlcCinemaDurationSec = 0.0;
     _vlcCinemaFileSize = 0;
     _vlcNeedsRestart = false;
-    unawaited(
-      _nativeChannel.invokeMethod<bool>('stopScreenCast').catchError((_) => false),
-    );
-    unawaited(
-      _nativeChannel.invokeMethod<bool>('stopPhoneCamera').catchError((_) => false),
-    );
+    if (stopActiveMedia) {
+      unawaited(
+        _nativeChannel.invokeMethod<bool>('stopScreenCast').catchError((_) => false),
+      );
+      unawaited(
+        _nativeChannel.invokeMethod<bool>('stopPhoneCamera').catchError((_) => false),
+      );
+    }
     if (notify) {
       notifyListeners();
     }
@@ -4580,27 +4575,44 @@ class ConnectionService extends ChangeNotifier {
 
     WebSocketChannel? channel;
     try {
-      final rawWs = await WebSocket.connect(
+      final connectFut = WebSocket.connect(
         uri.toString(),
         compression: CompressionOptions.compressionOff,
-      ).timeout(timeout);
+      );
+      var timedOut = false;
+      final rawWs = await connectFut.timeout(
+        timeout,
+        onTimeout: () {
+          timedOut = true;
+          throw TimeoutException('WebSocket connect timed out');
+        },
+      );
+      if (timedOut) {
+        try {
+          await rawWs.close();
+        } catch (_) {}
+        return false;
+      }
+      rawWs.pingInterval = const Duration(seconds: 15);
       channel = IOWebSocketChannel(rawWs);
       _channel = channel;
       _lastServerActivity = DateTime.now();
       _subscription = channel.stream.listen(
         _onRawMessage,
         onError: (_) {
+          if (!identical(_channel, channel)) return;
           if (_appServiceEnabled) {
             _statusMessage = 'Reconnecting...';
           }
-          _closeSocketOnly(notify: true);
+          _closeSocketOnly(notify: true, stopActiveMedia: false);
           _scheduleAutoReconnect();
         },
         onDone: () {
+          if (!identical(_channel, channel)) return;
           if (_appServiceEnabled && !_manualDisconnect) {
             _statusMessage = 'Reconnecting...';
           }
-          _closeSocketOnly(notify: true);
+          _closeSocketOnly(notify: true, stopActiveMedia: false);
           _scheduleAutoReconnect();
         },
       );
@@ -4639,7 +4651,12 @@ class ConnectionService extends ChangeNotifier {
     if (!_appServiceEnabled || raw is! String) {
       return;
     }
-    final decoded = jsonDecode(raw);
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      return;
+    }
     if (decoded is! JsonMap) {
       return;
     }
@@ -4748,9 +4765,20 @@ class ConnectionService extends ChangeNotifier {
 
   Future<void> _handleAuthResponse(JsonMap msg) async {
     if (msg['ok'] != true) {
-      _statusMessage = (msg['message'] as String?) ?? 'Reconnect failed';
+      final errMsg = (msg['message'] as String?) ?? 'Reconnect failed';
+      _statusMessage = errMsg;
       _finishHandshake(false);
-      _closeSocketOnly(notify: true);
+      _closeSocketOnly(notify: true, stopActiveMedia: false);
+      final retryMatch = RegExp(r'Retry in (\d+)s', caseSensitive: false).firstMatch(errMsg);
+      if (retryMatch != null) {
+        final sec = (int.tryParse(retryMatch.group(1)!) ?? 5).clamp(2, 60);
+        _reconnectTimer?.cancel();
+        _reconnectTimer = Timer(Duration(seconds: sec), () {
+          if (_appServiceEnabled && !_manualDisconnect && !isOnline && _pairedPc != null) {
+            unawaited(connectToSavedPc(supersede: true));
+          }
+        });
+      }
       return;
     }
 
@@ -5235,9 +5263,9 @@ class ConnectionService extends ChangeNotifier {
       }
       final idleSec = DateTime.now().difference(_lastServerActivity).inSeconds;
       if (idleSec >= 25) {
-        _statusMessage = 'Switching network...';
-        _closeSocketOnly(notify: true);
-        unawaited(connectToSavedPc());
+        _statusMessage = 'Reconnecting...';
+        _closeSocketOnly(notify: true, stopActiveMedia: false);
+        unawaited(connectToSavedPc(supersede: true));
         return;
       }
       _sendEncrypted({'action': 'heartbeat'});

@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import threading
 import time
 from typing import Any
 import urllib.request
@@ -15,6 +16,7 @@ from app_paths import get_data_dir
 
 PACKS_ROOT = get_data_dir() / "additional_packs"
 STATE_FILE = PACKS_ROOT / "registry_state.json"
+_PACK_LOCK = threading.Lock()
 
 PACK_CATALOG: list[dict[str, Any]] = [
     {
@@ -22,9 +24,9 @@ PACK_CATALOG: list[dict[str, Any]] = [
         "name": "Volume Booster",
         "version": "1.0.0",
         "icon": "volume_up",
-        "catalog_size_bytes": 1919,
+        "catalog_size_bytes": 2712,
         "archive_name": "volume_booster_pack.zip",
-        "sha256": "dfb7f751c962b9ba1427c1b058f8c085dc3968a1361d50b70dcc943a4d82252f",
+        "sha256": "ef3eefa0f6c15eb8b35d6aeefaff097bc6da4b72a9aa5887a0f0b31a8b00a4c8",
         "download_url": (
             "https://raw.githubusercontent.com/akshay2255k/All-Connect/"
             "main/packs/volume_booster/v1.0.0/volume_booster_pack.zip"
@@ -143,101 +145,105 @@ def list_packs() -> list[dict[str, Any]]:
 
 
 def install_pack(pack_id: str) -> tuple[bool, str, dict[str, Any]]:
-    catalog_item = next((p for p in PACK_CATALOG if p["id"] == pack_id), None)
-    if catalog_item is None:
-        return False, f"Unknown feature pack: {pack_id}", {"packs": list_packs()}
+    with _PACK_LOCK:
+        catalog_item = next((p for p in PACK_CATALOG if p["id"] == pack_id), None)
+        if catalog_item is None:
+            return False, f"Unknown feature pack: {pack_id}", {"packs": list_packs()}
 
-    try:
-        archive_bytes, source = _fetch_pack_archive_bytes(catalog_item)
-    except Exception as exc:
-        return False, f"Failed to fetch {catalog_item['name']}: {exc}", {"packs": list_packs()}
-
-    PACKS_ROOT.mkdir(parents=True, exist_ok=True)
-    tmp_zip = PACKS_ROOT / f".{pack_id}.tmp.zip"
-    pack_dir = PACKS_ROOT / pack_id
-    try:
-        tmp_zip.write_bytes(archive_bytes)
-        if pack_dir.exists():
-            shutil.rmtree(pack_dir)
-        pack_dir.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(tmp_zip, "r") as zf:
-            # Safe extraction (prevent zip-slip)
-            root_resolved = pack_dir.resolve()
-            for info in zf.infolist():
-                target = (pack_dir / info.filename).resolve()
-                if not str(target).startswith(str(root_resolved)):
-                    raise ValueError(f"Unsafe zip entry: {info.filename}")
-            zf.extractall(pack_dir)
-    except Exception as exc:
-        if pack_dir.exists():
-            shutil.rmtree(pack_dir, ignore_errors=True)
-        return False, f"Failed to extract {catalog_item['name']}: {exc}", {"packs": list_packs()}
-    finally:
-        tmp_zip.unlink(missing_ok=True)
-
-    installed_at = int(time.time())
-    state = _load_state()
-    state[pack_id] = {
-        "active": True,
-        "version": catalog_item["version"],
-        "installed_at": installed_at,
-        "source": source,
-    }
-    _save_state(state)
-
-    if pack_id == "volume_booster":
         try:
-            import volume_booster
+            archive_bytes, source = _fetch_pack_archive_bytes(catalog_item)
+        except Exception as exc:
+            return False, f"Failed to fetch {catalog_item['name']}: {exc}", {"packs": list_packs()}
 
-            volume_booster.set_boost(100, ai_clarity=True)
-        except Exception:
-            pass
+        PACKS_ROOT.mkdir(parents=True, exist_ok=True)
+        tmp_zip = PACKS_ROOT / f".{pack_id}.tmp.zip"
+        pack_dir = PACKS_ROOT / pack_id
+        try:
+            tmp_zip.write_bytes(archive_bytes)
+            if pack_dir.exists():
+                shutil.rmtree(pack_dir)
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                root_resolved = pack_dir.resolve()
+                for info in zf.infolist():
+                    target = (pack_dir / info.filename).resolve()
+                    if not target.is_relative_to(root_resolved):
+                        raise ValueError(f"Unsafe zip entry: {info.filename}")
+                zf.extractall(pack_dir)
+        except Exception as exc:
+            if pack_dir.exists():
+                shutil.rmtree(pack_dir, ignore_errors=True)
+            return False, f"Failed to extract {catalog_item['name']}: {exc}", {"packs": list_packs()}
+        finally:
+            tmp_zip.unlink(missing_ok=True)
 
-    installed_bytes = _dir_size_bytes(pack_dir)
-    return (
-        True,
-        f"{catalog_item['name']} downloaded & verified successfully!",
-        {
-            "pack_id": pack_id,
+        installed_at = int(time.time())
+        state = _load_state()
+        state[pack_id] = {
+            "active": True,
+            "version": catalog_item["version"],
+            "installed_at": installed_at,
             "source": source,
-            "installed_size_bytes": installed_bytes,
-            "size_label": _format_bytes(installed_bytes),
-            "packs": list_packs(),
-        },
-    )
+        }
+        _save_state(state)
+
+        if pack_id == "volume_booster":
+            try:
+                import volume_booster
+
+                volume_booster.set_boost(100, ai_clarity=True)
+            except Exception:
+                pass
+
+        installed_bytes = _dir_size_bytes(pack_dir)
+        return (
+            True,
+            f"{catalog_item['name']} downloaded & verified successfully!",
+            {
+                "pack_id": pack_id,
+                "source": source,
+                "installed_size_bytes": installed_bytes,
+                "size_label": _format_bytes(installed_bytes),
+                "packs": list_packs(),
+            },
+        )
 
 
 def uninstall_pack(pack_id: str) -> tuple[bool, str, dict[str, Any]]:
-    catalog_item = next((p for p in PACK_CATALOG if p["id"] == pack_id), None)
-    if catalog_item is None:
-        return False, f"Unknown feature pack: {pack_id}", {"packs": list_packs()}
+    with _PACK_LOCK:
+        catalog_item = next((p for p in PACK_CATALOG if p["id"] == pack_id), None)
+        if catalog_item is None:
+            return False, f"Unknown feature pack: {pack_id}", {"packs": list_packs()}
 
-    if pack_id == "volume_booster":
-        try:
-            import volume_booster
+        if pack_id == "volume_booster":
+            try:
+                import volume_booster
 
-            volume_booster.reset_and_cleanup()
-        except Exception:
-            pass
+                volume_booster.reset_and_cleanup()
+            except Exception:
+                pass
 
-    pack_dir = PACKS_ROOT / pack_id
-    freed_bytes = _dir_size_bytes(pack_dir)
-    if pack_dir.exists():
-        shutil.rmtree(pack_dir, ignore_errors=False)
+        pack_dir = PACKS_ROOT / pack_id
+        freed_bytes = _dir_size_bytes(pack_dir)
+        if pack_dir.exists():
+            try:
+                shutil.rmtree(pack_dir, ignore_errors=False)
+            except PermissionError as exc:
+                return False, f"Could not remove pack files ({exc}).", {"packs": list_packs()}
 
-    remaining = _dir_size_bytes(pack_dir)
-    state = _load_state()
-    state.pop(pack_id, None)
-    _save_state(state)
+        remaining = _dir_size_bytes(pack_dir)
+        state = _load_state()
+        state.pop(pack_id, None)
+        _save_state(state)
 
-    return (
-        remaining == 0 and not pack_dir.exists(),
-        f"{catalog_item['name']} uninstalled ({_format_bytes(freed_bytes)} freed).",
-        {
-            "pack_id": pack_id,
-            "freed_bytes": freed_bytes,
-            "freed_label": _format_bytes(freed_bytes),
-            "remaining_bytes": remaining,
-            "packs": list_packs(),
-        },
-    )
+        return (
+            remaining == 0 and not pack_dir.exists(),
+            f"{catalog_item['name']} uninstalled ({_format_bytes(freed_bytes)} freed).",
+            {
+                "pack_id": pack_id,
+                "freed_bytes": freed_bytes,
+                "freed_label": _format_bytes(freed_bytes),
+                "remaining_bytes": remaining,
+                "packs": list_packs(),
+            },
+        )

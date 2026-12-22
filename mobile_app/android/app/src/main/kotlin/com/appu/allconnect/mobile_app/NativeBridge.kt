@@ -1426,6 +1426,9 @@ object NativeBridge {
                     if (!dir.exists()) dir.mkdirs()
                     result.success(dir.absolutePath)
                 }
+                "getPersistentDataDir" -> {
+                    result.success(appCtx.filesDir.absolutePath)
+                }
                 "installApk" -> {
                     val filePath = call.argument<String>("filePath") ?: ""
                     val apkFile = java.io.File(filePath)
@@ -1514,7 +1517,7 @@ object NativeBridge {
                                 while (entry != null) {
                                     val outFile = java.io.File(targetRoot, entry.name)
                                     val canonicalOut = outFile.canonicalPath
-                                    if (!canonicalOut.startsWith(canonicalRoot)) {
+                                    if (!canonicalOut.startsWith(canonicalRoot) && canonicalOut != targetRoot.canonicalPath) {
                                         throw SecurityException("Unsafe zip entry: ${entry.name}")
                                     }
                                     if (entry.isDirectory) {

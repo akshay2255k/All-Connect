@@ -286,6 +286,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   bool _mediaBusy = false;
   Timer? _volumeDebounce;
   final ValueNotifier<int> _mediaUiTick = ValueNotifier<int>(0);
+  final ValueNotifier<int> _packsUiTick = ValueNotifier<int>(0);
 
   final WindowsUpdateService _updateService = WindowsUpdateService();
 
@@ -382,6 +383,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     _callDurationTimer?.cancel();
     _volumeDebounce?.cancel();
     _mediaUiTick.dispose();
+    _packsUiTick.dispose();
     _updateService.dispose();
     _closeScreenViewerSocket();
     for (final c in _replyControllers.values) {
@@ -846,22 +848,42 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         }
         final mediaMap = status['phone_media_state'];
         if (mediaMap is Map) {
-          _phoneMediaHasSession = mediaMap['has_session'] == true;
-          _phoneMediaPlaying = mediaMap['is_playing'] == true;
-          _phoneMediaTitle = (mediaMap['title'] ?? '').toString();
-          _phoneMediaArtist = (mediaMap['artist'] ?? '').toString();
-          _phoneMediaApp = (mediaMap['app_name'] ?? '').toString();
-          _phoneMediaNotifAccess = mediaMap['notification_access'] == true;
-          _ringerMode = (mediaMap['ringer_mode'] ?? _ringerMode).toString();
-          if (!_draggingMediaSlider && mediaMap['media_volume'] is num) {
-            _mediaVolumePct =
-                (mediaMap['media_volume'] as num).toDouble().clamp(0, 100);
+          final nextHas = mediaMap['has_session'] == true;
+          final nextPlaying = mediaMap['is_playing'] == true;
+          final nextTitle = (mediaMap['title'] ?? '').toString();
+          final nextArtist = (mediaMap['artist'] ?? '').toString();
+          final nextApp = (mediaMap['app_name'] ?? '').toString();
+          final nextNotif = mediaMap['notification_access'] == true;
+          final nextRinger = (mediaMap['ringer_mode'] ?? _ringerMode).toString();
+          final nextMediaVol = (!_draggingMediaSlider && mediaMap['media_volume'] is num)
+              ? (mediaMap['media_volume'] as num).toDouble().clamp(0.0, 100.0)
+              : _mediaVolumePct;
+          final nextRingVol = (!_draggingRingSlider && mediaMap['ring_volume'] is num)
+              ? (mediaMap['ring_volume'] as num).toDouble().clamp(0.0, 100.0)
+              : _ringVolumePct;
+
+          final mediaChanged = nextHas != _phoneMediaHasSession ||
+              nextPlaying != _phoneMediaPlaying ||
+              nextTitle != _phoneMediaTitle ||
+              nextArtist != _phoneMediaArtist ||
+              nextApp != _phoneMediaApp ||
+              nextNotif != _phoneMediaNotifAccess ||
+              nextRinger != _ringerMode ||
+              (nextMediaVol - _mediaVolumePct).abs() > 0.1 ||
+              (nextRingVol - _ringVolumePct).abs() > 0.1;
+
+          _phoneMediaHasSession = nextHas;
+          _phoneMediaPlaying = nextPlaying;
+          _phoneMediaTitle = nextTitle;
+          _phoneMediaArtist = nextArtist;
+          _phoneMediaApp = nextApp;
+          _phoneMediaNotifAccess = nextNotif;
+          _ringerMode = nextRinger;
+          _mediaVolumePct = nextMediaVol;
+          _ringVolumePct = nextRingVol;
+          if (mediaChanged) {
+            _mediaUiTick.value++;
           }
-          if (!_draggingRingSlider && mediaMap['ring_volume'] is num) {
-            _ringVolumePct =
-                (mediaMap['ring_volume'] as num).toDouble().clamp(0, 100);
-          }
-          _mediaUiTick.value++;
         }
         final unlockStatus = status['unlock_status'];
         if (unlockStatus is Map) {
@@ -1459,13 +1481,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                         onLocalChange: () => setDlgState(() {}),
                       ),
                     ),
-                    ValueListenableBuilder<int>(
-                      valueListenable: _mediaUiTick,
-                      builder: (_, _, _) => WindowsSelfVolumeBoostCard(
-                        key: ValueKey(_mediaUiTick.value),
-                        sendIpc: _sendIpc,
-                        onBanner: _showBanner,
-                      ),
+                    WindowsSelfVolumeBoostCard(
+                      packsTick: _packsUiTick,
+                      sendIpc: _sendIpc,
+                      onBanner: _showBanner,
                     ),
                   ],
                 ),
@@ -3777,10 +3796,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
       4 => _buildMessagesWorkspace(cs, isDark),
       5 => _buildAppsWorkspace(cs, isDark),
       7 => AdditionalFeaturesView(
+        key: const ValueKey('additional_features_tab'),
         sendIpc: _sendIpc,
         onBanner: _showBanner,
         onPacksChanged: () {
-          _mediaUiTick.value++;
+          _packsUiTick.value++;
         },
       ),
       _ => _buildSettingsWorkspace(cs, isDark),

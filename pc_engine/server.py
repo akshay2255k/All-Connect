@@ -788,12 +788,18 @@ class AllConnectServer:
 
     async def _forward_to_phone(self, payload: dict) -> bool:
         sent = False
+        dead: list[str] = []
         for dev_id, ws in list(self.connected_clients.items()):
             try:
                 await self._send_encrypted(ws, dev_id, payload)
                 sent = True
+            except websockets.exceptions.ConnectionClosed:
+                dead.append(dev_id)
             except Exception:
-                pass
+                dead.append(dev_id)
+        for dev_id in dead:
+            self.connected_clients.pop(dev_id, None)
+            self.client_modes.pop(dev_id, None)
         return sent
 
     async def _request_from_phone(self, payload: dict, timeout: float = 12.0) -> dict:
@@ -2653,8 +2659,13 @@ class AllConnectServer:
 
             writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
             await writer.drain()
-        except Exception:
-            pass
+        except Exception as exc:
+            try:
+                err_resp = json.dumps({"ok": False, "message": str(exc)}) + "\n"
+                writer.write(err_resp.encode("utf-8"))
+                await writer.drain()
+            except Exception:
+                pass
         finally:
             try:
                 writer.close()
@@ -4818,9 +4829,11 @@ class AllConnectServer:
                             continue
 
                         now = int(time.time())
-                        client_ts = int(hello.get("ts", 0))
-                        if hello.get("action") != "hello" or abs(now - client_ts) > 90:
-                            self.security.rate_limiter.record_failure(peer_ip)
+                        try:
+                            client_ts = int(hello.get("ts", 0) or 0)
+                        except (TypeError, ValueError):
+                            client_ts = 0
+                        if hello.get("action") != "hello" or abs(now - client_ts) > 180:
                             await websocket.send(
                                 json.dumps({"type": "auth_response", "ok": False, "message": "Expired authentication packet"})
                             )
