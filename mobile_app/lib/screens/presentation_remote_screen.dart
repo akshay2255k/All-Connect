@@ -28,6 +28,13 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
   @override
   void initState() {
     super.initState();
+    final caps = widget.connection.deviceCapabilities;
+    if (caps.isNotEmpty &&
+        caps['has_gyroscope'] == false &&
+        caps['has_rotation_vector'] == false) {
+      _touchAimMode = true;
+      _lastActionLabel = 'No Gyroscope detected — Touch Pointer Mode active';
+    }
     unawaited(widget.connection.setPresentationMode(active: true, laser: false));
     _keySub = widget.connection.presentationKeyStream.listen((dir) {
       if (!mounted) return;

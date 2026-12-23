@@ -1,6 +1,11 @@
 # Keep All Connect Android native classes, callbacks & JNI bridges
 -keep class com.appu.allconnect.mobile_app.** { *; }
 -keepclassmembers class com.appu.allconnect.mobile_app.** { *; }
+-keep class com.appu.allconnect.mobile_app.ScreenControlAccessibilityService { *; }
+-keep class com.appu.allconnect.mobile_app.ClipboardAccessibilityService { *; }
+-keep class com.appu.allconnect.mobile_app.KeepAliveService { *; }
+-keep class com.appu.allconnect.mobile_app.VolumeBoosterEngine { *; }
+-keep class com.appu.allconnect.mobile_app.NativeBridge { *; }
 
 # Keep manifest-referenced Android components & FileProvider intact under R8
 -keep class androidx.core.content.FileProvider { *; }

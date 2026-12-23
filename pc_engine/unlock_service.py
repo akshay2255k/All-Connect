@@ -928,6 +928,57 @@ class UnlockTcpServer:
                 await self._send_http_json(writer, 200, health_payload)
                 return
 
+            if method == "POST" and clean_path == "/internal/audio-toggle":
+                is_strict_local = (
+                    peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                    and "cf-connecting-ip" not in headers
+                    and "x-forwarded-for" not in headers
+                )
+                if not is_strict_local:
+                    await self._send_http_json(writer, 403, {"ok": False, "error": "Forbidden"})
+                    return
+                try:
+                    body_json = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+                except Exception:
+                    body_json = {}
+                act = str((body_json or {}).get("action", "")).strip().lower()
+                if act not in ("enable", "disable"):
+                    await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid action"})
+                    return
+                apo_dir = PROGRAMDATA_DIR / "audio_apo"
+                script = apo_dir / ("register_audio_apo.ps1" if act == "enable" else "unregister_audio_apo.ps1")
+                if not script.is_file():
+                    await self._send_http_json(writer, 404, {"ok": False, "error": "Audio engine script not staged"})
+                    return
+                backup = apo_dir / "oem_audio_original_backup.json"
+                args = [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script),
+                    "-BackupPath",
+                    str(backup),
+                    "-Silent",
+                ]
+                if act == "disable":
+                    args.append("-DetachOnly")
+                try:
+                    kw: dict = {"capture_output": True, "text": True, "timeout": 25}
+                    if sys.platform == "win32":
+                        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+                    proc = await asyncio.to_thread(subprocess.run, args, **kw)
+                    ok_toggle = proc.returncode == 0
+                    await self._send_http_json(
+                        writer,
+                        200 if ok_toggle else 500,
+                        {"ok": ok_toggle, "action": act, "rc": proc.returncode},
+                    )
+                except Exception as exc:
+                    await self._send_http_json(writer, 500, {"ok": False, "error": str(exc)})
+                return
+
             if method == "POST" and clean_path == "/unlock":
                 try:
                     body_json = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}

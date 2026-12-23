@@ -80,6 +80,11 @@ class ScreenControlAccessibilityService : AccessibilityService() {
             }
         }
 
+        fun toggleQuickSettingsTile(kind: String): Boolean {
+            val svc = instance ?: return false
+            return svc.performQsTileToggle(kind)
+        }
+
         fun handleUniversalInput(args: Map<String, Any?>): Boolean {
             val svc = instance ?: return false
             if (!AppPowerState.isBgPrefEnabled(svc, "bg_remote_touch")) return false
@@ -140,56 +145,95 @@ class ScreenControlAccessibilityService : AccessibilityService() {
     private var cursorY: Float = -1f
     private val hideCursorRunnable = Runnable { removeCursorOverlay() }
 
+    override fun onCreate() {
+        try {
+            super.onCreate()
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onServiceConnected() {
-        super.onServiceConnected()
+        try {
+            super.onServiceConnected()
+        } catch (_: Throwable) {
+        }
         instance = this
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
- // UPI / Banking app Screen Mirroring 
-        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && ScreenCastService.isCasting) {
-            val pkg = event.packageName?.toString()?.lowercase() ?: return
-            val isUpiOrBank = pkg == "com.google.android.apps.nbu.paisa.user" ||
-                pkg == "com.phonepe.app" ||
-                pkg == "net.one97.paytm" ||
-                pkg == "in.org.npci.upiapp" ||
-                pkg == "com.dreamplug.androidapp" ||
-                pkg == "com.csam.icici.bank.imobile" ||
-                pkg == "com.sbi.lotusintouch" ||
-                pkg == "com.axis.mobile" ||
-                pkg == "com.snapwork.hdfc"
-            if (isUpiOrBank) {
-                try {
-                    startService(
-                        android.content.Intent(this, ScreenCastService::class.java).apply {
-                            action = ScreenCastService.ACTION_STOP
-                        }
-                    )
-                    NativeBridge.methodChannel?.invokeMethod(
-                        "onScreenCastStatus",
-                        mapOf(
-                            "active" to false,
-                            "w" to 0,
-                            "h" to 0,
-                            "message" to "Screen mirroring paused for UPI/Banking privacy"
+        try {
+            // UPI / Banking app Screen Mirroring 
+            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && ScreenCastService.isCasting) {
+                val pkg = event.packageName?.toString()?.lowercase() ?: return
+                val isUpiOrBank = pkg == "com.google.android.apps.nbu.paisa.user" ||
+                    pkg == "com.phonepe.app" ||
+                    pkg == "net.one97.paytm" ||
+                    pkg == "in.org.npci.upiapp" ||
+                    pkg == "com.dreamplug.androidapp" ||
+                    pkg == "com.csam.icici.bank.imobile" ||
+                    pkg == "com.sbi.lotusintouch" ||
+                    pkg == "com.axis.mobile" ||
+                    pkg == "com.snapwork.hdfc"
+                if (isUpiOrBank) {
+                    try {
+                        startService(
+                            android.content.Intent(this, ScreenCastService::class.java).apply {
+                                action = ScreenCastService.ACTION_STOP
+                            }
                         )
-                    )
-                } catch (_: Exception) {
+                        NativeBridge.methodChannel?.invokeMethod(
+                            "onScreenCastStatus",
+                            mapOf(
+                                "active" to false,
+                                "w" to 0,
+                                "h" to 0,
+                                "message" to "Screen mirroring paused for UPI/Banking privacy"
+                            )
+                        )
+                    } catch (_: Exception) {
+                    }
                 }
             }
+        } catch (_: Throwable) {
         }
     }
 
     override fun onInterrupt() {
+        try {
+            // Keep service alive cleanly
+        } catch (_: Throwable) {
+        }
     }
 
-    override fun onDestroy() {
-        uiHandler.removeCallbacks(hideCursorRunnable)
-        removeCursorOverlay()
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        try {
+            uiHandler.removeCallbacks(hideCursorRunnable)
+            removeCursorOverlay()
+        } catch (_: Throwable) {
+        }
         if (instance === this) {
             instance = null
         }
-        super.onDestroy()
+        return try {
+            super.onUnbind(intent)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            uiHandler.removeCallbacks(hideCursorRunnable)
+            removeCursorOverlay()
+        } catch (_: Throwable) {
+        }
+        if (instance === this) {
+            instance = null
+        }
+        try {
+            super.onDestroy()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun ensureCursorInitialized() {
@@ -574,5 +618,64 @@ class ScreenControlAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
             false
         }
+    }
+
+    fun performQsTileToggle(kind: String): Boolean {
+        val mfgLow = (Build.MANUFACTURER ?: "").lowercase()
+        val brandLow = (Build.BRAND ?: "").lowercase()
+        val isColorOs = mfgLow.contains("realme") || mfgLow.contains("oppo") ||
+            mfgLow.contains("oneplus") || brandLow.contains("realme") || brandLow.contains("oppo")
+        val isOneUi = mfgLow.contains("samsung")
+        val keywords = when (kind.lowercase()) {
+            "wifi" -> if (isOneUi) listOf("wi-fi", "wifi") else listOf("wi-fi", "wifi", "internet", "wlan")
+            "bluetooth" -> listOf("bluetooth")
+            "hotspot" -> when {
+                isColorOs -> listOf("personal hotspot", "hotspot", "mobile hotspot", "tethering")
+                isOneUi -> listOf("mobile hotspot", "hotspot", "tethering")
+                else -> listOf("hotspot", "personal hotspot", "mobile hotspot", "tethering")
+            }
+            else -> return false
+        }
+        return try {
+            performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            Thread.sleep(480)
+            val root = rootInActiveWindow ?: return false
+            val target = findQsNode(root, keywords)
+            val clicked = if (target != null) {
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } else {
+                false
+            }
+            Thread.sleep(160)
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            clicked
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun findQsNode(
+        node: AccessibilityNodeInfo?,
+        keywords: List<String>,
+        depth: Int = 0
+    ): AccessibilityNodeInfo? {
+        if (node == null || depth > 10) return null
+        val text = (node.text?.toString() ?: "").lowercase()
+        val desc = (node.contentDescription?.toString() ?: "").lowercase()
+        val matches = keywords.any { kw -> text.contains(kw) || desc.contains(kw) }
+        if (matches) {
+            var cur: AccessibilityNodeInfo? = node
+            var hops = 0
+            while (cur != null && hops < 4) {
+                if (cur.isClickable) return cur
+                cur = cur.parent
+                hops++
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val hit = findQsNode(node.getChild(i), keywords, depth + 1)
+            if (hit != null) return hit
+        }
+        return null
     }
 }

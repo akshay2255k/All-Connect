@@ -11,14 +11,17 @@ $LogDir = Join-Path $env:LOCALAPPDATA 'AllConnect\additional_packs\volume_booste
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $LogFile = Join-Path $LogDir 'apo_setup.log'
 
+$InstallDir = Join-Path $env:ProgramData 'AllConnect\audio_apo'
+$DllDest = Join-Path $InstallDir 'AllConnectAudioAPO.dll'
 if (-not $BackupPath) {
-    $BackupPath = Join-Path $LogDir 'fx_backup.json'
+    $BackupPath = Join-Path $InstallDir 'oem_audio_original_backup.json'
 }
 if (-not $DllSource) {
     $ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
     $candidates = @(
         (Join-Path $ScriptRoot '..\AllConnectAudioAPO.dll'),
         (Join-Path $ScriptRoot 'AllConnectAudioAPO.dll'),
+        $DllDest,
         (Join-Path $LogDir 'AllConnectAudioAPO.dll')
     )
     foreach ($c in $candidates) {
@@ -29,10 +32,9 @@ if (-not $DllSource) {
 function Write-Log([string]$msg) {
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg"
     if (-not $Silent) { Write-Host $line }
-    Add-Content -Path $LogFile -Value $line
+    Add-Content -Path $LogFile -Value $line -Encoding UTF8
 }
 
-# Enable SeTakeOwnershipPrivilege + SeRestorePrivilege so Administrators can update MMDevices\...\FxProperties
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -102,17 +104,64 @@ function Grant-FxKeyWriteAccess([string]$subKeyPath) {
     return $true
 }
 
+function Endpoint-HasOurClsid($regItem) {
+    if ($null -eq $regItem) { return $false }
+    foreach ($valName in $regItem.GetValueNames()) {
+        $val = $regItem.GetValue($valName, $null)
+        if ($val -is [string[]]) {
+            foreach ($s in $val) {
+                if ([string]$s -and ([string]$s).ToUpperInvariant().Contains($Clsid.ToUpperInvariant())) { return $true }
+            }
+        } elseif ($val -is [string]) {
+            if ($val.ToUpperInvariant().Contains($Clsid.ToUpperInvariant())) { return $true }
+        }
+    }
+    return $false
+}
+
+function Serialize-FxProperties($regItem) {
+    $values = @{}
+    if ($null -eq $regItem) { return $values }
+    foreach ($valName in $regItem.GetValueNames()) {
+        $kind = $regItem.GetValueKind($valName).ToString()
+        $raw = $regItem.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($kind -eq 'Binary' -and $raw -is [byte[]]) {
+            $values[$valName] = @{ kind = $kind; value = [Convert]::ToBase64String($raw) }
+        } elseif ($kind -eq 'MultiString') {
+            $arr = @()
+            if ($raw -is [string[]]) { $arr = @($raw) }
+            elseif ($null -ne $raw) { $arr = @([string]$raw) }
+            $values[$valName] = @{ kind = $kind; value = $arr }
+        } else {
+            $values[$valName] = @{ kind = $kind; value = $raw }
+        }
+    }
+    return $values
+}
+
 Write-Log "Starting AllConnectAudioAPO registration (source=$DllSource)..."
 if (-not $DllSource -or -not (Test-Path $DllSource)) {
     Write-Log "ERROR: AllConnectAudioAPO.dll not found."
     exit 1
 }
 
-$InstallDir = Join-Path $env:ProgramData 'AllConnect\audio_apo'
-$DllDest = Join-Path $InstallDir 'AllConnectAudioAPO.dll'
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-# Safely stop audiosrv before replacing a possibly loaded DLL
+# Ensure both register & unregister scripts live alongside the DLL for zero-UAC LocalSystem toggling
+try {
+    $selfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $selfReg = Join-Path $selfDir 'register_audio_apo.ps1'
+    $selfUnreg = Join-Path $selfDir 'unregister_audio_apo.ps1'
+    if (Test-Path $selfReg) {
+        $dstReg = Join-Path $InstallDir 'register_audio_apo.ps1'
+        if ((Resolve-Path $selfReg).Path -ne $dstReg) { Copy-Item -Path $selfReg -Destination $dstReg -Force }
+    }
+    if (Test-Path $selfUnreg) {
+        $dstUnreg = Join-Path $InstallDir 'unregister_audio_apo.ps1'
+        if ((Resolve-Path $selfUnreg).Path -ne $dstUnreg) { Copy-Item -Path $selfUnreg -Destination $dstUnreg -Force }
+    }
+} catch {}
+
 $audioWasRunning = $false
 try {
     $svc = Get-Service -Name audiosrv -ErrorAction SilentlyContinue
@@ -127,19 +176,21 @@ try {
 }
 
 try {
-    if (Test-Path $DllDest) {
-        try {
-            Copy-Item -Path $DllSource -Destination $DllDest -Force -ErrorAction Stop
-        } catch {
-            $oldTmp = "$DllDest.old.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
-            Rename-Item -Path $DllDest -NewName (Split-Path -Leaf $oldTmp) -Force -ErrorAction Stop
+    $sameFile = ($DllSource -eq $DllDest)
+    if (-not $sameFile) {
+        if (Test-Path $DllDest) {
+            try {
+                Copy-Item -Path $DllSource -Destination $DllDest -Force -ErrorAction Stop
+            } catch {
+                $oldTmp = "$DllDest.old.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+                Rename-Item -Path $DllDest -NewName (Split-Path -Leaf $oldTmp) -Force -ErrorAction Stop
+                Copy-Item -Path $DllSource -Destination $DllDest -Force -ErrorAction Stop
+            }
+        } else {
             Copy-Item -Path $DllSource -Destination $DllDest -Force -ErrorAction Stop
         }
-    } else {
-        Copy-Item -Path $DllSource -Destination $DllDest -Force -ErrorAction Stop
     }
 
-    # Grant read+execute to SYSTEM, LOCAL SERVICE, NETWORK SERVICE, ALL APPLICATION PACKAGES, Users
     icacls $InstallDir /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' '*S-1-5-20:(OI)(CI)RX' '*S-1-15-2-1:(OI)(CI)RX' '*S-1-5-32-545:(OI)(CI)RX' /T /C | Out-Null
 
     Write-Log "Registering COM APO server: $DllDest"
@@ -148,58 +199,83 @@ try {
         throw "regsvr32 failed with exit code $($regProc.ExitCode)"
     }
 
-    # Backup active Render endpoint FxProperties BEFORE modifying anything
-    $renderRelRoot = 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
-    $renderRoot = "HKLM:\$renderRelRoot"
-    $backup = @()
-    $fxKeysToUpdate = @(
-        '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13', # Composite SFX
-        '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14', # Composite MFX
-        '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15', # Composite EFX
-        '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6',  # Legacy PostMix
-        '{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5'   # Disable_SysFx
-    )
-
-    if (-not (Test-Path $BackupPath)) {
-        Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue | ForEach-Object {
-            $devState = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DeviceState
-            if ($devState -ne 1) { return }
-            $fxPath = Join-Path $_.PSPath 'FxProperties'
-            $hadFx = Test-Path $fxPath
-            $savedValues = @{}
-            if ($hadFx) {
-                $item = Get-Item -Path $fxPath
-                foreach ($k in $fxKeysToUpdate) {
-                    $val = $item.GetValue($k, $null)
-                    if ($null -ne $val) {
-                        $kind = $item.GetValueKind($k).ToString()
-                        $savedValues[$k] = @{ kind = $kind; value = $val }
+    # Load or initialize immutable pristine OEM snapshot (brand-agnostic!)
+    $snapshot = $null
+    if (Test-Path $BackupPath) {
+        try {
+            $loaded = Get-Content -Raw -Path $BackupPath -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $loaded -and $null -ne $loaded.endpoints) {
+                $snapshot = @{
+                    version = 2
+                    disable_protected_audio_dg = @{
+                        existed = [bool]$loaded.disable_protected_audio_dg.existed
+                        value   = [int]$loaded.disable_protected_audio_dg.value
                     }
+                    endpoints = @{}
+                }
+                foreach ($epProp in $loaded.endpoints.PSObject.Properties) {
+                    $snapshot.endpoints[$epProp.Name] = $epProp.Value
                 }
             }
-            $backup += @{
-                endpoint_id = $_.PSChildName
-                fx_path = $fxPath
-                fx_rel_path = "$renderRelRoot\$($_.PSChildName)\FxProperties"
-                had_fx = $hadFx
-                values = $savedValues
-            }
+        } catch {
+            $snapshot = $null
         }
-        $backup | ConvertTo-Json -Depth 6 | Set-Content -Path $BackupPath -Encoding UTF8
-        Write-Log "Saved FxProperties backup to $BackupPath ($($backup.Count) endpoints)."
     }
 
-    # Also record original DisableProtectedAudioDG value and allow non-WHQL signed custom APOs on Win11
     $audioGlobalKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
-    $dgBackupPath = "$BackupPath.dg"
-    if (-not (Test-Path $dgBackupPath)) {
+    if ($null -eq $snapshot) {
         $existingDg = (Get-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -ErrorAction SilentlyContinue).DisableProtectedAudioDG
-        @{ had_value = ($null -ne $existingDg); value = $(if ($null -ne $existingDg) { [int]$existingDg } else { 0 }) } | ConvertTo-Json | Set-Content -Path $dgBackupPath -Encoding UTF8
+        $snapshot = @{
+            version = 2
+            disable_protected_audio_dg = @{
+                existed = ($null -ne $existingDg)
+                value   = $(if ($null -ne $existingDg) { [int]$existingDg } else { 0 })
+            }
+            endpoints = @{}
+        }
     }
-    New-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -PropertyType DWord -Value 1 -Force | Out-Null
-    Write-Log 'Configured DisableProtectedAudioDG=1 for custom Windows Audio Engine.'
 
-    # Append our CLSID cleanly to active render endpoints while preserving OEM APOs
+    $renderRelRoot = 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+    $renderRoot = "HKLM:\$renderRelRoot"
+    $snapshotChanged = (-not (Test-Path $BackupPath))
+
+    Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue | ForEach-Object {
+        $devState = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DeviceState
+        if ($devState -ne 1) { return }
+        $epId = $_.PSChildName
+        # Overwrite protection guard: NEVER overwrite an existing pristine endpoint snapshot,
+        # and NEVER capture an endpoint that already contains our CLSID!
+        if ($snapshot.endpoints.ContainsKey($epId)) { return }
+
+        $fxPath = Join-Path $_.PSPath 'FxProperties'
+        $hadFx = Test-Path $fxPath
+        $values = @{}
+        if ($hadFx) {
+            $item = Get-Item -Path $fxPath
+            if (Endpoint-HasOurClsid $item) {
+                Write-Log "Skipping snapshot overwrite for $epId (AllConnectAudioAPO CLSID already present)."
+                return
+            }
+            $values = Serialize-FxProperties $item
+        }
+        $snapshot.endpoints[$epId] = @{
+            endpoint_id = $epId
+            fx_path     = $fxPath
+            fx_rel_path = "$renderRelRoot\$epId\FxProperties"
+            had_fx      = $hadFx
+            values      = $values
+        }
+        $snapshotChanged = $true
+    }
+
+    if ($snapshotChanged) {
+        $snapshot | ConvertTo-Json -Depth 10 | Set-Content -Path $BackupPath -Encoding UTF8
+        Write-Log "Saved immutable OEM snapshot to $BackupPath ($($snapshot.endpoints.Count) endpoint(s))."
+    }
+
+    New-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -PropertyType DWord -Value 1 -Force | Out-Null
+    Write-Log 'Configured DisableProtectedAudioDG=1 for AllConnectAudioAPO.'
+
     $updatedCount = 0
     Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue | ForEach-Object {
         $devState = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DeviceState
@@ -218,7 +294,6 @@ try {
         $key14 = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14'
         $keySysFx = '{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5'
 
-        # Pick Composite EFX (15) if present; otherwise Composite MFX (14); otherwise create Composite EFX (15).
         $targetKey = $key15
         if ($null -eq $item.GetValue($key15, $null) -and $null -ne $item.GetValue($key14, $null)) {
             $targetKey = $key14
@@ -235,7 +310,6 @@ try {
             [void]$list.Add($Clsid)
             New-ItemProperty -Path $fxPath -Name $targetKey -PropertyType MultiString -Value $list.ToArray() -Force | Out-Null
         }
-        # Ensure Windows audio enhancements are enabled (0 = enabled)
         New-ItemProperty -Path $fxPath -Name $keySysFx -PropertyType DWord -Value 0 -Force | Out-Null
         $updatedCount++
         Write-Log "Attached AllConnectAudioAPO ($targetKey) to endpoint $epId."

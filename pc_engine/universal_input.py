@@ -47,6 +47,7 @@ if sys.platform == "win32":
     VK_UP = 0x26
     VK_RIGHT = 0x27
     VK_DOWN = 0x28
+    VK_A = 0x41
     VK_C = 0x43
     VK_P = 0x50
 
@@ -328,6 +329,10 @@ class UniversalInputManager:
                     self._trigger_doc_scan_shortcut()
                     return 1
 
+                if is_down and ctrl_held and alt_held and vk == VK_A:
+                    self._push_event({"cmd": "shortcut_companion_panel"})
+                    return 1
+
                 if is_down and ctrl_held and alt_held and vk in (VK_P, VK_ESCAPE):
                     self._trigger_universal_toggle(force_off=(vk == VK_ESCAPE))
                     return 1
@@ -418,6 +423,7 @@ class UniversalInputManager:
         hk_p = bool(user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_P))
         hk_c = bool(user32.RegisterHotKey(None, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_C))
         hk_esc = bool(user32.RegisterHotKey(None, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_ESCAPE))
+        hk_a = bool(user32.RegisterHotKey(None, 4, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_A))
 
         msg = MSG()
         while self._running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -429,11 +435,13 @@ class UniversalInputManager:
                     self._trigger_doc_scan_shortcut()
                 elif hk_id == 3:
                     self._trigger_universal_toggle(force_off=True)
+                elif hk_id == 4:
+                    self._push_event({"cmd": "shortcut_companion_panel"})
                 continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
-        for hk_id, ok_reg in ((1, hk_p), (2, hk_c), (3, hk_esc)):
+        for hk_id, ok_reg in ((1, hk_p), (2, hk_c), (3, hk_esc), (4, hk_a)):
             if ok_reg:
                 try:
                     user32.UnregisterHotKey(None, hk_id)

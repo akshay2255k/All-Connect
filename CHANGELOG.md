@@ -4,6 +4,21 @@ All notable changes to **All Connect** are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following [Semantic Versioning](https://semver.org/).
 
+> **Future Release Policy:** Every future feature addition or change MUST update both the English and Malayalam sections in `windows_app/lib/about_view.dart` and `mobile_app/lib/screens/about_screen.dart` before pushing.
+
+## [1.2.7] - 2026-12-23
+
+### Added & Upgraded
+- **Adaptive AI Device Auto-Configurator (`adaptive_ai.py`):** Offline <1% CPU hardware, OS, OEM ROM, RAM tier, sensor, Bluetooth, VLC, and ADB auto-profiler with automatic stream tuning, sensor fallback, OEM-specific Quick Settings keywords, and Settings Re-Scan cards on both Windows and Android.
+- **Desktop Companion Mini Side Panel (`companion_panel.py`, `Ctrl + Alt + A`):** Right-edge liquid glass drawer with live phone telemetry, clickable quick toggles, recent notifications with PNG logos, inline replies, 2-way dismiss, SMS snippet, clipboard sync, and drag-and-drop file sending (auto-skips fullscreen apps & VLC Cinema).
+- **Multi-App Streaming (`multi_app.py`):** Virtual Display primary mode (ADB / Wireless Debugging on Android 11+) with automatic zero-setup Standalone Pop-Out App Window fallback.
+- **Malayalam / Hindi / Emoji Notifications & 2-Way Dismiss Sync:** Strict UTF-8 + `Segoe UI` / `Nirmala UI` / `Segoe UI Emoji` / `Segoe UI Symbol` rendering, 6 built-in 128×128 PNG logos (`pc_engine/assets/notif_icons/`), per-package `app_icon_cache`, and bidirectional notification dismiss sync.
+- **Screen Mirror App Audio Streaming:** Captures Android 10+ media/game/app audio (`AudioPlaybackCaptureConfiguration`) over `/stream/phone_audio` (`screen_audio.py`) with Mute/Volume controls in Windows.
+- **SMS Emoji Picker, Group Chat & MMS Preview/Send:** Added Windows Emoji Picker, MMS thread/image/GIF preview, and `SmsManager.sendMultimediaMessage()` support.
+- **Clickable Wi-Fi / Bluetooth / Hotspot Toggles & Offline BT Instant Hotspot:** Clickable status bar pills on Windows plus offline Bluetooth RFCOMM Instant Hotspot trigger + `netsh wlan connect`.
+- **AI Volume Booster v3.0.0 (900% PC / 500% Phone) & Universal OEM Audio Protection:** Cloud-only pack (`packs/volume_booster/v3.0.0/`) with immutable OEM registry snapshot & restore (`oem_audio_original_backup.json`).
+- **Phone Screenshot → Laptop Clipboard Sync & Complete Bilingual About Pages:** Instant zero-bounce screenshot sync plus 33-feature English/Malayalam About pages with tiny top language switch.
+
 ## [1.2.6] - 2026-12-23
 
 ### Added & Upgraded

@@ -75,17 +75,17 @@ class MobilePackStore {
     MobileFeaturePack(
       id: 'volume_booster',
       name: 'Volume Booster',
-      version: '2.0.0',
+      version: '3.0.0',
       description:
-          'Built-in AI Clarity Ultra engine! Boost your phone audio output cleanly up to 300% '
-          'with 10-band EQ, 4-band adaptive compression, vocal presence, and brickwall anti-clipping.',
+          'Built-in AI Clarity Ultra engine! Boost your phone audio output cleanly up to 500% '
+          'with 10-band Dynamic EQ, 4-band adaptive compression, vocal presence, and brickwall anti-clipping.',
       whereToAccessMobile: 'Open Media & Volume → scroll to Self Boost at the bottom',
       icon: Icons.volume_up_rounded,
-      catalogSizeBytes: 110313,
+      catalogSizeBytes: 112650,
       downloadUrl:
-          'https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v2.0.0/volume_booster_pack.zip',
+          'https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v3.0.0/volume_booster_pack.zip',
       expectedSha256:
-          '6ebb83961e8ea4af00bee207f0da41276ebde560037be1d5c1cb707cb2672271',
+          '6b928163208a5df4f3c740fa00cab51ab112296714bc7928fa678785071b51c5',
       downloaded: false,
       installedSizeBytes: 0,
     ),

@@ -5,12 +5,18 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.database.Cursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.util.Base64
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.ByteArrayOutputStream
+import java.io.File
 
 object PhoneSmsHelper {
 
@@ -285,7 +291,78 @@ object PhoneSmsHelper {
             )
         }
 
-        val list = threads.values.filter { item ->
+        // Merge recent MMS / Group MMS threads
+        try {
+            context.contentResolver.query(
+                Uri.parse("content://mms"),
+                arrayOf("_id", "thread_id", "date", "read", "msg_box"),
+                null,
+                null,
+                "date DESC"
+            )?.use { mc ->
+                val idIdx = mc.getColumnIndex("_id")
+                val tidIdx = mc.getColumnIndex("thread_id")
+                val dateIdx = mc.getColumnIndex("date")
+                val readIdx = mc.getColumnIndex("read")
+                var mmsScanned = 0
+                while (mc.moveToNext() && mmsScanned < 40) {
+                    mmsScanned++
+                    val mmsId = optLong(mc, idIdx)
+                    val tidRaw = optLong(mc, tidIdx)
+                    if (mmsId <= 0L || tidRaw <= 0L) continue
+                    val key = tidRaw.toString()
+                    val tsMs = optLong(mc, dateIdx).let { if (it in 1L..9_999_999_999L) it * 1000L else it }
+                    val isRead = optInt(mc, readIdx, 1) == 1
+                    val parts = readMmsParts(context, mmsId, includeMediaBytes = false)
+                    val participants = readMmsParticipants(context, mmsId, nameCache)
+                    val isGroup = participants.size > 1
+                    val titleName = when {
+                        participants.isEmpty() -> "MMS Thread #$key"
+                        participants.size == 1 -> participants[0].second
+                        else -> participants.take(3).joinToString(", ") { it.second } +
+                            if (participants.size > 3) " +${participants.size - 3}" else ""
+                    }
+                    val addrJoined = participants.joinToString(",") { it.first }
+                    val snippetText = parts.text.ifEmpty {
+                        if (parts.hasImage) "Photo" else "MMS message"
+                    }.let { if (it.length > MAX_SNIPPET_CHARS) it.substring(0, MAX_SNIPPET_CHARS) + "..." else it }
+
+                    val existing = threads[key]
+                    if (existing == null) {
+                        threads[key] = mutableMapOf(
+                            "thread_id" to key,
+                            "address" to addrJoined.ifEmpty { titleName },
+                            "name" to titleName,
+                            "snippet" to snippetText,
+                            "ts" to tsMs,
+                            "unread" to if (isRead) 0 else 1,
+                            "count" to 1,
+                            "is_mms" to true,
+                            "is_group" to isGroup
+                        )
+                    } else {
+                        existing["is_mms"] = true
+                        if (isGroup) {
+                            existing["is_group"] = true
+                            existing["name"] = titleName
+                            if (addrJoined.isNotEmpty()) existing["address"] = addrJoined
+                        }
+                        val prevTs = (existing["ts"] as? Number)?.toLong() ?: 0L
+                        if (tsMs > prevTs) {
+                            existing["ts"] = tsMs
+                            existing["snippet"] = snippetText
+                        }
+                        existing["count"] = (existing["count"] as Int) + 1
+                        if (!isRead) existing["unread"] = (existing["unread"] as Int) + 1
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        val list = threads.values.sortedByDescending {
+            (it["ts"] as? Number)?.toLong() ?: 0L
+        }.filter { item ->
             if (qLower.isEmpty()) {
                 true
             } else {
@@ -403,13 +480,339 @@ object PhoneSmsHelper {
             )
         }
 
-        msgs.reverse()
+        // Merge MMS messages for this thread
+        try {
+            val tidClean = threadId.trim()
+            if (tidClean.isNotEmpty() && tidClean.all { it.isDigit() }) {
+                context.contentResolver.query(
+                    Uri.parse("content://mms"),
+                    arrayOf("_id", "thread_id", "date", "msg_box"),
+                    "thread_id = ?",
+                    arrayOf(tidClean),
+                    "date DESC"
+                )?.use { mc ->
+                    val idIdx = mc.getColumnIndex("_id")
+                    val dateIdx = mc.getColumnIndex("date")
+                    val boxIdx = mc.getColumnIndex("msg_box")
+                    val nameCache = buildContactsMap(context)
+                    var count = 0
+                    while (mc.moveToNext() && count < 30) {
+                        count++
+                        val mmsId = optLong(mc, idIdx)
+                        if (mmsId <= 0L) continue
+                        val tsMs = optLong(mc, dateIdx).let { if (it in 1L..9_999_999_999L) it * 1000L else it }
+                        val msgBox = optInt(mc, boxIdx, 1)
+                        val dir = if (msgBox == 1) "inbox" else "sent"
+                        val parts = readMmsParts(context, mmsId, includeMediaBytes = true)
+                        val sender = if (dir == "inbox") {
+                            readMmsSenderName(context, mmsId, nameCache)
+                        } else {
+                            ""
+                        }
+                        if (parts.text.isEmpty() && parts.mediaB64.isEmpty()) continue
+                        val msgMap = mutableMapOf<String, Any>(
+                            "id" to "mms-$mmsId",
+                            "thread_id" to tidClean,
+                            "address" to address,
+                            "body" to parts.text,
+                            "ts" to tsMs,
+                            "dir" to dir,
+                            "is_mms" to true
+                        )
+                        if (sender.isNotEmpty()) msgMap["sender_name"] = sender
+                        if (parts.mediaB64.isNotEmpty()) {
+                            msgMap["media_b64"] = parts.mediaB64
+                            msgMap["media_mime"] = parts.mediaMime
+                        }
+                        msgs.add(msgMap)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        msgs.sortBy { (it["ts"] as? Number)?.toLong() ?: 0L }
         return mapOf(
             "ok" to true,
             "thread_id" to threadId,
             "address" to address,
             "messages" to msgs
         )
+    }
+
+    private data class MmsPartsData(
+        val text: String,
+        val hasImage: Boolean,
+        val mediaB64: String,
+        val mediaMime: String
+    )
+
+    private fun readMmsParticipants(
+        context: Context,
+        mmsId: Long,
+        nameCache: MutableMap<String, String>
+    ): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        val seen = HashSet<String>()
+        try {
+            context.contentResolver.query(
+                Uri.parse("content://mms/$mmsId/addr"),
+                arrayOf("address", "type"),
+                null,
+                null,
+                null
+            )?.use { c ->
+                val addrIdx = c.getColumnIndex("address")
+                while (c.moveToNext()) {
+                    val raw = optString(c, addrIdx).trim()
+                    if (raw.isEmpty() || raw.equals("insert-address-token", ignoreCase = true)) continue
+                    val norm = normalizePhoneKey(raw)
+                    if (!seen.add(norm)) continue
+                    val disp = resolveContactName(context, raw, nameCache)
+                    out.add(Pair(raw, disp))
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun readMmsSenderName(
+        context: Context,
+        mmsId: Long,
+        nameCache: MutableMap<String, String>
+    ): String {
+        try {
+            context.contentResolver.query(
+                Uri.parse("content://mms/$mmsId/addr"),
+                arrayOf("address", "type"),
+                "type = 137",
+                null,
+                null
+            )?.use { c ->
+                val addrIdx = c.getColumnIndex("address")
+                if (c.moveToFirst()) {
+                    val raw = optString(c, addrIdx).trim()
+                    if (raw.isNotEmpty() && !raw.equals("insert-address-token", ignoreCase = true)) {
+                        return resolveContactName(context, raw, nameCache)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return ""
+    }
+
+    private fun readMmsParts(
+        context: Context,
+        mmsId: Long,
+        includeMediaBytes: Boolean
+    ): MmsPartsData {
+        var text = ""
+        var hasImage = false
+        var mediaB64 = ""
+        var mediaMime = ""
+        try {
+            context.contentResolver.query(
+                Uri.parse("content://mms/$mmsId/part"),
+                arrayOf("_id", "ct", "text", "_data"),
+                null,
+                null,
+                null
+            )?.use { c ->
+                val idIdx = c.getColumnIndex("_id")
+                val ctIdx = c.getColumnIndex("ct")
+                val textIdx = c.getColumnIndex("text")
+                while (c.moveToNext()) {
+                    val partId = optLong(c, idIdx)
+                    val ct = optString(c, ctIdx).trim().lowercase()
+                    if (ct == "text/plain") {
+                        val t = optString(c, textIdx).trim()
+                        if (t.isNotEmpty()) {
+                            text = if (text.isEmpty()) t else "$text\n$t"
+                        }
+                    } else if (ct.startsWith("image/")) {
+                        hasImage = true
+                        if (includeMediaBytes && mediaB64.isEmpty() && partId > 0L) {
+                            try {
+                                context.contentResolver.openInputStream(
+                                    Uri.parse("content://mms/part/$partId")
+                                )?.use { stream ->
+                                    val raw = stream.readBytes()
+                                    if (ct == "image/gif" && raw.size <= 256 * 1024) {
+                                        mediaB64 = Base64.encodeToString(raw, Base64.NO_WRAP)
+                                        mediaMime = "image/gif"
+                                    } else {
+                                        val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size)
+                                        if (bmp != null) {
+                                            val maxDim = 480
+                                            val scale = (maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1)).coerceAtMost(1.0f)
+                                            val tw = (bmp.width * scale).toInt().coerceAtLeast(1)
+                                            val th = (bmp.height * scale).toInt().coerceAtLeast(1)
+                                            val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
+                                            val out = ByteArrayOutputStream()
+                                            scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                                            if (scaled !== bmp) scaled.recycle()
+                                            bmp.recycle()
+                                            val jpg = out.toByteArray()
+                                            if (jpg.size <= 160 * 1024) {
+                                                mediaB64 = Base64.encodeToString(jpg, Base64.NO_WRAP)
+                                                mediaMime = "image/jpeg"
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return MmsPartsData(text = text, hasImage = hasImage, mediaB64 = mediaB64, mediaMime = mediaMime)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun sendMms(
+        context: Context,
+        address: String,
+        body: String,
+        imageB64: String = "",
+        imageMime: String = "image/jpeg"
+    ): Map<String, Any> {
+        val recipients = address.split(",", ";")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val cleanBody = body.trim()
+        val cleanImg = imageB64.trim()
+        if (recipients.isEmpty() || (cleanBody.isEmpty() && cleanImg.isEmpty())) {
+            return mapOf("ok" to false, "message" to "Recipient and message or image required")
+        }
+        if (!hasSendSms(context)) {
+            return mapOf(
+                "ok" to false,
+                "permission_missing" to true,
+                "message" to "Grant Send SMS permission on phone"
+            )
+        }
+        if (cleanImg.isEmpty() && recipients.size == 1) {
+            return sendSms(context, recipients[0], cleanBody)
+        }
+
+        return try {
+            val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.getSystemService(SmsManager::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                SmsManager.getDefault()
+            } ?: return mapOf("ok" to false, "message" to "SMS/MMS service unavailable")
+
+            val pduBytes = buildMinimalMmsPdu(
+                recipients = recipients,
+                textBody = cleanBody,
+                imageBytes = if (cleanImg.isNotEmpty()) Base64.decode(cleanImg, Base64.DEFAULT) else null,
+                imageMime = imageMime.ifBlank { "image/jpeg" }
+            )
+            val pduFile = File(context.cacheDir, "out_mms_${System.currentTimeMillis()}.pdu")
+            pduFile.writeBytes(pduBytes)
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                pduFile
+            )
+            smsManager.sendMultimediaMessage(context, contentUri, null, null, null)
+            mapOf(
+                "ok" to true,
+                "message" to "MMS queued to ${recipients.joinToString(", ")}",
+                "address" to recipients.joinToString(","),
+                "body" to cleanBody,
+                "ts" to System.currentTimeMillis()
+            )
+        } catch (e: Exception) {
+            if (cleanImg.isEmpty() && recipients.isNotEmpty()) {
+                var allOk = true
+                for (r in recipients) {
+                    val res = sendSms(context, r, cleanBody)
+                    if (res["ok"] != true) allOk = false
+                }
+                if (allOk) {
+                    return mapOf(
+                        "ok" to true,
+                        "message" to "Group SMS sent to ${recipients.size} recipients",
+                        "ts" to System.currentTimeMillis()
+                    )
+                }
+            }
+            mapOf("ok" to false, "message" to "Failed to send MMS: ${e.message}")
+        }
+    }
+
+    private fun writeUintvar(out: ByteArrayOutputStream, value: Int) {
+        var v = value
+        val buf = IntArray(5)
+        var i = 0
+        buf[i++] = v and 0x7F
+        v = v ushr 7
+        while (v > 0) {
+            buf[i++] = (v and 0x7F) or 0x80
+            v = v ushr 7
+        }
+        for (j in i - 1 downTo 0) {
+            out.write(buf[j])
+        }
+    }
+
+    private fun buildMinimalMmsPdu(
+        recipients: List<String>,
+        textBody: String,
+        imageBytes: ByteArray?,
+        imageMime: String
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        // X-Mms-Message-Type: m-send-req (128)
+        out.write(0x8C); out.write(0x80)
+        // X-Mms-Transaction-ID
+        out.write(0x98)
+        out.write("ac${System.currentTimeMillis()}".toByteArray(Charsets.US_ASCII))
+        out.write(0x00)
+        // X-Mms-MMS-Version: 1.2 (0x92)
+        out.write(0x8D); out.write(0x92)
+        // From: insert-address-token (0x81 = 1 byte length, 0x81 = insert-address-token)
+        out.write(0x89); out.write(0x01); out.write(0x81)
+        // To recipients
+        for (r in recipients) {
+            out.write(0x97)
+            val formatted = if (r.contains("@")) r else "$r/TYPE=PLMN"
+            out.write(formatted.toByteArray(Charsets.UTF_8))
+            out.write(0x00)
+        }
+        // Content-Type: application/vnd.wap.multipart.mixed (0xA3 = 0x23 | 0x80)
+        out.write(0x84); out.write(0xA3)
+
+        val parts = ArrayList<Pair<ByteArray, ByteArray>>()
+        if (textBody.isNotEmpty()) {
+            val hdr = ByteArrayOutputStream()
+            // Content-Type: text/plain with charset utf-8
+            hdr.write(0x03); hdr.write(0x83); hdr.write(0x81); hdr.write(0xEA)
+            parts.add(Pair(hdr.toByteArray(), textBody.toByteArray(Charsets.UTF_8)))
+        }
+        if (imageBytes != null && imageBytes.isNotEmpty()) {
+            val hdr = ByteArrayOutputStream()
+            val mimeBytes = imageMime.toByteArray(Charsets.US_ASCII)
+            hdr.write(mimeBytes)
+            hdr.write(0x00)
+            parts.add(Pair(hdr.toByteArray(), imageBytes))
+        }
+
+        writeUintvar(out, parts.size)
+        for ((hdr, data) in parts) {
+            writeUintvar(out, hdr.size)
+            writeUintvar(out, data.size)
+            out.write(hdr)
+            out.write(data)
+        }
+        return out.toByteArray()
     }
 
     @SuppressLint("MissingPermission")

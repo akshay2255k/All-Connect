@@ -12,8 +12,10 @@ import queue
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,7 +34,11 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from app_paths import get_data_dir, get_engine_dir, get_programdata_dir, is_frozen
 from bt_audio import BluetoothAudioBridge, get_pc_bluetooth_info
+from adaptive_ai import AdaptiveAiProfiler
 from call_audio import CallAudioBridge
+from companion_panel import CompanionPanelManager
+from multi_app import MultiAppManager
+from screen_audio import ScreenAudioPlayer
 from config import SettingsManager
 from controls import (
     click_mouse,
@@ -178,6 +184,11 @@ class AllConnectServer:
         self.notifications = NotificationPopupManager(ipc_port=self.ipc_port)
         self.bt_audio = BluetoothAudioBridge()
         self.call_audio = CallAudioBridge()
+        self.screen_audio = ScreenAudioPlayer()
+        self.companion_panel = CompanionPanelManager(ipc_port=ipc_port)
+        self.multi_app = MultiAppManager(ipc_port=ipc_port)
+        self.adaptive_ai = AdaptiveAiProfiler()
+        threading.Thread(target=self.adaptive_ai.rescan_pc, daemon=True).start()
         self.usb_bridge = UsbBridgeManager(
             target_port=self.transfer_port,
             usb_port=USB_TUNNEL_PORT,
@@ -1092,6 +1103,13 @@ class AllConnectServer:
 
             for ev in pending:
                 cmd = ev.get("cmd")
+                if cmd == "shortcut_companion_panel":
+                    if (
+                        self._is_feature_enabled("companion_side_panel")
+                        and not self.vlc_cinema.status_summary().get("active", False)
+                    ):
+                        self.companion_panel.toggle()
+                    continue
                 if cmd == "shortcut_doc_scan":
                     await _flush_move()
                     if self.connected_clients:
@@ -1597,6 +1615,171 @@ class AllConnectServer:
             elif action == "clear_notifications":
                 self.notifications.clear_history()
                 resp = {"ok": True}
+            elif action == "dismiss_notification":
+                notif_key = str(req.get("notif_key", "")).strip()
+                item_id = str(req.get("id", "")).strip()
+                self.notifications.remove_by_notif_key(notif_key, item_id=item_id)
+                sent = False
+                if notif_key and self.connected_clients:
+                    sent = await self._forward_to_phone(
+                        {
+                            "action": "notification_dismiss",
+                            "notif_key": notif_key,
+                        }
+                    )
+                resp = {"ok": True, "synced_to_phone": sent}
+            elif action == "get_adaptive_profile":
+                resp = {"ok": True, "profile": self.adaptive_ai.get_profile()}
+            elif action == "rescan_adaptive_profile":
+                prof = await asyncio.to_thread(self.adaptive_ai.rescan_pc)
+                resp = {"ok": True, "profile": prof}
+            elif action == "toggle_companion_panel":
+                if not self._is_feature_enabled("companion_side_panel"):
+                    resp = {"ok": False, "message": "Companion Side Panel is OFF in Settings"}
+                else:
+                    self.companion_panel.toggle()
+                    resp = {"ok": True}
+            elif action == "multi_app_status":
+                resp = {"ok": True, **(await asyncio.to_thread(self.multi_app.get_adb_status))}
+            elif action == "multi_app_adb_pair":
+                resp = await asyncio.to_thread(
+                    self.multi_app.adb_pair_and_connect,
+                    str(req.get("pair_addr", "")),
+                    str(req.get("pair_code", "")),
+                    str(req.get("connect_addr", "")),
+                )
+            elif action == "cleanup_multi_app":
+                await asyncio.to_thread(self.multi_app.cleanup_virtual_display)
+                resp = {"ok": True}
+            elif action == "open_app_in_window":
+                pkg = str(req.get("package", "")).strip()
+                app_name = str(req.get("name", pkg)).strip() or pkg
+                if not pkg:
+                    resp = {"ok": False, "message": "Missing package name"}
+                else:
+                    vd_ok, disp_id = await asyncio.to_thread(
+                        self.multi_app.try_launch_virtual_display, pkg
+                    )
+                    caps = self.phone_state.get("capabilities") or {}
+                    audio_ok = bool(caps.get("app_audio_capture_supported", False))
+                    if vd_ok:
+                        await self._forward_to_phone(
+                            {"action": "phone_control", "command": "start_screen_cast"}
+                        )
+                        self.multi_app.show_window(
+                            app_name=app_name,
+                            package=pkg,
+                            mode_label=f"Virtual Display #{disp_id}",
+                            audio_supported=audio_ok,
+                        )
+                        resp = {
+                            "ok": True,
+                            "mode": "virtual_display",
+                            "message": f"Opened {app_name} on Virtual Display #{disp_id}",
+                        }
+                    else:
+                        launch_resp = await self._request_from_phone(
+                            {"action": "apps_request", "op": "launch", "package": pkg},
+                            timeout=10.0,
+                        )
+                        await self._forward_to_phone(
+                            {"action": "phone_control", "command": "start_screen_cast"}
+                        )
+                        self.multi_app.show_window(
+                            app_name=app_name,
+                            package=pkg,
+                            mode_label="Pop-Out Mirror",
+                            audio_supported=audio_ok,
+                        )
+                        resp = {
+                            "ok": bool(launch_resp.get("ok", True)),
+                            "mode": "pop_out_fallback",
+                            "message": f"Opened {app_name} in Pop-Out Window",
+                        }
+            elif action == "set_screen_audio_mute":
+                muted = bool(req.get("muted", False))
+                self.screen_audio.set_muted(muted)
+                resp = {"ok": True, **self.screen_audio.get_state()}
+            elif action == "set_screen_audio_volume":
+                vol = float(req.get("volume", 1.0))
+                self.screen_audio.set_volume(vol)
+                resp = {"ok": True, **self.screen_audio.get_state()}
+            elif action == "offline_bt_hotspot":
+                bt_mac = str(self.phone_state.get("phone_bt_mac", "") or "").strip()
+                if not bt_mac:
+                    resp = {
+                        "ok": False,
+                        "message": "Phone Bluetooth MAC not found. Connect once first.",
+                    }
+                else:
+                    def _trigger_bt_hotspot(mac_addr: str) -> dict:
+                        clean_hex = mac_addr.replace(":", "").replace("-", "").strip()
+                        ps_script = (
+                            "$ErrorActionPreference='Stop';"
+                            "Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
+                            "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0];"
+                            "function Await($op, $t) { $m=$asTask.MakeGenericMethod($t); $task=$m.Invoke($null,@($op)); $task.Wait(6000)|Out-Null; return $task.Result };"
+                            "$btAddr = [uint64]::Parse('" + clean_hex + "', [System.Globalization.NumberStyles]::HexNumber);"
+                            "$dev = Await ([Windows.Devices.Bluetooth.BluetoothDevice]::FromBluetoothAddressAsync($btAddr)) ([Windows.Devices.Bluetooth.BluetoothDevice]);"
+                            "if (-not $dev) { throw 'Bluetooth device not found' };"
+                            "$uuid = [Guid]'e8f1c720-7c4d-4d62-b1a9-7a12f4c89001';"
+                            "$svcId = [Windows.Devices.Bluetooth.Rfcomm.RfcommServiceId]::FromUuid($uuid);"
+                            "$res = Await ($dev.GetRfcommServicesForIdAsync($svcId, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.Rfcomm.RfcommDeviceServicesResult]);"
+                            "if ($res.Services.Count -eq 0) { throw 'Phone All Connect Bluetooth service not reachable' };"
+                            "$svc = $res.Services[0];"
+                            "$sock = New-Object Windows.Networking.Sockets.StreamSocket;"
+                            "$actTask = [System.WindowsRuntimeSystemExtensions]::AsTask($sock.ConnectAsync($svc.ConnectionHostName, $svc.ConnectionServiceName));"
+                            "$actTask.Wait(6000)|Out-Null;"
+                            "$writer = New-Object Windows.Storage.Streams.DataWriter($sock.OutputStream);"
+                            "$writer.WriteString(\"ENABLE_HOTSPOT`n\");"
+                            "$storeTask = [System.WindowsRuntimeSystemExtensions]::AsTask($writer.StoreAsync());"
+                            "$storeTask.Wait(4000)|Out-Null;"
+                            "$reader = New-Object Windows.Storage.Streams.DataReader($sock.InputStream);"
+                            "$loadTask = [System.WindowsRuntimeSystemExtensions]::AsTask($reader.LoadAsync(512));"
+                            "$loadTask.Wait(5000)|Out-Null;"
+                            "$n = $reader.UnconsumedBufferLength;"
+                            "$txt = if ($n -gt 0) { $reader.ReadString($n) } else { '{}' };"
+                            "$sock.Dispose();"
+                            "Write-Output $txt.Trim()"
+                        )
+                        try:
+                            proc = subprocess.run(
+                                ["powershell", "-NoProfile", "-Command", ps_script],
+                                capture_output=True,
+                                text=True,
+                                timeout=12,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            )
+                            out = (proc.stdout or "").strip()
+                            if proc.returncode != 0 or not out:
+                                err = (proc.stderr or "").strip()
+                                return {
+                                    "ok": False,
+                                    "message": err or "Could not reach phone via Bluetooth",
+                                }
+                            info = json.loads(out.splitlines()[-1])
+                            ssid = str(info.get("ssid", "") or "").strip()
+                            if ssid:
+                                subprocess.run(
+                                    ["netsh", "wlan", "connect", f"name={ssid}"],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=6,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                )
+                                return {
+                                    "ok": True,
+                                    "ssid": ssid,
+                                    "message": f"Hotspot triggered via Bluetooth — connecting to {ssid}",
+                                }
+                            return {
+                                "ok": True,
+                                "message": "Hotspot triggered on phone via Bluetooth",
+                            }
+                        except Exception as exc:
+                            return {"ok": False, "message": f"Bluetooth hotspot failed: {exc}"}
+
+                    resp = await asyncio.to_thread(_trigger_bt_hotspot, bt_mac)
             elif action == "reply_notification":
                 notif_key = str(req.get("notif_key", "")).strip()
                 reply_text = str(req.get("reply_text", "")).strip()
@@ -1647,6 +1830,10 @@ class AllConnectServer:
                     or bool(self.phone_state.get("call_audio_on_pc", False))
                 )
                 state_copy["screen_cast_active"] = self.screen_cast_active
+                sa_state = self.screen_audio.get_state()
+                state_copy["screen_audio_active"] = bool(sa_state.get("active", False))
+                state_copy["screen_audio_muted"] = bool(sa_state.get("muted", False))
+                state_copy["screen_audio_volume"] = float(sa_state.get("volume", 1.0))
                 state_copy["universal_input_active"] = self.universal_input.is_active
                 state_copy["vcam_active"] = bool(self.phone_state.get("vcam_active", False))
                 call_copy = dict(self.active_call)
@@ -1699,6 +1886,7 @@ class AllConnectServer:
                     "phone_bt_mac": str(self.phone_state.get("phone_bt_mac", "") or ""),
                     "phone_bt_name": str(self.phone_state.get("phone_bt_name", "") or ""),
                     "bt_onboarding_verified": bool(self._bt_onboarding_verified),
+                    "adaptive_profile": self.adaptive_ai.get_profile(),
                 }
             elif action == "reconnect_global_tunnel":
                 if getattr(self.global_tunnel, "cloudflared_exe", None):
@@ -2505,16 +2693,53 @@ class AllConnectServer:
                 if not self._is_feature_enabled("sms_sync"):
                     resp = {"ok": False, "message": "SMS Sync is OFF in Settings"}
                 else:
+                    img_b64 = str(req.get("image_b64", "")).strip()
+                    img_mime = str(req.get("image_mime", "image/jpeg")).strip() or "image/jpeg"
+                    addr_val = str(req.get("address", ""))
+                    is_group = ("," in addr_val) or (";" in addr_val)
+                    op_name = "send_mms" if (img_b64 or is_group) else "send"
                     resp = await self._request_from_phone(
                         {
                             "action": "sms_request",
-                            "op": "send",
-                            "address": str(req.get("address", "")),
+                            "op": op_name,
+                            "address": addr_val,
                             "body": str(req.get("body", "")),
                             "thread_id": str(req.get("thread_id", "")),
+                            "image_b64": img_b64,
+                            "image_mime": img_mime,
                         },
-                        timeout=14.0,
+                        timeout=18.0,
                     )
+            elif action == "pick_mms_image":
+                def _pick_img() -> dict:
+                    try:
+                        import mimetypes
+                        import tkinter as tk
+                        from tkinter import filedialog
+                        root = tk.Tk()
+                        root.withdraw()
+                        root.attributes("-topmost", True)
+                        path = filedialog.askopenfilename(
+                            title="Select Image or GIF for MMS",
+                            filetypes=[("Images & GIFs", "*.png;*.jpg;*.jpeg;*.gif;*.webp")],
+                        )
+                        root.destroy()
+                        if not path:
+                            return {"ok": False, "cancelled": True}
+                        p = Path(path)
+                        raw = p.read_bytes()
+                        if len(raw) > 600 * 1024:
+                            return {"ok": False, "message": "Image exceeds 600 KB MMS limit"}
+                        mime = mimetypes.guess_type(str(p))[0] or "image/jpeg"
+                        return {
+                            "ok": True,
+                            "name": p.name,
+                            "mime": mime,
+                            "b64": base64.b64encode(raw).decode("ascii"),
+                        }
+                    except Exception as exc:
+                        return {"ok": False, "message": f"File picker error: {exc}"}
+                resp = await asyncio.to_thread(_pick_img)
             elif action == "get_phone_apps":
                 resp = await self._request_from_phone(
                     {
@@ -2606,10 +2831,12 @@ class AllConnectServer:
 
                 pct = int(req.get("boost_percent", 100) or 100)
                 clarity = req.get("ai_clarity") if "ai_clarity" in req else None
+                enabled_arg = req.get("enabled") if "enabled" in req else None
                 res = await asyncio.to_thread(
                     volume_booster.set_boost,
                     pct,
                     None if clarity is None else bool(clarity),
+                    None if enabled_arg is None else bool(enabled_arg),
                 )
                 resp = res
             elif action == "setup_volume_booster_engine":
@@ -2852,6 +3079,9 @@ class AllConnectServer:
                     name=str(payload.get("phone_bt_name") or ""),
                 )
                 self._save_bt_paired_state()
+            if "capabilities" in payload and isinstance(payload["capabilities"], dict):
+                self.phone_state["capabilities"] = payload["capabilities"]
+                self.adaptive_ai.update_phone_capabilities(payload["capabilities"])
             self._check_phone_battery_alerts()
             if (
                 self._is_feature_enabled("proximity_auto_lock")
@@ -3080,6 +3310,7 @@ class AllConnectServer:
             text = str(payload.get("text", "")).strip()
             auto_copy_otp = bool(payload.get("auto_copy_otp", True))
             notif_ts = int(payload.get("ts", int(time.time())))
+            icon_b64 = str(payload.get("icon_b64", "")).strip()
 
             otp = str(payload.get("otp", "")).strip()
             if not otp:
@@ -3101,6 +3332,7 @@ class AllConnectServer:
                 notif_key=notif_key,
                 can_reply=can_reply,
                 ts=notif_ts,
+                icon_b64=icon_b64,
             )
 
             if otp and otp_copied:
@@ -3114,6 +3346,12 @@ class AllConnectServer:
                         "message": f"OTP {otp} auto-copied to PC",
                     },
                 )
+            return
+
+        if action == "phone_notification_removed":
+            notif_key = str(payload.get("notif_key", "")).strip()
+            if notif_key:
+                self.notifications.remove_by_notif_key(notif_key)
             return
 
         # --- Wireless Touchpad & Keyboard ---
@@ -3279,6 +3517,12 @@ class AllConnectServer:
                 _, new_hash, _ = await asyncio.to_thread(get_clipboard_image_b64)
                 self._last_clipboard_img_hash = new_hash or digest
                 print(f"[CLIPBOARD IMAGE AUTO] Phone -> PC ({len(img_b64) // 1024} KB)")
+                if is_auto and str(payload.get("source", "")).lower() == "screenshot":
+                    self.notifications.show_notification(
+                        app_name="All Connect",
+                        title="Phone Screenshot Copied",
+                        text="Ready to paste (Ctrl+V) on your laptop.",
+                    )
             await self._send_encrypted(
                 websocket,
                 device_id,
@@ -4635,6 +4879,29 @@ class AllConnectServer:
                 except Exception:
                     pass
 
+    async def _handle_binary_phone_audio_ws(
+        self, websocket: websockets.ServerConnection, req_path: str
+    ) -> None:
+        ok, _ = await self._authenticate_ws_stream(websocket, req_path)
+        if not ok:
+            await websocket.close(code=4001, reason="Unauthorized stream")
+            return
+        if not self._is_feature_enabled("remote_phone_on_pc"):
+            await websocket.close(code=4003, reason="Feature disabled")
+            return
+
+        self.screen_audio.start(sample_rate=48000, channels=2)
+        self.phone_state["screen_audio_active"] = True
+        try:
+            async for msg in websocket:
+                if isinstance(msg, bytes) and msg:
+                    self.screen_audio.feed_pcm(msg)
+        except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
+            pass
+        finally:
+            self.screen_audio.stop()
+            self.phone_state["screen_audio_active"] = False
+
     async def _connection_handler(self, websocket: websockets.ServerConnection) -> None:
         if getattr(websocket, "_gw_mode", None) == "http":
             return
@@ -4656,6 +4923,9 @@ class AllConnectServer:
             return
         if req_path.startswith("/stream/phone_screen"):
             await self._handle_binary_phone_screen_ws(websocket, req_path)
+            return
+        if req_path.startswith("/stream/phone_audio"):
+            await self._handle_binary_phone_audio_ws(websocket, req_path)
             return
 
         is_global = self._is_global_connection(websocket)
@@ -5227,6 +5497,8 @@ class AllConnectServer:
             await self.bt_audio.stop()
             await asyncio.to_thread(self.call_audio.stop)
             self.notifications.stop()
+            self.companion_panel.stop()
+            self.multi_app.stop()
             await self.global_tunnel.stop()
             await self.usb_bridge.stop()
             await self.transfer_server.stop()

@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
@@ -23,10 +24,12 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
 import androidx.core.app.NotificationCompat
@@ -565,6 +568,7 @@ class KeepAliveService : Service() {
         registerBluetoothWatcher()
         registerVolumeWatcher()
         registerAudioSessionWatcher()
+        registerScreenshotWatcher()
         VolumeBoosterEngine.reapplyIfActive(this)
         PhoneMediaController.attachSessionListener(this)
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -574,6 +578,7 @@ class KeepAliveService : Service() {
         mainHandler.postDelayed(reconnectTickRunnable, 8_000L)
         mainHandler.postDelayed(btReconnectRunnable, 5_000L)
         startLogcatClipboardWatcher()
+        startBtHotspotRfcommServer()
     }
 
     private fun scheduleNetworkNotify() {
@@ -599,6 +604,188 @@ class KeepAliveService : Service() {
                     else -> 0
                 }
                 scheduleNetworkNotify()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private var screenshotObserver: ContentObserver? = null
+    @Volatile
+    private var lastScreenshotUri: String = ""
+
+    private fun hasMediaImagesAccess(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.READ_MEDIA_IMAGES
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun registerScreenshotWatcher() {
+        if (screenshotObserver != null) return
+        try {
+            val obs = object : ContentObserver(mainHandler) {
+                override fun onChange(selfChange: Boolean, uri: Uri?) {
+                    if (!isRunning ||
+                        !AppPowerState.isEnabled(this@KeepAliveService) ||
+                        !AppPowerState.isBgPrefEnabled(this@KeepAliveService, "bg_auto_copy")
+                    ) {
+                        return
+                    }
+                    if (!hasMediaImagesAccess()) return
+                    // Wait 350ms for Android MediaStore to finish flushing the screenshot file
+                    mainHandler.postDelayed({
+                        try {
+                            transferExecutor.execute {
+                                inspectAndEmitLatestScreenshot(attempt = 1)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }, 350L)
+                }
+            }
+            contentResolver.registerContentObserver(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                true,
+                obs
+            )
+            screenshotObserver = obs
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun inspectAndEmitLatestScreenshot(attempt: Int) {
+        if (!isRunning || !AppPowerState.isEnabled(this) || !hasMediaImagesAccess()) return
+        try {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val cols = mutableListOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.SIZE,
+                MediaStore.Images.Media.DATA
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cols.add(MediaStore.Images.Media.RELATIVE_PATH)
+                cols.add(MediaStore.Images.Media.IS_PENDING)
+            }
+            val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                cols.toTypedArray(),
+                "${MediaStore.Images.Media.DATE_ADDED} >= ?",
+                arrayOf((nowSec - 10L).toString()),
+                sortOrder
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return
+                val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+                val dataIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+                val relIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+                } else -1
+                val pendIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
+                } else -1
+
+                val id = if (idIdx >= 0) cursor.getLong(idIdx) else return
+                val name = if (nameIdx >= 0) (cursor.getString(nameIdx) ?: "") else ""
+                val dataPath = if (dataIdx >= 0) (cursor.getString(dataIdx) ?: "") else ""
+                val relPath = if (relIdx >= 0) (cursor.getString(relIdx) ?: "") else ""
+                val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                val isPending = if (pendIdx >= 0) cursor.getInt(pendIdx) == 1 else false
+
+                val combinedLower = "$relPath $dataPath $name".lowercase(Locale.US)
+                if (!combinedLower.contains("screenshot")) return
+
+                if (isPending || size <= 0L) {
+                    if (attempt < 2) {
+                        mainHandler.postDelayed({
+                            try {
+                                transferExecutor.execute { inspectAndEmitLatestScreenshot(attempt = 2) }
+                            } catch (_: Exception) {
+                            }
+                        }, 400L)
+                    }
+                    return
+                }
+
+                val itemUri = Uri.withAppendedPath(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    id.toString()
+                )
+                val uriStr = itemUri.toString()
+                if (uriStr == lastScreenshotUri) return
+
+                val rawBytes = contentResolver.openInputStream(itemUri)?.use { it.readBytes() }
+                    ?: return
+                if (rawBytes.isEmpty() || rawBytes.size > 24 * 1024 * 1024) return
+                val rawHash = sha256Hex(rawBytes)
+                if (rawHash == lastCapturedImageHash) {
+                    lastScreenshotUri = uriStr
+                    return
+                }
+
+                val rawBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return
+                val maxDim = 1920f
+                val scale = minOf(
+                    maxDim / rawBmp.width.coerceAtLeast(1),
+                    maxDim / rawBmp.height.coerceAtLeast(1),
+                    1.0f
+                )
+                val scaled = if (scale < 0.99f) {
+                    Bitmap.createScaledBitmap(
+                        rawBmp,
+                        (rawBmp.width * scale).toInt().coerceAtLeast(1),
+                        (rawBmp.height * scale).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else {
+                    rawBmp
+                }
+                val baos = ByteArrayOutputStream()
+                var quality = 90
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                var compressed = baos.toByteArray()
+                while (compressed.size > 2_500_000 && quality > 65) {
+                    quality -= 10
+                    baos.reset()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                    compressed = baos.toByteArray()
+                }
+                if (scaled !== rawBmp) {
+                    scaled.recycle()
+                }
+                rawBmp.recycle()
+
+                val compHash = sha256Hex(compressed)
+                if (compHash == lastCapturedImageHash) {
+                    lastScreenshotUri = uriStr
+                    return
+                }
+                lastScreenshotUri = uriStr
+                lastCapturedImageHash = compHash
+                val b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
+                mainHandler.post {
+                    NativeBridge.methodChannel?.invokeMethod(
+                        "onNativeClipboardImage",
+                        mapOf("image_b64" to b64, "source" to "screenshot")
+                    )
+                }
             }
         } catch (_: Exception) {
         }
@@ -1135,6 +1322,73 @@ class KeepAliveService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
+    @Volatile
+    private var btHotspotServerRunning = false
+    private var btHotspotServerSocket: android.bluetooth.BluetoothServerSocket? = null
+    private var btHotspotServerThread: Thread? = null
+
+    private fun startBtHotspotRfcommServer() {
+        if (btHotspotServerRunning) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val adapter = try {
+            (getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
+        } catch (_: Exception) {
+            null
+        } ?: return
+        if (!adapter.isEnabled) return
+
+        btHotspotServerRunning = true
+        val t = Thread({
+            val uuid = java.util.UUID.fromString("e8f1c720-7c4d-4d62-b1a9-7a12f4c89001")
+            while (btHotspotServerRunning && isRunning && AppPowerState.isEnabled(this)) {
+                try {
+                    val srv = adapter.listenUsingRfcommWithServiceRecord("AllConnectHotspot", uuid)
+                    btHotspotServerSocket = srv
+                    val sock = srv.accept()
+                    try { srv.close() } catch (_: Exception) {}
+                    btHotspotServerSocket = null
+                    try {
+                        val reader = sock.inputStream.bufferedReader()
+                        val line = reader.readLine()?.trim() ?: ""
+                        if (line == "ENABLE_HOTSPOT") {
+                            if (!PhoneCompanionController.isHotspotEnabled(this)) {
+                                PhoneCompanionController.toggleQuickSetting(this, "hotspot")
+                            }
+                            val ssid = PhoneCompanionController.getHotspotSsid(this)
+                            val safeSsid = ssid.replace("\"", "\\\"")
+                            val json = "{\"ok\":true,\"triggered\":true,\"ssid\":\"$safeSsid\"}\n"
+                            sock.outputStream.write(json.toByteArray(Charsets.UTF_8))
+                            sock.outputStream.flush()
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        try { sock.close() } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {
+                    if (!btHotspotServerRunning) break
+                    try { Thread.sleep(3000L) } catch (_: Exception) { break }
+                }
+            }
+        }, "AllConnectBtHotspot")
+        t.isDaemon = true
+        btHotspotServerThread = t
+        t.start()
+    }
+
+    private fun stopBtHotspotRfcommServer() {
+        btHotspotServerRunning = false
+        try {
+            btHotspotServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        btHotspotServerSocket = null
+        btHotspotServerThread = null
+    }
+
     override fun onDestroy() {
         if (runningInstance === this) {
             runningInstance = null
@@ -1154,7 +1408,15 @@ class KeepAliveService : Service() {
             }
         }
         audioSessionReceiver = null
+        screenshotObserver?.let { obs ->
+            try {
+                contentResolver.unregisterContentObserver(obs)
+            } catch (_: Exception) {
+            }
+        }
+        screenshotObserver = null
         VolumeBoosterEngine.releaseHandlesOnly(this)
+        stopBtHotspotRfcommServer()
         bluetoothReceiver?.let { br ->
             try {
                 unregisterReceiver(br)

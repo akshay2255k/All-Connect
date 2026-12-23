@@ -2,8 +2,11 @@ package com.appu.allconnect.mobile_app
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.Context
@@ -11,6 +14,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import java.io.FileInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import android.media.projection.MediaProjectionManager
@@ -22,6 +27,8 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
+import android.telephony.SmsManager
+import android.telephony.TelephonyManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.FlutterInjector
@@ -177,6 +184,166 @@ object NativeBridge {
         mainHandler.post {
             methodChannel?.invokeMethod("onDocCaptureResult", payload)
         }
+    }
+
+    private fun buildDeviceCapabilities(appCtx: Context): Map<String, Any> {
+        val pkg = appCtx.packageName
+        val sdk = Build.VERSION.SDK_INT
+
+        val remoteEnabled = ScreenControlAccessibilityService.isEnabled(appCtx)
+        val remoteBound = ScreenControlAccessibilityService.instance != null
+        val remoteState = when {
+            remoteBound -> "active"
+            remoteEnabled -> "not_working"
+            else -> "disabled"
+        }
+
+        val autoCopyEnabled = isAccessibilityServiceEnabled(appCtx)
+        val autoCopyBound = ClipboardAccessibilityService.instance != null
+        val autoCopyState = when {
+            autoCopyBound -> "active"
+            autoCopyEnabled -> "not_working"
+            else -> "disabled"
+        }
+
+        val smsReadOk = ContextCompat.checkSelfPermission(
+            appCtx, Manifest.permission.READ_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        val smsSendOk = ContextCompat.checkSelfPermission(
+            appCtx, Manifest.permission.SEND_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val mmsSupported = try {
+            val tm = appCtx.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            val hasPhone = appCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY) ||
+                (tm?.phoneType ?: TelephonyManager.PHONE_TYPE_NONE) != TelephonyManager.PHONE_TYPE_NONE
+            val hasSmsMgr = if (sdk >= Build.VERSION_CODES.S) {
+                appCtx.getSystemService(SmsManager::class.java) != null
+            } else {
+                @Suppress("DEPRECATION")
+                SmsManager.getDefault() != null
+            }
+            hasPhone && hasSmsMgr
+        } catch (_: Exception) {
+            false
+        }
+
+        val mediaImagesGranted = if (sdk >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                appCtx, Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED || hasAllFilesAccess()
+        } else {
+            ContextCompat.checkSelfPermission(
+                appCtx, Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED || hasAllFilesAccess()
+        }
+
+        val btAdapter = try {
+            (appCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        } catch (_: Exception) {
+            null
+        }
+        val btSupported = btAdapter != null &&
+            appCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
+        val btEnabled = try {
+            btAdapter?.isEnabled == true
+        } catch (_: Exception) {
+            false
+        }
+        val btConnectGranted = if (sdk >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                appCtx, Manifest.permission.BLUETOOTH_CONNECT
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
+        val mfg = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        val mfgLow = mfg.lowercase()
+        val brandLow = (Build.BRAND ?: "").lowercase()
+        val romFamily = when {
+            mfgLow.contains("realme") || mfgLow.contains("oppo") || brandLow.contains("realme") || brandLow.contains("oppo") -> "coloros_realme_oppo"
+            mfgLow.contains("oneplus") || brandLow.contains("oneplus") -> "oxygenos_oneplus"
+            mfgLow.contains("xiaomi") || mfgLow.contains("redmi") || mfgLow.contains("poco") || brandLow.contains("xiaomi") -> "miui_hyperos_xiaomi"
+            mfgLow.contains("samsung") -> "oneui_samsung"
+            mfgLow.contains("vivo") || mfgLow.contains("iqoo") -> "funtouch_vivo"
+            mfgLow.contains("google") -> "stock_pixel_aosp"
+            else -> "other"
+        }
+
+        val totalRamMb = try {
+            val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            (mi.totalMem / (1024L * 1024L)).toInt()
+        } catch (_: Exception) {
+            0
+        }
+        val perfTier = when {
+            totalRamMb in 1..4096 -> "low"
+            totalRamMb in 4097..6144 -> "mid"
+            else -> "high"
+        }
+        ScreenCastService.applyPerformanceTier(perfTier)
+
+        val sm = appCtx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val hasGyro = sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null
+        val hasRotVec = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) != null
+
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryUnrestricted = if (sdk >= Build.VERSION_CODES.M && pm != null) {
+            pm.isIgnoringBatteryOptimizations(pkg)
+        } else {
+            true
+        }
+
+        val oemGuidance = when (romFamily) {
+            "coloros_realme_oppo", "oxygenos_oneplus" ->
+                "Allow Background / Auto-Launch & Restricted Settings in App Info for uninterrupted sync"
+            "miui_hyperos_xiaomi" ->
+                "Enable Autostart and set Battery Saver to No Restrictions in App Info"
+            "oneui_samsung" ->
+                "Add All Connect to Never Sleeping Apps under Battery & Device Care"
+            "funtouch_vivo" ->
+                "Allow High Background Power Consumption & Autostart in iManager / App Info"
+            else ->
+                "Keep Battery Optimization Unrestricted for reliable 24/7 background sync"
+        }
+
+        return mapOf(
+            "sdk_int" to sdk,
+            "package_name" to pkg,
+            "manufacturer" to mfg,
+            "model" to model,
+            "rom_family" to romFamily,
+            "total_ram_mb" to totalRamMb,
+            "performance_tier" to perfTier,
+            "stream_profile" to when (perfTier) {
+                "low" -> "light"
+                "mid" -> "balanced"
+                else -> "ultra"
+            },
+            "has_gyroscope" to hasGyro,
+            "has_rotation_vector" to hasRotVec,
+            "battery_unrestricted" to batteryUnrestricted,
+            "oem_guidance" to oemGuidance,
+            "app_audio_capture_supported" to (sdk >= Build.VERSION_CODES.Q),
+            "notification_listener_enabled" to PhoneNotificationListenerService.isAccessGranted(appCtx),
+            "accessibility_remote_enabled" to remoteEnabled,
+            "accessibility_remote_bound" to remoteBound,
+            "accessibility_remote_state" to remoteState,
+            "accessibility_autocopy_state" to autoCopyState,
+            "sms_read_granted" to smsReadOk,
+            "sms_send_granted" to smsSendOk,
+            "mms_supported" to mmsSupported,
+            "media_images_granted" to mediaImagesGranted,
+            "bluetooth_supported" to btSupported,
+            "bluetooth_enabled" to btEnabled,
+            "bluetooth_connect_granted" to btConnectGranted,
+            "wireless_debug_supported" to (sdk >= Build.VERSION_CODES.R),
+            "dynamics_processing_supported" to (sdk >= Build.VERSION_CODES.P)
+        )
     }
 
     private fun isAccessibilityServiceEnabled(context: Context): Boolean {
@@ -499,6 +666,15 @@ object NativeBridge {
             }
         }
 
+        PhoneNotificationListenerService.onNotificationRemovedCallback = { notifKey ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                methodChannel?.invokeMethod(
+                    "onPhoneNotificationRemoved",
+                    mapOf("notifKey" to notifKey)
+                )
+            }
+        }
+
         PhoneCallMonitor.onCallStateChanged = { callState ->
             if (AppPowerState.isEnabled(appCtx)) {
                 mainHandler.post {
@@ -533,6 +709,13 @@ object NativeBridge {
                     "onScreenFrame",
                     mapOf("jpg_bytes" to jpgBytes, "w" to w, "h" to h)
                 )
+            }
+        }
+        ScreenCastService.onAudioBytes = { pcmBytes ->
+            if (AppPowerState.isEnabled(appCtx)) {
+                mainHandler.post {
+                    methodChannel?.invokeMethod("onScreenAudioChunk", pcmBytes)
+                }
             }
         }
 
@@ -730,11 +913,14 @@ object NativeBridge {
                     val threadId = call.argument<String>("thread_id") ?: ""
                     val address = call.argument<String>("address") ?: ""
                     val body = call.argument<String>("body") ?: ""
+                    val imageB64 = call.argument<String>("image_b64") ?: ""
+                    val imageMime = call.argument<String>("image_mime") ?: "image/jpeg"
                     bgExecutor.execute {
                         val resp = when (op) {
                             "threads" -> PhoneSmsHelper.getSmsThreads(appCtx, query)
                             "messages" -> PhoneSmsHelper.getSmsMessages(appCtx, threadId, address)
                             "send" -> PhoneSmsHelper.sendSms(appCtx, address, body)
+                            "send_mms" -> PhoneSmsHelper.sendMms(appCtx, address, body, imageB64, imageMime)
                             else -> mapOf("ok" to false, "message" to "Unknown SMS operation")
                         }
                         if (resp["permission_missing"] == true) {
@@ -878,8 +1064,23 @@ object NativeBridge {
                     )
                     result.success(mapOf("ok" to ok, "message" to msg))
                 }
+                "dismissNotification" -> {
+                    val notifKey = call.argument<String>("notifKey") ?: ""
+                    val ok = PhoneNotificationListenerService.cancelNotificationByKey(
+                        appCtx,
+                        notifKey
+                    )
+                    result.success(ok)
+                }
                 "getPhoneTelemetry" -> {
                     result.success(PhoneCompanionController.getTelemetry(appCtx))
+                }
+                "toggleQuickSetting" -> {
+                    val kind = call.argument<String>("kind") ?: ""
+                    bgExecutor.execute {
+                        val res = PhoneCompanionController.toggleQuickSetting(appCtx, kind)
+                        mainHandler.post { result.success(res) }
+                    }
                 }
                 "getPhoneWallpaper" -> {
                     bgExecutor.execute {
@@ -1253,6 +1454,9 @@ object NativeBridge {
                 "getLastTransferState" -> {
                     result.success(KeepAliveService.lastTransferEvent)
                 }
+                "getDeviceCapabilities" -> {
+                    result.success(buildDeviceCapabilities(appCtx))
+                }
                 "getPermissionsStatus" -> {
                     val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         ContextCompat.checkSelfPermission(
@@ -1482,11 +1686,12 @@ object NativeBridge {
                     result.success(VolumeBoosterEngine.getState(appCtx))
                 }
                 "setVolumeBooster" -> {
-                    val pct = (call.argument<Number>("boost_percent")?.toInt() ?: 100).coerceIn(100, 300)
+                    val pct = (call.argument<Number>("boost_percent")?.toInt() ?: 100).coerceIn(100, 500)
                     val clarity = call.argument<Boolean>("ai_clarity") ?: true
+                    val enabledArg = call.argument<Boolean>("enabled")
                     bgExecutor.execute {
-                        val resp = VolumeBoosterEngine.setBoost(appCtx, pct, clarity)
-                        if (pct > 100 && AppPowerState.isEnabled(appCtx)) {
+                        val resp = VolumeBoosterEngine.setBoost(appCtx, pct, clarity, enabledArg)
+                        if (enabledArg != false && pct > 100 && AppPowerState.isEnabled(appCtx)) {
                             resumeKeepAliveIfEnabled(appCtx)
                         }
                         mainHandler.post { result.success(resp) }

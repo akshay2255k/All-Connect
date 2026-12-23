@@ -6,6 +6,9 @@ import android.app.RemoteInput
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -14,6 +17,8 @@ import android.provider.Settings
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Base64
+import java.io.ByteArrayOutputStream
 import java.util.regex.Pattern
 
 class PhoneNotificationListenerService : NotificationListenerService() {
@@ -36,6 +41,9 @@ class PhoneNotificationListenerService : NotificationListenerService() {
         var onNotificationPosted: ((Map<String, Any>) -> Unit)? = null
 
         @Volatile
+        var onNotificationRemovedCallback: ((String) -> Unit)? = null
+
+        @Volatile
         var isListenerBound: Boolean = false
 
         @Volatile
@@ -56,6 +64,26 @@ class PhoneNotificationListenerService : NotificationListenerService() {
         private val activeKeyLastContent = HashMap<String, String>()
         private val activeKeyLastSentAt = HashMap<String, Long>()
         private val replyActionsCache = LinkedHashMap<String, ReplyActionHolder>()
+        private val sentIconPackages = HashSet<String>()
+
+        fun cancelNotificationByKey(context: Context, notifKey: String): Boolean {
+            if (!AppPowerState.isEnabled(context)) return false
+            val cleanKey = notifKey.trim()
+            if (cleanKey.isEmpty()) return false
+            val inst = activeInstance ?: return false
+            return try {
+                inst.cancelNotification(cleanKey)
+                synchronized(dedupLock) {
+                    activeKeyLastTime.remove(cleanKey)
+                    activeKeyLastContent.remove(cleanKey)
+                    activeKeyLastSentAt.remove(cleanKey)
+                    replyActionsCache.remove(cleanKey)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         private val ALLOWED_SMS_PACKAGES = setOf(
             "com.google.android.apps.messaging",
@@ -197,6 +225,7 @@ class PhoneNotificationListenerService : NotificationListenerService() {
                 activeKeyLastContent.clear()
                 activeKeyLastSentAt.clear()
                 replyActionsCache.clear()
+                sentIconPackages.clear()
             }
             isListenerBound = false
             val inst = activeInstance
@@ -341,6 +370,9 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             activeKeyLastContent.remove(key)
             activeKeyLastSentAt.remove(key)
             replyActionsCache.remove(key)
+        }
+        mainHandler.post {
+            onNotificationRemovedCallback?.invoke(key)
         }
     }
 
@@ -558,6 +590,7 @@ class PhoneNotificationListenerService : NotificationListenerService() {
         }
 
         val appName = resolveAppLabel(parsed.pkg)
+        val iconB64 = extractAppIconBase64(parsed.pkg)
         val tsSec = (if (parsed.msgTime > 0L) parsed.msgTime else nowMs) / 1000L
 
         val payload = mapOf<String, Any>(
@@ -568,11 +601,46 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             "title" to parsed.title,
             "text" to parsed.body,
             "otp" to otp,
+            "iconB64" to iconB64,
             "ts" to tsSec
         )
 
         mainHandler.post {
             onNotificationPosted?.invoke(payload)
+        }
+    }
+
+    private fun extractAppIconBase64(pkg: String): String {
+        val cleanPkg = pkg.trim()
+        if (cleanPkg.isEmpty()) return ""
+        synchronized(dedupLock) {
+            if (sentIconPackages.contains(cleanPkg)) return ""
+        }
+        return try {
+            val drawable = packageManager.getApplicationIcon(cleanPkg)
+            val size = 96
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
+                val scaled = Bitmap.createScaledBitmap(drawable.bitmap, size, size, true)
+                canvas.drawBitmap(scaled, 0f, 0f, null)
+                if (scaled !== drawable.bitmap) scaled.recycle()
+            } else {
+                drawable.setBounds(0, 0, size, size)
+                drawable.draw(canvas)
+            }
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 90, baos)
+            bmp.recycle()
+            val bytes = baos.toByteArray()
+            if (bytes.isEmpty() || bytes.size > 128 * 1024) return ""
+            synchronized(dedupLock) {
+                if (sentIconPackages.size > 200) sentIconPackages.clear()
+                sentIconPackages.add(cleanPkg)
+            }
+            Base64.encodeToString(bytes, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            ""
         }
     }
 

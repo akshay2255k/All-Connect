@@ -742,6 +742,7 @@ class _WindowsSelfVolumeBoostCardState
     extends State<WindowsSelfVolumeBoostCard> {
   bool _loading = true;
   bool _installed = false;
+  bool _enabled = true;
   bool _apoReady = false;
   bool _settingUp = false;
   Timer? _setupPollTimer;
@@ -778,6 +779,7 @@ class _WindowsSelfVolumeBoostCardState
           (resp['apo_installed'] == true && resp['apo_writable'] == true);
       setState(() {
         _installed = resp['installed'] == true;
+        _enabled = resp['enabled'] != false;
         _apoReady = ready;
         if (ready && _settingUp) {
           _settingUp = false;
@@ -785,7 +787,7 @@ class _WindowsSelfVolumeBoostCardState
           widget.onBanner?.call('System Audio Engine is ready!');
         }
         _boostPct = ((resp['boost_percent'] as num?)?.toDouble() ?? 100.0)
-            .clamp(100.0, 400.0);
+            .clamp(100.0, 900.0);
         _aiClarity = resp['ai_clarity'] != false;
         _statusLabel = (resp['status_label'] ?? '').toString();
         _loading = false;
@@ -804,21 +806,26 @@ class _WindowsSelfVolumeBoostCardState
   }
 
   Color _accentFor(double pct) {
-    if (pct <= 180.0) return const Color(0xFF00D2B8);
-    if (pct <= 290.0) return const Color(0xFFF59E0B);
+    if (!_enabled) return const Color(0xFF94A3B8);
+    if (pct <= 250.0) return const Color(0xFF00D2B8);
+    if (pct <= 550.0) return const Color(0xFFF59E0B);
     return const Color(0xFFFB7185);
   }
 
-  Future<void> _apply(double pct, bool clarity) async {
+  Future<void> _apply(double pct, bool clarity, {bool? enabled}) async {
+    final prevEnabled = _enabled;
     final prevPct = _boostPct;
     final prevClarity = _aiClarity;
-    final rounded = pct.round().clamp(100, 400);
+    final nextEnabled = enabled ?? _enabled;
+    final rounded = pct.round().clamp(100, 900);
     setState(() {
+      _enabled = nextEnabled;
       _boostPct = rounded.toDouble();
       _aiClarity = clarity;
     });
     final resp = await widget.sendIpc({
       'action': 'set_volume_booster',
+      'enabled': nextEnabled,
       'boost_percent': rounded,
       'ai_clarity': clarity,
     });
@@ -829,6 +836,7 @@ class _WindowsSelfVolumeBoostCardState
           resp['engine_setup_done'] == true ||
           (resp['apo_installed'] == true && resp['apo_writable'] == true);
       setState(() {
+        _enabled = resp['enabled'] != false;
         _apoReady = ready;
         _statusLabel = (resp['status_label'] ?? resp['message'] ?? '').toString();
       });
@@ -836,6 +844,7 @@ class _WindowsSelfVolumeBoostCardState
       final msg = (resp is Map ? resp['message']?.toString() : null) ??
           'Failed to apply volume boost.';
       setState(() {
+        _enabled = prevEnabled;
         _boostPct = prevPct;
         _aiClarity = prevClarity;
         _statusLabel = msg;
@@ -932,7 +941,7 @@ class _WindowsSelfVolumeBoostCardState
                   border: Border.all(color: accent.withValues(alpha: 0.45)),
                 ),
                 child: Text(
-                  '${_boostPct.round()}% • $dbLabel',
+                  _enabled ? '${_boostPct.round()}% • $dbLabel' : 'Boost OFF',
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w800,
@@ -940,75 +949,95 @@ class _WindowsSelfVolumeBoostCardState
                   ),
                 ),
               ),
+              const SizedBox(width: 6),
+              Transform.scale(
+                scale: 0.72,
+                child: Switch.adaptive(
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  value: _enabled,
+                  activeTrackColor: accent.withValues(alpha: 0.65),
+                  onChanged: (val) => _apply(_boostPct, _aiClarity, enabled: val),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 8),
-          SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              activeTrackColor: accent,
-              thumbColor: accent,
-              overlayColor: accent.withValues(alpha: 0.2),
-              trackHeight: 5,
-            ),
-            child: Slider(
-              value: _boostPct,
-              min: 100,
-              max: 400,
-              divisions: 60,
-              onChanged: (v) => setState(() => _boostPct = v),
-              onChangeEnd: (v) => _apply(v, _aiClarity),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: const ['100%', '200%', '300%', '400%']
-                  .map(
-                    (t) => Text(
-                      t,
+          Opacity(
+            opacity: _enabled ? 1.0 : 0.42,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    activeTrackColor: accent,
+                    thumbColor: accent,
+                    overlayColor: accent.withValues(alpha: 0.2),
+                    trackHeight: 5,
+                  ),
+                  child: Slider(
+                    value: _boostPct,
+                    min: 100,
+                    max: 900,
+                    divisions: 80,
+                    onChanged: _enabled ? (v) => setState(() => _boostPct = v) : null,
+                    onChangeEnd: _enabled ? (v) => _apply(v, _aiClarity) : null,
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: const ['100%', '300%', '600%', '900%']
+                        .map(
+                          (t) => Text(
+                            t,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Icon(Icons.auto_awesome_rounded, size: 15, color: accent),
+                    const SizedBox(width: 6),
+                    Text(
+                      'AI Clarity Ultra',
                       style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSurfaceVariant,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
                       ),
                     ),
-                  )
-                  .toList(),
+                    const SizedBox(width: 6),
+                    Switch.adaptive(
+                      value: _aiClarity,
+                      activeTrackColor: accent.withValues(alpha: 0.6),
+                      onChanged: _enabled ? (v) => _apply(_boostPct, v) : null,
+                    ),
+                    const Spacer(),
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        minimumSize: const Size(0, 30),
+                      ),
+                      onPressed: (!_enabled || _boostPct <= 100.0)
+                          ? null
+                          : () => _apply(100, _aiClarity),
+                      child: const Text(
+                        'Reset (100%)',
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Icon(Icons.auto_awesome_rounded, size: 15, color: accent),
-              const SizedBox(width: 6),
-              Text(
-                'AI Clarity Ultra',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w700,
-                  color: cs.onSurface,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Switch.adaptive(
-                value: _aiClarity,
-                activeTrackColor: accent.withValues(alpha: 0.6),
-                onChanged: (v) => _apply(_boostPct, v),
-              ),
-              const Spacer(),
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  minimumSize: const Size(0, 30),
-                ),
-                onPressed: _boostPct <= 100.0 ? null : () => _apply(100, _aiClarity),
-                child: const Text(
-                  'Reset (100%)',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
-                ),
-              ),
-            ],
           ),
           if (!_apoReady) ...[
             const SizedBox(height: 8),

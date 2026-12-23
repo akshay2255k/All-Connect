@@ -1,7 +1,8 @@
-"""Windows 11 Native System-Wide Self Volume Booster (100%..400%) with AI Clarity Ultra DSP.
+"""Windows 11 Native System-Wide Self Volume Booster (100%..900%) with AI Clarity Ultra DSP.
 
 ZERO third-party apps — powered by our own signed AllConnectAudioAPO.dll
-controlled in <1ms via shared memory (Global\\AllConnectAudioBoostMem).
+controlled in <1ms via shared memory (Global\\AllConnectAudioBoostMem),
+with instant Acer TrueHarmony / OEM audio restoration when toggled OFF.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from pathlib import Path
 import struct
 import sys
 from typing import Any
+import urllib.request
 
 from app_paths import get_data_dir, get_programdata_dir
 
@@ -24,12 +26,14 @@ SHM_MAGIC = 0x41434150
 SHM_VERSION = 2
 SHM_FMT = "<IIIIIIIIQII"
 SHM_SIZE = struct.calcsize(SHM_FMT)  # 48 bytes
+MAX_BOOST_PERCENT = 900
 
 _FILE_MAP_READ_WRITE = 0x0006
 _PAGE_READWRITE = 0x04
 _INVALID_HANDLE = wintypes.HANDLE(-1)
 
 _MEMORY_STATE: dict[str, Any] = {
+    "enabled": True,
     "boost_percent": 100,
     "ai_clarity": True,
     "engine_setup_done": False,
@@ -47,8 +51,12 @@ def _state_file() -> Path:
     return _pack_dir() / "booster_state.json"
 
 
+def _installed_apo_dir() -> Path:
+    return get_programdata_dir() / "audio_apo"
+
+
 def _installed_dll_path() -> Path:
-    return get_programdata_dir() / "audio_apo" / "AllConnectAudioAPO.dll"
+    return _installed_apo_dir() / "AllConnectAudioAPO.dll"
 
 
 def _pack_dll_path() -> Path:
@@ -65,7 +73,7 @@ def is_pack_installed() -> bool:
 
 
 def percent_to_db(percent: int) -> float:
-    clamped = max(100, min(400, int(percent)))
+    clamped = max(100, min(MAX_BOOST_PERCENT, int(percent)))
     if clamped <= 100:
         return 0.0
     return round(20.0 * math.log10(clamped / 100.0), 2)
@@ -84,6 +92,44 @@ def is_engine_registered() -> bool:
             return True
     except OSError:
         return False
+
+
+def is_apo_attached_to_endpoints() -> bool:
+    """True when our CLSID is currently attached to at least one active render endpoint FxProperties."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        render_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
+        clsid_u = APO_CLSID.upper()
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, render_path, 0, winreg.KEY_READ) as root:
+            idx = 0
+            while True:
+                try:
+                    ep = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(root, rf"{ep}\FxProperties", 0, winreg.KEY_READ) as fx:
+                        for prop_name in (
+                            "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15",
+                            "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14",
+                            "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13",
+                        ):
+                            try:
+                                val, _ = winreg.QueryValueEx(fx, prop_name)
+                                items = val if isinstance(val, list) else [str(val)]
+                                if any(str(x).upper() == clsid_u for x in items):
+                                    return True
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return False
 
 
 def _ensure_shm() -> tuple[Any, Any]:
@@ -165,7 +211,6 @@ def _ensure_shm() -> tuple[Any, Any]:
 
     _SHM_HANDLE = h_map
     _SHM_VIEW = p_view
-    # Initialize header only if blank
     try:
         magic = struct.unpack_from("<I", ctypes.string_at(p_view, 4), 0)[0]
         if magic != SHM_MAGIC:
@@ -206,8 +251,7 @@ def _write_shm_control(enabled: bool, boost_percent: int, ai_clarity: bool) -> b
     try:
         cur = _read_shm_telemetry()
         next_seq = (cur["seq"] + 1) & 0xFFFFFFFF
-        clamped = max(100, min(400, int(boost_percent)))
-        # Write magic+ver+seq+enabled+boost_percent+ai_clarity ONLY (preserve telemetry!)
+        clamped = max(100, min(MAX_BOOST_PERCENT, int(boost_percent)))
         ctypes.memmove(
             view,
             struct.pack(
@@ -226,21 +270,24 @@ def _write_shm_control(enabled: bool, boost_percent: int, ai_clarity: bool) -> b
         return False
 
 
-def _load_persisted_state() -> tuple[int, bool, bool]:
+def _load_persisted_state() -> tuple[bool, int, bool, bool]:
     sf = _state_file()
     if sf.is_file():
         try:
             data = json.loads(sf.read_text(encoding="utf-8"))
-            pct = max(100, min(400, int(data.get("boost_percent", 100))))
+            en = bool(data.get("enabled", True))
+            pct = max(100, min(MAX_BOOST_PERCENT, int(data.get("boost_percent", 100))))
             clarity = bool(data.get("ai_clarity", True))
             done = bool(data.get("engine_setup_done", False))
+            _MEMORY_STATE["enabled"] = en
             _MEMORY_STATE["boost_percent"] = pct
             _MEMORY_STATE["ai_clarity"] = clarity
             _MEMORY_STATE["engine_setup_done"] = done
-            return pct, clarity, done
+            return en, pct, clarity, done
         except Exception:
             pass
     return (
+        bool(_MEMORY_STATE.get("enabled", True)),
         int(_MEMORY_STATE["boost_percent"]),
         bool(_MEMORY_STATE["ai_clarity"]),
         bool(_MEMORY_STATE.get("engine_setup_done", False)),
@@ -248,12 +295,14 @@ def _load_persisted_state() -> tuple[int, bool, bool]:
 
 
 def _save_persisted_state(
+    enabled: bool,
     percent: int,
     ai_clarity: bool,
     engine_setup_done: bool | None = None,
 ) -> None:
     if engine_setup_done is None:
-        _, _, engine_setup_done = _load_persisted_state()
+        _, _, _, engine_setup_done = _load_persisted_state()
+    _MEMORY_STATE["enabled"] = bool(enabled)
     _MEMORY_STATE["boost_percent"] = percent
     _MEMORY_STATE["ai_clarity"] = ai_clarity
     _MEMORY_STATE["engine_setup_done"] = bool(engine_setup_done)
@@ -262,6 +311,7 @@ def _save_persisted_state(
         _state_file().write_text(
             json.dumps(
                 {
+                    "enabled": bool(enabled),
                     "boost_percent": percent,
                     "ai_clarity": ai_clarity,
                     "engine_setup_done": bool(engine_setup_done),
@@ -272,14 +322,36 @@ def _save_persisted_state(
         )
 
 
+def _call_unlock_audio_toggle(action: str) -> tuple[bool, str]:
+    """Ask Session-0 LocalSystem AllConnectUnlockService to attach/detach APO with ZERO UAC."""
+    url = "http://127.0.0.1:8769/internal/audio-toggle"
+    body = json.dumps({"action": action}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        # Bypass any system HTTP proxy on loopback
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=28) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("ok"):
+                return True, "ok"
+            return False, str(data.get("error") or f"rc={data.get('rc')}")
+    except Exception as exc:
+        return False, str(exc)
+
+
 def get_state() -> dict[str, Any]:
     installed = is_pack_installed()
-    pct, clarity, done = _load_persisted_state() if installed else (100, True, False)
+    enabled, pct, clarity, done = _load_persisted_state() if installed else (False, 100, True, False)
     engine_ok = is_engine_registered()
     shm_ok = bool(_ensure_shm()[1]) if sys.platform == "win32" else False
     engine_ready = engine_ok and shm_ok
     if engine_ready and installed and not done:
-        _save_persisted_state(pct, clarity, engine_setup_done=True)
+        _save_persisted_state(enabled, pct, clarity, engine_setup_done=True)
         done = True
 
     telemetry = _read_shm_telemetry() if engine_ready else {
@@ -288,10 +360,13 @@ def get_state() -> dict[str, Any]:
         "processed_frames": 0,
         "active_instances": 0,
     }
-    active = bool(engine_ready and installed and pct > 100)
+    attached = is_apo_attached_to_endpoints() if (engine_ok and enabled) else False
+    active = bool(engine_ready and installed and enabled and pct > 100)
 
     if not installed:
         status_label = "Not installed"
+    elif not enabled:
+        status_label = "Boost OFF • OEM Audio active"
     elif not engine_ok:
         status_label = "Native Audio Engine setup needed (Admin)"
     elif pct <= 100:
@@ -306,14 +381,17 @@ def get_state() -> dict[str, Any]:
 
     return {
         "installed": installed,
+        "enabled": bool(enabled),
         "engine": "AllConnectAudioAPO.dll",
         "boost_percent": pct,
-        "gain_db": percent_to_db(pct),
+        "max_boost_percent": MAX_BOOST_PERCENT,
+        "gain_db": percent_to_db(pct) if enabled else 0.0,
         "ai_clarity": clarity,
         "engine_ready": engine_ready,
         "apo_installed": engine_ok,
         "apo_writable": engine_ready,
         "apo_ready": engine_ready,
+        "apo_attached": attached,
         "engine_setup_done": done,
         "apo_active": active,
         "processed_frames": telemetry["processed_frames"],
@@ -324,19 +402,80 @@ def get_state() -> dict[str, Any]:
     }
 
 
-def set_boost(percent: int, ai_clarity: bool | None = None) -> dict[str, Any]:
+def set_boost(
+    percent: int,
+    ai_clarity: bool | None = None,
+    enabled: bool | None = None,
+) -> dict[str, Any]:
     if not is_pack_installed():
         return {"ok": False, "message": "Volume Booster pack is not downloaded.", **get_state()}
 
-    _, cur_clarity, done = _load_persisted_state()
-    next_pct = max(100, min(400, int(percent)))
+    cur_enabled, cur_pct, cur_clarity, done = _load_persisted_state()
+    next_enabled = cur_enabled if enabled is None else bool(enabled)
+    next_pct = max(100, min(MAX_BOOST_PERCENT, int(percent)))
     next_clarity = cur_clarity if ai_clarity is None else bool(ai_clarity)
-
     engine_ok = is_engine_registered()
-    shm_written = _write_shm_control(next_pct > 100, next_pct, next_clarity)
 
+    # Handle Mini ON/OFF toggle transition cleanly (Acer TrueHarmony restoration!)
+    if enabled is not None and next_enabled != cur_enabled and engine_ok:
+        if not next_enabled:
+            _write_shm_control(False, next_pct, next_clarity)
+            ok_t, msg_t = _call_unlock_audio_toggle("disable")
+            if not ok_t and sys.platform == "win32":
+                unreg = _pack_dir() / "scripts" / "unregister_audio_apo.ps1"
+                if unreg.is_file():
+                    ctypes.windll.shell32.ShellExecuteW(
+                        None,
+                        "runas",
+                        "powershell.exe",
+                        f'-NoProfile -ExecutionPolicy Bypass -File "{unreg}" -DetachOnly -Silent',
+                        None,
+                        0,
+                    )
+                    ok_t = True
+            _save_persisted_state(False, next_pct, next_clarity, engine_setup_done=done)
+            return {
+                "ok": True,
+                "applied_system_wide": False,
+                "message": "Boost OFF • OEM Audio restored.",
+                **get_state(),
+            }
+        else:
+            if not is_apo_attached_to_endpoints():
+                ok_t, _ = _call_unlock_audio_toggle("enable")
+                if not ok_t and sys.platform == "win32":
+                    reg = _pack_dir() / "scripts" / "register_audio_apo.ps1"
+                    if reg.is_file():
+                        ctypes.windll.shell32.ShellExecuteW(
+                            None,
+                            "runas",
+                            "powershell.exe",
+                            f'-NoProfile -ExecutionPolicy Bypass -File "{reg}" -Silent',
+                            None,
+                            0,
+                        )
+            shm_written = _write_shm_control(next_pct > 100, next_pct, next_clarity)
+            _save_persisted_state(True, next_pct, next_clarity, engine_setup_done=done)
+            return {
+                "ok": True,
+                "applied_system_wide": bool(shm_written),
+                "message": f"Boost ON ({next_pct}%)",
+                **get_state(),
+            }
+
+    if not next_enabled:
+        _write_shm_control(False, next_pct, next_clarity)
+        _save_persisted_state(False, next_pct, next_clarity, engine_setup_done=done)
+        return {
+            "ok": True,
+            "applied_system_wide": False,
+            "message": "Boost OFF",
+            **get_state(),
+        }
+
+    shm_written = _write_shm_control(next_pct > 100, next_pct, next_clarity)
     if next_pct > 100 and not (engine_ok and shm_written):
-        _save_persisted_state(next_pct, next_clarity, engine_setup_done=done)
+        _save_persisted_state(next_enabled, next_pct, next_clarity, engine_setup_done=done)
         msg = (
             "Click 'Enable System Audio Engine (Admin)' once to activate native boosting."
             if not engine_ok
@@ -349,7 +488,7 @@ def set_boost(percent: int, ai_clarity: bool | None = None) -> dict[str, Any]:
             **get_state(),
         }
 
-    _save_persisted_state(next_pct, next_clarity, engine_setup_done=(done or (engine_ok and shm_written)))
+    _save_persisted_state(next_enabled, next_pct, next_clarity, engine_setup_done=(done or (engine_ok and shm_written)))
     msg = (
         "Standby (100% standard volume)"
         if next_pct <= 100
@@ -365,6 +504,7 @@ def set_boost(percent: int, ai_clarity: bool | None = None) -> dict[str, Any]:
 
 def reset_and_cleanup() -> None:
     """Reset self-boost to 100% and cleanly unregister AllConnectAudioAPO.dll."""
+    _MEMORY_STATE["enabled"] = False
     _MEMORY_STATE["boost_percent"] = 100
     _MEMORY_STATE["ai_clarity"] = True
     _MEMORY_STATE["engine_setup_done"] = False
@@ -387,10 +527,11 @@ def trigger_apo_setup() -> tuple[bool, str]:
     helper = _pack_dir() / "scripts" / "register_audio_apo.ps1"
     dll = _pack_dll_path()
     if not helper.is_file() or not dll.is_file():
-        return False, "Native audio engine files missing. Re-download Volume Booster v2.0.0."
+        return False, "Native audio engine files missing. Re-download Volume Booster v3.0.0."
     try:
         _ensure_shm()
-        params = f'-NoProfile -ExecutionPolicy Bypass -File "{helper}" -DllSource "{dll}"'
+        backup = _installed_apo_dir() / "oem_audio_original_backup.json"
+        params = f'-NoProfile -ExecutionPolicy Bypass -File "{helper}" -DllSource "{dll}" -BackupPath "{backup}"'
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, None, 1)
         if rc > 32:
             return True, "Launched native Audio Engine setup (approve UAC prompt)."

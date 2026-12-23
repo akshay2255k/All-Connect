@@ -552,6 +552,45 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ),
               ),
               const SizedBox(height: 8),
+              if (widget.connection.deviceCapabilities['accessibility_remote_state'] == 'not_working' ||
+                  widget.connection.deviceCapabilities['accessibility_autocopy_state'] == 'not_working') ...[
+                LiquidGlassCard(
+                  padding: const EdgeInsets.all(14),
+                  borderRadius: 18,
+                  borderOverride: p.warning.withValues(alpha: 0.55),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.warning_amber_rounded, color: p.warning, size: 20),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Accessibility Recovery Needed',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                          ),
+                          FilledButton.tonal(
+                            onPressed: widget.connection.openAccessibilitySettings,
+                            child: const Text('Fix Now', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Remote Control Accessibility paused after app update — open Accessibility Settings and toggle All Connect Remote Control OFF then ON. (For Android 13–15 sideloaded APKs, also check App Info → ⋮ → Allow restricted settings.)',
+                        style: TextStyle(fontSize: 11.5, color: p.textSecondary, height: 1.35),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
               Opacity(
                 opacity: appEnabled ? 1.0 : 0.55,
                 child: LiquidGlassCard(
@@ -860,6 +899,56 @@ class _SettingsScreenState extends State<SettingsScreen>
                         ),
                       ),
                     ),
+                    Divider(
+                      height: 1,
+                      color: p.glassBorder.withValues(alpha: 0.4),
+                    ),
+                    Builder(
+                      builder: (context) {
+                        final caps = widget.connection.deviceCapabilities;
+                        final mfg = (caps['manufacturer'] ?? '').toString();
+                        final model = (caps['model'] ?? '').toString();
+                        final rom = (caps['rom_family'] ?? '').toString();
+                        final ramMb = (caps['total_ram_mb'] as num?)?.toInt() ?? 0;
+                        final tier = (caps['performance_tier'] ?? 'mid').toString();
+                        final guidance = (caps['oem_guidance'] ?? '').toString();
+                        final deviceTitle = [mfg, model].where((s) => s.isNotEmpty).join(' ');
+                        final sub = [
+                          if (deviceTitle.isNotEmpty) deviceTitle,
+                          if (rom.isNotEmpty) rom,
+                          if (ramMb > 0) '${(ramMb / 1024).toStringAsFixed(1)} GB RAM ($tier)',
+                        ].join(' • ');
+                        return ListTile(
+                          leading: Icon(
+                            Icons.auto_awesome_rounded,
+                            color: p.primary,
+                          ),
+                          title: Text(
+                            'Adaptive AI Profile',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                          subtitle: Text(
+                            sub.isNotEmpty
+                                ? (guidance.isNotEmpty ? '$sub\n$guidance' : sub)
+                                : 'Tap Re-Scan to auto-configure this device',
+                            style: TextStyle(fontSize: 11.5, color: p.textSecondary),
+                          ),
+                          isThreeLine: guidance.isNotEmpty && sub.isNotEmpty,
+                          trailing: TextButton.icon(
+                            onPressed: () async {
+                              await widget.connection.refreshDeviceCapabilities();
+                              if (mounted) setState(() {});
+                            },
+                            icon: const Icon(Icons.refresh_rounded, size: 16),
+                            label: const Text('Re-Scan'),
+                          ),
+                        );
+                      },
+                    ),
                     if (pc != null) ...[
                       Divider(
                         height: 1,
@@ -1141,7 +1230,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      'All Connect • Version 1.2.6',
+                      'All Connect • Version 1.2.7',
                       style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],

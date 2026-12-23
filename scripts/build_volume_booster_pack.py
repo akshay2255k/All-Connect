@@ -1,7 +1,8 @@
-"""Build the separate cloud-only volume_booster v2.0.0 pack zip + manifest.json.
+"""Build the separate cloud-only volume_booster v3.0.0 pack zip + manifest.json.
 
 ZERO third-party apps — ships our own native signed AllConnectAudioAPO.dll
-with Ultra-Premium AI Clarity DSP (Laptop 400% & Phone 300%).
+with 900% PC / 500% Phone Intelligent AI Clarity Ultra DSP and Acer TrueHarmony
+clean OEM audio restoration.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ DLL_PATH = APO_DIR / "AllConnectAudioAPO.dll"
 REG_PS1 = APO_DIR / "register_audio_apo.ps1"
 UNREG_PS1 = APO_DIR / "unregister_audio_apo.ps1"
 
-PACK_VERSION = "2.0.0"
+PACK_VERSION = "3.0.0"
 PACK_OUT = ROOT / "packs" / "volume_booster" / f"v{PACK_VERSION}"
 ZIP_PATH = PACK_OUT / "volume_booster_pack.zip"
 MANIFEST_PATH = PACK_OUT / "manifest.json"
@@ -31,32 +32,32 @@ def main() -> None:
     PACK_OUT.mkdir(parents=True, exist_ok=True)
 
     ai_clarity_ultra = {
-        "profile": "all_connect_ai_clarity_ultra_v2",
+        "profile": "all_connect_ai_clarity_ultra_v3",
         "engine": "AllConnectAudioAPO.dll",
         "clsid": "{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}",
         "shm_name": "Global\\AllConnectAudioBoostMem",
         "windows": {
-            "max_boost_percent": 400,
-            "speaker_protection_hpf_hz": 80,
-            "crossover_low_hz": 250,
-            "crossover_high_hz": 3500,
-            "vocal_clarity_hz": 2000,
+            "max_boost_percent": 900,
+            "speaker_protection_hpf_hz_range": [75, 115],
+            "virtual_bass_harmonic_exciter": True,
+            "crossover_hz": [180, 700, 3500],
+            "vocal_clarity_hz": 2100,
             "de_harsh_hz": [3800, 7800],
-            "lookahead_ms": 2.5,
-            "brickwall_ceiling_db": -0.3,
-            "adaptive_rms_smart_loudness": True,
+            "lookahead_ms": 3.0,
+            "brickwall_ceiling_db": -0.25,
+            "scene_adaptive_rms_crest_zcr": True,
         },
         "android": {
-            "max_boost_percent": 300,
-            "loudness_enhancer_max_mb": 1500,
+            "max_boost_percent": 500,
+            "loudness_enhancer_max_mb": 1800,
             "channels": 2,
             "pre_eq_bands": 10,
             "mbc_bands": 4,
             "mbc_threshold_db": -7.0,
-            "mbc_ratio": 1.7,
-            "mbc_post_gain_db": 2.5,
+            "mbc_ratio": 1.75,
+            "mbc_post_gain_db_range": [2.2, 4.0],
             "post_eq_bands": 4,
-            "limiter_threshold_db": -0.4,
+            "limiter_threshold_db": -0.35,
         },
     }
 
@@ -66,8 +67,8 @@ def main() -> None:
         "version": PACK_VERSION,
         "engine": "AllConnectAudioAPO.dll",
         "default_boost_percent": 100,
-        "max_boost_pc_percent": 400,
-        "max_boost_mobile_percent": 300,
+        "max_boost_pc_percent": 900,
+        "max_boost_mobile_percent": 500,
         "where_to_access_pc": "Open the Media Controller from the bottom bar → Self Volume Boost",
         "where_to_access_mobile": "Open Media & Volume → scroll to Self Boost at the bottom",
     }
@@ -92,8 +93,8 @@ def main() -> None:
         ),
         "description": (
             "Built-in native Windows Audio Engine (zero third-party apps) + Android AI Clarity Ultra! "
-            "Boost laptop audio up to 400% and phone audio up to 300% with adaptive smart loudness, "
-            "multi-band compression, vocal clarity, and brickwall anti-clipping protection."
+            "Boost laptop audio up to 900% and phone audio up to 500% with intelligent scene-adaptive loudness, "
+            "virtual bass exciter, 4-band compression, vocal clarity, brickwall anti-clipping, and instant OEM restoration."
         ),
         "icon": "volume_up",
     }

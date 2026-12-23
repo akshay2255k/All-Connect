@@ -11,12 +11,17 @@ ENGINE_DIR = ROOT_DIR / "pc_engine"
 ICON_PATH = ROOT_DIR / "windows_app" / "windows" / "runner" / "resources" / "app_icon.ico"
 
 binaries = []
-datas = []
+datas = [
+    (str(ENGINE_DIR / "assets" / "notif_icons"), "assets/notif_icons"),
+]
 hiddenimports = [
     "engine_launcher",
     "server",
+    "adaptive_ai",
     "unlock_service",
     "notification_popup",
+    "companion_panel",
+    "multi_app",
     "system_setup",
     "setup_unlock_admin",
     "setup_autostart",
@@ -33,6 +38,7 @@ hiddenimports = [
     "global_tunnel",
     "laser_overlay",
     "pc_screen",
+    "screen_audio",
     "security",
     "send_to_phone",
     "system_info",

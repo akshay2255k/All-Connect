@@ -1,3 +1,4 @@
+import base64
 from collections import deque
 import json
 import os
@@ -10,11 +11,103 @@ import sys
 import threading
 import time
 
-from app_paths import get_data_dir, is_frozen
+from app_paths import get_data_dir, get_engine_dir, is_frozen
 
 BASE_DIR = get_data_dir()
 POPUP_LOG_PATH = BASE_DIR / "notification_popup.log"
 DEFAULT_IPC_PORT = 8767
+_NOTIF_FONT_FAMILIES = [
+    "Segoe UI",
+    "Nirmala UI",
+    "Segoe UI Emoji",
+    "Segoe UI Symbol",
+]
+
+
+def get_notif_icons_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        cand = Path(meipass) / "assets" / "notif_icons"
+        if cand.is_dir():
+            return cand
+    return get_engine_dir() / "assets" / "notif_icons"
+
+
+def get_app_icon_cache_dir() -> Path:
+    cache_dir = get_data_dir() / "app_icon_cache"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return cache_dir
+
+
+def _safe_pkg_filename(package_name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", (package_name or "").strip())
+    return clean.strip("._")[:120]
+
+
+def save_cached_app_icon(package_name: str, icon_b64: str) -> Path | None:
+    safe_pkg = _safe_pkg_filename(package_name)
+    raw_b64 = (icon_b64 or "").strip()
+    if not safe_pkg or not raw_b64:
+        return None
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=False)
+    except Exception:
+        return None
+    if len(raw_bytes) < 32 or len(raw_bytes) > 256 * 1024:
+        return None
+    target = get_app_icon_cache_dir() / f"{safe_pkg}.png"
+    try:
+        if target.is_file() and target.stat().st_size == len(raw_bytes):
+            return target
+        tmp = target.with_suffix(".tmp")
+        tmp.write_bytes(raw_bytes)
+        tmp.replace(target)
+        return target
+    except Exception:
+        return None
+
+
+def resolve_notification_icon(
+    app_name: str,
+    package_name: str,
+    has_otp: bool,
+    is_call: bool = False,
+) -> Path | None:
+    icons_dir = get_notif_icons_dir()
+    if has_otp:
+        otp_icon = icons_dir / "otp-logo.png"
+        if otp_icon.is_file():
+            return otp_icon
+    if is_call:
+        call_icon = icons_dir / "call-logo.png"
+        if call_icon.is_file():
+            return call_icon
+
+    safe_pkg = _safe_pkg_filename(package_name)
+    if safe_pkg:
+        cached = get_app_icon_cache_dir() / f"{safe_pkg}.png"
+        if cached.is_file() and cached.stat().st_size > 32:
+            return cached
+
+    low = f"{app_name} {package_name}".lower()
+    if "whatsapp" in low:
+        cand = icons_dir / "whatsapp-logo.png"
+        if cand.is_file():
+            return cand
+    if "instagram" in low:
+        cand = icons_dir / "instagram-logo.png"
+        if cand.is_file():
+            return cand
+    if any(tok in low for tok in ("message", "sms", "mms", "messaging")):
+        cand = icons_dir / "messages-logo.png"
+        if cand.is_file():
+            return cand
+
+    default_icon = icons_dir / "default-logo.png"
+    return default_icon if default_icon.is_file() else None
 
 _OTP_KEYWORD_RE = re.compile(
     r"\b(otp|one[\s-]?time[\s-]?pass(?:word|code)?|verification[\s-]?code|"
@@ -126,10 +219,17 @@ def _send_call_action_ipc(call_action: str, ipc_port: int = DEFAULT_IPC_PORT) ->
         pass
 
 
-def _send_simple_ipc(action_name: str, ipc_port: int = DEFAULT_IPC_PORT) -> None:
+def _send_simple_ipc(
+    action_name: str,
+    ipc_port: int = DEFAULT_IPC_PORT,
+    extra: dict | None = None,
+) -> None:
+    payload: dict = {"action": action_name}
+    if extra:
+        payload.update(extra)
     try:
         with socket.create_connection(("127.0.0.1", ipc_port), timeout=4.0) as sock:
-            sock.sendall((json.dumps({"action": action_name}) + "\n").encode("utf-8"))
+            sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
     except Exception:
         pass
 
@@ -225,17 +325,26 @@ class NotificationPopupManager:
         notif_key: str = "",
         can_reply: bool = False,
         ts: int | None = None,
+        icon_b64: str = "",
     ) -> dict:
+        clean_app = app_name.strip() or "Phone"
+        clean_pkg = package_name.strip()
+        if icon_b64 and clean_pkg:
+            save_cached_app_icon(clean_pkg, icon_b64)
+        icon_path = resolve_notification_icon(
+            clean_app, clean_pkg, bool(otp.strip())
+        )
         item = {
             "id": f"n-{int(time.time() * 1000)}",
-            "app_name": app_name.strip() or "Phone",
-            "package_name": package_name.strip(),
+            "app_name": clean_app,
+            "package_name": clean_pkg,
             "notif_key": notif_key.strip(),
             "can_reply": bool(can_reply and notif_key.strip()),
             "title": title.strip(),
             "text": text.strip(),
             "otp": otp.strip(),
             "otp_copied": bool(otp_copied),
+            "icon_path": str(icon_path) if icon_path else "",
             "ts": int(ts or time.time()),
         }
 
@@ -258,6 +367,39 @@ class NotificationPopupManager:
                     self._proc = None
 
         return item
+
+    def remove_by_notif_key(self, notif_key: str, item_id: str = "") -> bool:
+        clean_key = (notif_key or "").strip()
+        clean_id = (item_id or "").strip()
+        if not clean_key and not clean_id:
+            return False
+        removed = False
+        with self._lock:
+            kept: list[dict] = []
+            for entry in self._history:
+                match_key = clean_key and entry.get("notif_key") == clean_key
+                match_id = clean_id and entry.get("id") == clean_id
+                if match_key or match_id:
+                    removed = True
+                    continue
+                kept.append(entry)
+            if removed:
+                self._history.clear()
+                self._history.extend(kept)
+            proc = self._proc
+        if clean_key and proc is not None and proc.poll() is None and proc.stdin is not None:
+            try:
+                proc.stdin.write(
+                    json.dumps(
+                        {"event": "notification_dismiss_key", "notif_key": clean_key},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+            except Exception:
+                pass
+        return removed
 
     def _send_worker_cmd(self, payload: dict) -> None:
         with self._lock:
@@ -373,7 +515,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
         QTimer,
         pyqtSignal,
     )
-    from PyQt6.QtGui import QColor, QFont
+    from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
     from PyQt6.QtWidgets import (
         QApplication,
         QFrame,
@@ -410,7 +552,9 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    app.setFont(QFont("Segoe UI", 10))
+    base_font = QFont("Segoe UI", 10)
+    base_font.setFamilies(_NOTIF_FONT_FAMILIES)
+    app.setFont(base_font)
 
     class ReplyLineEdit(QLineEdit):
         focusChanged = pyqtSignal(bool)
@@ -450,6 +594,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             self._current_otp = ""
             self._current_notif_key = ""
+            self._active_notif_key = ""
             self._is_hovered = False
             self._reply_focused = False
             self._sending_reply = False
@@ -514,7 +659,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.close_btn.setObjectName("CloseBtn")
             self.close_btn.setFixedSize(26, 26)
             self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.close_btn.clicked.connect(self.dismiss)
+            self.close_btn.clicked.connect(lambda: self.dismiss(notify_phone=True))
             header_row.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
 
             card_layout.addLayout(header_row)
@@ -528,12 +673,18 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.title_lbl.setObjectName("TitleLabel")
             self.title_lbl.setWordWrap(True)
             self.title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            title_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
+            title_font.setFamilies(_NOTIF_FONT_FAMILIES)
+            self.title_lbl.setFont(title_font)
             content_col.addWidget(self.title_lbl)
 
             self.body_lbl = QLabel("", self.card)
             self.body_lbl.setObjectName("BodyLabel")
             self.body_lbl.setWordWrap(True)
             self.body_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            body_font = QFont("Segoe UI", 9)
+            body_font.setFamilies(_NOTIF_FONT_FAMILIES)
+            self.body_lbl.setFont(body_font)
             content_col.addWidget(self.body_lbl)
 
             card_layout.addLayout(content_col)
@@ -585,8 +736,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
         def _apply_accent(self, accent: str, badge_bg: str) -> None:
             font_stack = (
-                "'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Symbol', "
-                "'Nirmala UI', 'Cambria Math', sans-serif"
+                "'Segoe UI', 'Nirmala UI', 'Segoe UI Emoji', 'Segoe UI Symbol', "
+                "'Cambria Math', sans-serif"
             )
             self.setStyleSheet(
                 f"""
@@ -803,10 +954,42 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             self._current_otp = otp
             self._current_notif_key = notif_key if can_reply else ""
+            self._active_notif_key = notif_key
 
             accent, badge_bg, glyph = _pick_app_theme(app_name, pkg, bool(otp))
             self._apply_accent(accent, badge_bg)
-            self.badge_lbl.setText(glyph)
+            icon_path = str(item.get("icon_path", "")).strip()
+            if not icon_path:
+                resolved = resolve_notification_icon(app_name, pkg, bool(otp))
+                icon_path = str(resolved) if resolved else ""
+            loaded_pixmap = False
+            if icon_path and os.path.isfile(icon_path):
+                pm = QPixmap(icon_path)
+                if not pm.isNull():
+                    scaled = pm.scaled(
+                        34,
+                        34,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    rounded = QPixmap(34, 34)
+                    rounded.fill(Qt.GlobalColor.transparent)
+                    painter = QPainter(rounded)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    clip = QPainterPath()
+                    clip.addRoundedRect(0.0, 0.0, 34.0, 34.0, 10.0, 10.0)
+                    painter.setClipPath(clip)
+                    painter.drawPixmap(0, 0, scaled)
+                    painter.end()
+                    self.badge_lbl.setText("")
+                    self.badge_lbl.setPixmap(rounded)
+                    self.badge_lbl.setStyleSheet(
+                        "background: transparent; border: none; border-radius: 10px;"
+                    )
+                    loaded_pixmap = True
+            if not loaded_pixmap:
+                self.badge_lbl.setPixmap(QPixmap())
+                self.badge_lbl.setText(glyph)
 
             time_str = time.strftime("%I:%M %p", time.localtime(ts)).lstrip("0")
             self.app_lbl.setText(f"{app_name}  •  OTP" if otp else app_name)
@@ -867,12 +1050,20 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             self._hide_timer.start(self._hide_delay_ms)
 
-        def dismiss(self) -> None:
+        def dismiss(self, notify_phone: bool = False) -> None:
             self._hide_timer.stop()
             self._is_hovered = False
             self._reply_focused = False
             self.reply_input.clearFocus()
+            key_to_dismiss = self._active_notif_key if notify_phone else ""
+            self._active_notif_key = ""
             self.hide()
+            if key_to_dismiss:
+                threading.Thread(
+                    target=_send_simple_ipc,
+                    args=("dismiss_notification", ipc_port, {"notif_key": key_to_dismiss}),
+                    daemon=True,
+                ).start()
 
     toast = PremiumNotificationToast()
 
@@ -1200,6 +1391,11 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     continue
                 if ev == "incoming_call_hide":
                     call_popup.dismiss()
+                    continue
+                if ev == "notification_dismiss_key":
+                    dkey = str(msg.get("notif_key", "")).strip()
+                    if dkey and toast.isVisible() and toast._active_notif_key == dkey:
+                        toast.dismiss(notify_phone=False)
                     continue
                 toast.show_item(msg)
         except queue.Empty:

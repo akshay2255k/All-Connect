@@ -41,3 +41,8 @@ pc_engine/unlock_enrollment_staging.json
 pc_engine/pairing_qr.png
 pc_engine/bt_paired_state.json
 pc_engine/favorite_apps.json
+pc_engine/adaptive_profile.json
+pc_engine/unlock_sync_meta_*.json
+pc_engine/audio_apo/*.obj
+pc_engine/audio_apo/*.lib
+pc_engine/audio_apo/*.exp

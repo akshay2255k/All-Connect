@@ -388,6 +388,7 @@ class _PhoneSelfBoostCard extends StatefulWidget {
 class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
   static const MethodChannel _channel = MethodChannel('all_connect/native');
   double _boostPct = 100.0;
+  bool _enabled = true;
   bool _aiClarity = true;
   bool _loading = true;
   String _status = 'Standard (100%)';
@@ -409,14 +410,16 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
     try {
       final res = await _channel.invokeMethod<dynamic>('getVolumeBoosterState');
       if (res is Map && mounted) {
+        final en = res['enabled'] != false;
         final pct = ((res['boost_percent'] as num?)?.toDouble() ?? 100.0)
-            .clamp(100.0, 300.0);
+            .clamp(100.0, 500.0);
         final clarity = res['ai_clarity'] != false;
         setState(() {
+          _enabled = en;
           _boostPct = pct;
           _aiClarity = clarity;
           _loading = false;
-          _status = _labelFor(pct, clarity);
+          _status = en ? _labelFor(pct, clarity) : 'Boost OFF';
         });
         return;
       }
@@ -436,20 +439,24 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
   }
 
   Color _accentFor(double pct) {
-    if (pct <= 150.0) return const Color(0xFF00D2B8);
-    if (pct <= 225.0) return const Color(0xFFF59E0B);
+    if (!_enabled) return const Color(0xFF94A3B8);
+    if (pct <= 200.0) return const Color(0xFF00D2B8);
+    if (pct <= 360.0) return const Color(0xFFF59E0B);
     return const Color(0xFFFB7185);
   }
 
-  Future<void> _apply(double pct, bool clarity) async {
-    final rounded = pct.round().clamp(100, 300);
+  Future<void> _apply(double pct, bool clarity, {bool? enabled}) async {
+    final nextEnabled = enabled ?? _enabled;
+    final rounded = pct.round().clamp(100, 500);
     setState(() {
+      _enabled = nextEnabled;
       _boostPct = rounded.toDouble();
       _aiClarity = clarity;
-      _status = _labelFor(_boostPct, clarity);
+      _status = nextEnabled ? _labelFor(_boostPct, clarity) : 'Boost OFF';
     });
     try {
       final res = await _channel.invokeMethod<dynamic>('setVolumeBooster', {
+        'enabled': nextEnabled,
         'boost_percent': rounded,
         'ai_clarity': clarity,
       });
@@ -533,7 +540,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                   border: Border.all(color: accent.withValues(alpha: 0.45)),
                 ),
                 child: Text(
-                  '${_boostPct.round()}% • $dbText',
+                  _enabled ? '${_boostPct.round()}% • $dbText' : 'Boost OFF',
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w800,
@@ -541,86 +548,111 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                   ),
                 ),
               ),
+              const SizedBox(width: 4),
+              Transform.scale(
+                scale: 0.72,
+                child: Switch.adaptive(
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  value: _enabled,
+                  activeTrackColor: accent.withValues(alpha: 0.65),
+                  onChanged: (val) {
+                    _dragThrottleTimer?.cancel();
+                    unawaited(_apply(_boostPct, _aiClarity, enabled: val));
+                  },
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 10),
-          SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              activeTrackColor: accent,
-              thumbColor: accent,
-              overlayColor: accent.withValues(alpha: 0.2),
-              inactiveTrackColor: Colors.white.withValues(alpha: 0.12),
-              trackHeight: 5,
-            ),
-            child: Slider(
-              value: _boostPct,
-              min: 100,
-              max: 300,
-              divisions: 40,
-              onChanged: _onDragChanged,
-              onChangeEnd: (v) {
-                _dragThrottleTimer?.cancel();
-                unawaited(_apply(v, _aiClarity));
-              },
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: const ['100%', '150%', '200%', '250%', '300%']
-                  .map(
-                    (t) => Text(
-                      t,
-                      style: const TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white54,
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: Row(
+          Opacity(
+            opacity: _enabled ? 1.0 : 0.42,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    activeTrackColor: accent,
+                    thumbColor: accent,
+                    overlayColor: accent.withValues(alpha: 0.2),
+                    inactiveTrackColor: Colors.white.withValues(alpha: 0.12),
+                    trackHeight: 5,
+                  ),
+                  child: Slider(
+                    value: _boostPct,
+                    min: 100,
+                    max: 500,
+                    divisions: 40,
+                    onChanged: _enabled ? _onDragChanged : null,
+                    onChangeEnd: _enabled
+                        ? (v) {
+                            _dragThrottleTimer?.cancel();
+                            unawaited(_apply(v, _aiClarity));
+                          }
+                        : null,
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: const ['100%', '200%', '350%', '500%']
+                        .map(
+                          (t) => Text(
+                            t,
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white54,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
                   children: [
-                    Icon(Icons.auto_awesome_rounded, size: 15, color: accent),
-                    const SizedBox(width: 6),
-                    Text(
-                      'AI Clarity Ultra',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: p.textPrimary,
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Icon(Icons.auto_awesome_rounded, size: 15, color: accent),
+                          const SizedBox(width: 6),
+                          Text(
+                            'AI Clarity Ultra',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                          const Spacer(),
+                          Switch.adaptive(
+                            value: _aiClarity,
+                            activeTrackColor: accent.withValues(alpha: 0.6),
+                            onChanged: _enabled ? (v) => _apply(_boostPct, v) : null,
+                          ),
+                        ],
                       ),
                     ),
-                    const Spacer(),
-                    Switch.adaptive(
-                      value: _aiClarity,
-                      activeTrackColor: accent.withValues(alpha: 0.6),
-                      onChanged: (v) => _apply(_boostPct, v),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        minimumSize: const Size(0, 32),
+                        side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
+                      ),
+                      onPressed: (!_enabled || _boostPct <= 100.0)
+                          ? null
+                          : () => _apply(100, _aiClarity),
+                      child: const Text(
+                        'Reset (100%)',
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                      ),
                     ),
                   ],
                 ),
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  minimumSize: const Size(0, 32),
-                  side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
-                ),
-                onPressed: _boostPct <= 100.0 ? null : () => _apply(100, _aiClarity),
-                child: const Text(
-                  'Reset (100%)',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ],
       ),

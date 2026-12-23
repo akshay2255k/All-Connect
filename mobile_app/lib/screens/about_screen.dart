@@ -174,16 +174,59 @@ class _GitHubGlyphPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-class AboutScreen extends StatelessWidget {
+class AboutScreen extends StatefulWidget {
   final ConnectionService connection;
 
   const AboutScreen({super.key, required this.connection});
 
   @override
+  State<AboutScreen> createState() => _AboutScreenState();
+}
+
+class _AboutScreenState extends State<AboutScreen> {
+  bool _isMalayalam = false;
+
+  @override
   Widget build(BuildContext context) {
     final p = MobileGlassPalette.of(context);
+    final features = _isMalayalam ? _mobileFeaturesMl : _mobileFeaturesEn;
+    final privacy = _isMalayalam ? _mobilePrivacyMl : _mobilePrivacyEn;
     return LiquidGlassScaffold(
-      appBar: const LiquidGlassAppBar(title: 'About All Connect'),
+      appBar: LiquidGlassAppBar(
+        title: _isMalayalam ? 'All Connect-നെക്കുറിച്ച്' : 'About All Connect',
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: () => setState(() => _isMalayalam = !_isMalayalam),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: p.primary.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: p.primary.withValues(alpha: 0.45)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.translate_rounded, size: 14, color: p.primary),
+                    const SizedBox(width: 4),
+                    Text(
+                      _isMalayalam ? 'EN' : 'മ',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                        color: p.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
         children: [
@@ -226,7 +269,7 @@ class AboutScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        'Version 1.2.6',
+                        'Version 1.2.7',
                         style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                       ),
                     ],
@@ -237,99 +280,43 @@ class AboutScreen extends StatelessWidget {
           ),
           const SizedBox(height: 18),
           _SectionCard(
-            title: 'What All Connect Does',
+            title: _isMalayalam
+                ? 'എല്ലാ ഫീച്ചറുകളും (1–33)'
+                : 'All Features Overview (1–33)',
+            icon: Icons.format_list_numbered_rounded,
+            children: [
+              for (int i = 0; i < features.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 5),
+                  child: Text(
+                    '${i + 1}. ${features[i].$1}',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: p.textPrimary,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          _SectionCard(
+            title: _isMalayalam
+                ? 'വിശദമായ ഫീച്ചർ വിവരണം (1–33)'
+                : 'Detailed Feature Guide (1–33)',
             icon: Icons.hub_rounded,
-            children: const [
-              _BulletLine(
-                'Unified Gateway v2 & Instant Auto-Switching',
-                'Automatically uses strict HMAC-secured Local Wi-Fi (port 8765) at home and transitions within ~1.5s to your encrypted Cloudflare TLS Global 5G Tunnel whenever you switch networks.',
-              ),
-              _BulletLine(
-                'Biometric Boot & Lock Unlock',
-                'Unlock your Windows 11 PC at both the Lock Screen and Cold Boot Login Screen using your phone\'s hardware-backed Fingerprint (ECDSA P-256 via AndroidKeyStore + Windows Credential Provider V2).',
-              ),
-              _BulletLine(
-                'VLC Direct 4K Cinema & Lock/Unlock Toggle',
-                'Auto-stream original 4K/HDR movies with audio and subtitles directly from VLC over LAN (port 8768) or Global Cloud HTTP 206 ranges, with zero-copy MediaCodec decode and a single Lock Screen ↔ Unlock Screen toggle.',
-              ),
-              _BulletLine(
-                'Background Turbo Files & Windows 11 Share Sheet',
-                'Send files, photos, videos, links, and text straight from Windows 11 Share menu or Android Share Sheet, and browse PC drives over Local Wi-Fi, USB Turbo, or Global Cloud HTTP 206.',
-              ),
-              _BulletLine(
-                'Verified In-App Self-Updater',
-                'Checks GitHub Releases, verifies APK size, ZIP header, and SHA-256 checksums, checks Unknown Apps permission, and updates cleanly using Android PackageInstaller.',
-              ),
-              _BulletLine(
-                'Additional Features Store & Volume Booster',
-                'Download optional feature packs separately on demand from the cloud. Install Volume Booster (v1.0.0) to self-boost phone background audio up to 300% and laptop audio up to 400% with AI Clarity distortion protection.',
-              ),
-              _BulletLine(
-                'Adaptive Screen Mirroring & Phone Webcam',
-                'Mirror your phone or PC screen with real-time RTT scaling, or stream your phone as a native Windows 11 Virtual Camera (AllConnectVCam) with a mandatory Allow/Reject approval prompt.',
-              ),
-              _BulletLine(
-                'Smart Calls & Bluetooth Headset Routing',
-                'Answer or place calls from Windows with caller ID, mute mic, transfer audio mid-call between phone earpiece and PC, and automatically route calls through your laptop Bluetooth headset or earbuds.',
-              ),
-              _BulletLine(
-                'Phone Media & Volume Control from Laptop',
-                'Control Now Playing tracks (Play/Pause, Previous, Next), Media & Ring volume sliders, Quick Mute, and Normal/Vibrate/Silent ringer modes remotely from Windows over LAN or Global 5G.',
-              ),
-              _BulletLine(
-                'Notifications, Auto-OTP, Clipboard, Macro Deck & Laser',
-                'Mirror phone alerts with inline replies and Auto-OTP copy, sync text and image clipboards both ways, launch PC Macro Deck shortcuts, and point using Gyro Presentation Air Laser.',
-              ),
+            children: [
+              for (int i = 0; i < features.length; i++)
+                _BulletLine('${i + 1}. ${features[i].$1}', features[i].$2),
             ],
           ),
           const SizedBox(height: 14),
           _SectionCard(
-            title: 'Permissions & Transparency',
-            icon: Icons.admin_panel_settings_rounded,
-            children: const [
-              _BulletLine(
-                'Local Network & Wi-Fi',
-                'Discovers and connects directly to your paired PC over LAN.',
-              ),
-              _BulletLine(
-                'Notifications & Notification Access',
-                'Mirrors phone alerts, OTPs, and incoming reply actions to your laptop.',
-              ),
-              _BulletLine(
-                'Phone, Contacts, Call Logs & Bluetooth',
-                'Displays caller names on incoming calls and manages Bluetooth Hands-Free audio routing.',
-              ),
-              _BulletLine(
-                'Storage / All Files Access',
-                'Lets you browse and transfer files wirelessly between phone and PC.',
-              ),
-              _BulletLine(
-                'Camera & Microphone',
-                'Used only when you explicitly approve a Virtual Camera request on your phone.',
-              ),
-              _BulletLine(
-                'Accessibility Service (Strictly Optional)',
-                'Only needed if you use Remote Touch control from PC. Core features work 100% without Accessibility, so you can keep it OFF for Google Pay / UPI Safe Mode.',
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          _SectionCard(
-            title: 'Privacy & Security Architecture',
+            title: _isMalayalam ? 'സ്വകാര്യതയും സുരക്ഷയും' : 'Privacy & Security',
             icon: Icons.verified_user_rounded,
-            children: const [
-              _BulletLine(
-                'End-to-End AES-256-GCM Encryption',
-                'All messages, files, clipboard data, and commands are encrypted with keys derived via X25519 + HKDF-SHA256 during QR pairing.',
-              ),
-              _BulletLine(
-                'Local-First Design',
-                'Your files, notifications, contacts, and clipboard stay strictly between your phone and your PC — zero third-party cloud storage.',
-              ),
-              _BulletLine(
-                'Windows DPAPI Vault',
-                'Biometric unlock credentials on PC are sealed with Windows DPAPI (LOCAL_MACHINE) and verified via single-use 15-second challenges.',
-              ),
+            children: [
+              for (final item in privacy) _BulletLine(item.$1, item.$2),
             ],
           ),
           const SizedBox(height: 26),
@@ -345,12 +332,98 @@ class AboutScreen extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 12),
-          SocialLinksRow(connection: connection),
+          SocialLinksRow(connection: widget.connection),
         ],
       ),
     );
   }
 }
+
+const List<(String, String)> _mobileFeaturesEn = [
+  ('Dual-Mode Connectivity (Local Wi-Fi, Mobile Hotspot & Global Cloud Auto-Switch)', 'Automatically connects over fast local Wi-Fi or mobile hotspot when nearby, and switches seamlessly to the encrypted Global Cloud tunnel on 5G/4G.'),
+  ('Instant QR Code Pairing & Trusted Device Management', 'Pair your phone and laptop in seconds by scanning a live rotating QR code and manage trusted devices safely.'),
+  ('Ultra-Fast File Sharing (LAN Turbo TCP, USB Dual-Channel & Cloud HTTP)', 'Send photos, videos, and large folders at full speed over local Wi-Fi, USB Turbo, or Global Cloud with resume support.'),
+  ('Native Windows 11 Share Sheet & Right-Click Send to Phone', 'Share any file, image, or link straight from Windows 11 Share menu or Explorer right-click directly to your phone.'),
+  ('Two-Way Auto Clipboard Sync (Text & Images)', 'Copy text or images on one device and paste immediately on the other without manual steps.'),
+  ('Instant Phone Screenshot to Laptop Clipboard Sync', 'Take a screenshot on your phone and it lands directly in your Windows clipboard ready to paste.'),
+  ('Smart Notification Mirroring, Malayalam/Hindi/Emoji Rendering & App/OTP Logos', 'See phone notifications on your PC with crisp Malayalam, Hindi, emoji rendering, and real app or OTP logos.'),
+  ('Two-Way Notification Dismiss Sync, Direct Reply & Auto-OTP Copy', 'Reply directly from the popup, auto-copy OTP codes, and dismiss notifications in sync across phone and laptop.'),
+  ('Laptop Phone Calls, Bluetooth Audio Routing, Contacts & Call History', 'Make or answer calls from your PC, view contacts and call logs, and route call audio cleanly through laptop speakers or Bluetooth headsets.'),
+  ('Messages (SMS Inbox, Emoji Picker, Group Chat & MMS Preview/Send)', 'Read and reply to SMS and group MMS threads from Windows with an emoji picker and image/GIF previews.'),
+  ('Phone Screen Mirroring & Remote Touch Control (Phone → PC)', 'View and interact with your phone screen from your laptop using mouse clicks, swipes, scroll, and keyboard.'),
+  ('Screen Mirror App Audio Streaming (Phone Media & Game Audio on Laptop)', 'Stream your phone app, media, and game audio live to your laptop speakers while mirroring on Android 10+.'),
+  ('Multi-App Streaming (Virtual Display & Standalone Pop-Out Windows)', 'Open phone apps in standalone movable PC windows using Virtual Display (ADB) or automatic zero-setup Pop-Out mode.'),
+  ('PC Screen Mirroring & Remote Control (PC → Phone)', 'View and control your Windows desktop directly from your phone screen anywhere.'),
+  ('Universal Control — Laptop Keyboard & Mouse on Phone (Ctrl + Alt + P)', 'Slide your laptop mouse and type with your PC keyboard directly on your phone.'),
+  ('Wireless Trackpad & Remote Keyboard (Phone → PC)', 'Use your phone as a smooth wireless trackpad and keyboard for your Windows PC.'),
+  ('Phone App Launcher from Laptop', 'Browse installed phone apps, pin favorites at the top, and launch them with one click.'),
+  ('Two-Way Wireless Storage Explorer (Phone ↔ PC)', 'Browse, preview, upload, and download files between phone and PC storage wirelessly.'),
+  ('Phone Virtual Webcam (Phone Camera → Windows Apps)', 'Use your phone camera as a high-quality Windows Virtual Webcam in Camera, Zoom, Meet, and WhatsApp.'),
+  ('Quick Document Scanner, Snap Photo & OCR (Ctrl + Alt + C)', 'Trigger phone document scan, snap photo, or OCR text extraction directly from your laptop.'),
+  ('VLC 4K Cinema Mode (Lossless Streaming & Subtitles)', 'Stream 4K/HDR movies playing in VLC directly to your phone with original audio and subtitles.'),
+  ('Presentation Remote & Gyroscope Air-Laser Pointer', 'Control slides with volume keys and point on screen using a gyroscope air-laser or touch pointer.'),
+  ('Macro Deck (Custom Shortcuts & PC Commands)', 'Run custom PC shortcuts, media keys, and quick automation buttons from your phone.'),
+  ('Two-Way Media & Volume Control', 'Control phone Now Playing media, media/ring volume sliders, mute, and ringer mode from Windows.'),
+  ('Clickable Laptop Wi-Fi, Bluetooth & Hotspot Toggles + Offline Instant Hotspot', 'Toggle phone Wi-Fi, Bluetooth, or Hotspot from Windows, or trigger phone Hotspot offline via Bluetooth.'),
+  ('Power Control, Screen Lock & Remote Biometric / Cold-Boot Unlock', 'Lock, sleep, or restart your PC, and unlock Windows Lock or Cold-Boot Login screen with your phone fingerprint.'),
+  ('Proximity Auto-Lock (Phone-as-Key)', 'Automatically lock your Windows PC when you walk away with your phone.'),
+  ('Two-Way Link Handoff (Phone ↔ PC)', 'Send links and active webpages instantly between phone and laptop browsers.'),
+  ('Desktop Companion Mini Side Panel (Ctrl + Alt + A)', 'Open a sleek right-edge quick drawer for toggles, notifications, replies, clipboard, and drag-and-drop file send.'),
+  ('Smart Phone & Laptop Utilities (Find My Phone, DND, Battery Alerts, Live Telemetry, Wallpaper Sync)', 'Ring your phone at max volume, toggle DND, monitor battery alerts, and view live phone status and wallpaper.'),
+  ('Additional Features Store (On-Demand Cloud Packs, Zero Bloat)', 'Download optional feature packs separately from the cloud only when you want them.'),
+  ('AI Volume Booster Pack (900% Laptop / 500% Phone + Intelligent AI Clarity + Mini ON/OFF & OEM Audio Protection)', 'Boost laptop audio up to 900% and phone audio up to 500% with AI Clarity protection and automatic OEM audio restore when OFF.'),
+  ('Adaptive AI Device Auto-Configurator, Master Power Control, Liquid Glass UI & In-App Auto-Updater', 'Automatically adapts features to your exact phone and PC hardware, provides a Master Power switch, glass UI themes, and verified in-app updates.'),
+];
+
+const List<(String, String)> _mobileFeaturesMl = [
+  ('ഡ്യുവൽ-മോഡ് കണക്റ്റിവിറ്റി (ലോക്കൽ Wi-Fi, മൊബൈൽ ഹോട്ട്‌സ്‌പോട്ട് & ഗ്ലോബൽ ക്ലൗഡ് ഓട്ടോ-സ്വിച്ച്)', 'അടുത്തുള്ളപ്പോൾ വേഗതയേറിയ ലോക്കൽ Wi-Fi അല്ലെങ്കിൽ ഹോട്ട്‌സ്‌പോട്ടിലും, പുറത്തുപോകുമ്പോൾ സുരക്ഷിതമായ 5G/4G ക്ലൗഡ് ടണലിലേക്കും തനിയെ മാറുന്നു.'),
+  ('തത്സമയ QR കോഡ് പെയറിംഗും വിശ്വസനീയ ഉപകരണ നിയന്ത്രണവും', 'ലൈവ് QR കോഡ് സ്കാൻ ചെയ്ത് നിമിഷങ്ങൾക്കുള്ളിൽ ഫോണും ലാപ്‌ടോപ്പും സുരക്ഷിതമായി ബന്ധിപ്പിക്കാം.'),
+  ('അതിവേഗ ഫയൽ ഷെയറിംഗ് (LAN Turbo TCP, USB Dual-Channel & Cloud HTTP)', 'ഫോട്ടോകളും വീഡിയോകളും വലിയ ഫയലുകളും Wi-Fi, USB Turbo, അല്ലെങ്കിൽ ക്ലൗഡ് വഴി അതിവേഗം അയയ്ക്കാം.'),
+  ('Windows 11 ഷെയർ ഷീറ്റും റൈറ്റ്-ക്ലിക്ക് Send to Phone-ഉം', 'Windows 11 Share മെനുവിലോ Explorer-ലോ നിന്ന് ഫയലുകളും ലിങ്കുകളും നേരിട്ട് ഫോണിലേക്ക് അയയ്ക്കാം.'),
+  ('ടു-വേ ഓട്ടോ ക്ലിപ്പ്‌ബോർഡ് സിങ്ക് (ടെക്സ്റ്റും ചിത്രങ്ങളും)', 'ഒരു ഉപകരണത്തിൽ കോപ്പി ചെയ്യുന്ന ടെക്സ്റ്റും ചിത്രങ്ങളും ഉടൻ മറ്റേ ഉപകരണത്തിൽ പേസ്റ്റ് ചെയ്യാം.'),
+  ('ഫോൺ സ്ക്രീൻഷോട്ട് ഉടൻ ലാപ്‌ടോപ്പ് ക്ലിപ്പ്‌ബോർഡിലേക്ക്', 'ഫോണിൽ എടുക്കുന്ന സ്ക്രീൻഷോട്ടുകൾ തത്സമയം ലാപ്‌ടോപ്പ് ക്ലിപ്പ്‌ബോർഡിൽ എത്തുന്നു.'),
+  ('സ്മാർട്ട് നോട്ടിഫിക്കേഷൻ മിററിംഗ്, മലയാളം/ഹിന്ദി/ഇമോജി റെൻഡറിംഗ് & ആപ്പ്/OTP ലോഗോകൾ', 'മലയാളം, ഹിന്ദി, ഇമോജി എന്നിവ വ്യക്തതയോടെയും യഥാർത്ഥ ആപ്പ്/OTP ലോഗോകളോടെയും ലാപ്‌ടോപ്പിൽ കാണാം.'),
+  ('ടു-വേ നോട്ടിഫിക്കേഷൻ ഡിസ്മിസ് സിങ്ക്, ഡയറക്ട് റിപ്ലൈ & ഓട്ടോ-OTP കോപ്പി', 'പോപ്പ്അപ്പിൽ നിന്ന് നേരിട്ട് മറുപടി നൽകാം, OTP തനിയെ കോപ്പി ചെയ്യാം, രണ്ടു ഉപകരണങ്ങളിലും ഒരുമിച്ച് ക്ലിയർ ചെയ്യാം.'),
+  ('ലാപ്‌ടോപ്പ് ഫോൺ കോളുകൾ, ബ്ലൂടൂത്ത് ഓഡിയോ റൂട്ടിംഗ്, കോൺടാക്റ്റുകൾ & കോൾ ഹിസ്റ്ററി', 'ലാപ്‌ടോപ്പിൽ നിന്ന് കോളുകൾ എടുക്കാനും വിളിക്കാനും ബ്ലൂടൂത്ത് ഹെഡ്‌സെറ്റിലേക്ക് ഓഡിയോ മാറ്റാനും സാധിക്കും.'),
+  ('മെസ്സേജുകൾ (SMS ഇൻബോക്സ്, ഇമോജി പിക്കർ, ഗ്രൂപ്പ് ചാറ്റ് & MMS പ്രിവ്യൂ/സെൻഡ്)', 'ഇമോജി പിക്കറും ചിത്ര/GIF പ്രിവ്യൂവും സഹിതം Windows-ൽ നിന്ന് SMS, MMS സന്ദേശങ്ങൾ വായിക്കാനും അയയ്ക്കാനും കഴിയും.'),
+  ('ഫോൺ സ്ക്രീൻ മിററിംഗും റിമോട്ട് ടച്ച് കൺട്രോളും (Phone → PC)', 'ലാപ്‌ടോപ്പ് മൗസും കീബോർഡും ഉപയോഗിച്ച് ഫോൺ സ്ക്രീൻ തത്സമയം നിയന്ത്രിക്കാം.'),
+  ('സ്ക്രീൻ മിറർ ആപ്പ് ഓഡിയോ സ്ട്രീമിംഗ് (ഫോൺ മീഡിയ & ഗെയിം ഓഡിയോ ലാപ്‌ടോപ്പിൽ)', 'Android 10+ ഫോണുകളിൽ സ്ക്രീൻ മിറർ ചെയ്യുമ്പോൾ ഫോണിലെ ആപ്പ്/ഗെയിം ശബ്ദം ലാപ്‌ടോപ്പിൽ കേൾക്കാം.'),
+  ('മൾട്ടി-ആപ്പ് സ്ട്രീമിംഗ് (വെർച്വൽ ഡിസ്‌പ്ലേ & പോപ്പ്-ഔട്ട് വിൻഡോകൾ)', 'ഫോൺ ആപ്പുകൾ വെർച്വൽ ഡിസ്‌പ്ലേ വഴിയോ ഓട്ടോമാറ്റിക് പോപ്പ്-ഔട്ട് വിൻഡോയിലോ പ്രത്യേകം തുറക്കാം.'),
+  ('PC സ്ക്രീൻ മിററിംഗും റിമോട്ട് കൺട്രോളും (PC → Phone)', 'ഫോണിൽ നിന്ന് നിങ്ങളുടെ Windows ഡെസ്ക്ടോപ്പ് എവിടെ നിന്നും കാണാനും നിയന്ത്രിക്കാനും സാധിക്കും.'),
+  ('യൂണിവേഴ്സൽ കൺട്രോൾ — ലാപ്‌ടോപ്പ് കീബോർഡും മൗസും ഫോണിൽ (Ctrl + Alt + P)', 'ലാപ്‌ടോപ്പ് മൗസും കീബോർഡും നേരിട്ട് ഫോണിൽ ഉപയോഗിക്കാം.'),
+  ('വയർലെസ് ട്രാക്ക്പാഡും റിമോട്ട് കീബോർഡും (Phone → PC)', 'ഫോണിനെ ലാപ്‌ടോപ്പിനുള്ള വയർലെസ് ട്രാക്ക്പാഡും കീബോർഡുമാക്കി മാറ്റാം.'),
+  ('ലാപ്‌ടോപ്പിൽ നിന്ന് ഫോൺ ആപ്പ് ലോഞ്ചർ', 'ഇഷ്ടമുള്ള ഫോൺ ആപ്പുകൾ പിൻ ചെയ്ത് ലാപ്‌ടോപ്പിൽ നിന്ന് ഒറ്റ ക്ലിക്കിൽ തുറക്കാം.'),
+  ('ടു-വേ വയർലെസ് സ്റ്റോറേജ് എക്സ്പ്ലോറർ (Phone ↔ PC)', 'ഫോണിലെയും PC-യിലെയും ഫയലുകൾ വയർലെസ്സായി ബ്രൗസ് ചെയ്യാനും കൈമാറാനും സാധിക്കും.'),
+  ('ഫോൺ വെർച്വൽ വെബ്ക്യാം (Phone Camera → Windows Apps)', 'Zoom, Meet, Camera ആപ്പുകളിൽ ഫോൺ ക്യാമറയെ HD വെബ്ക്യാമായി ഉപയോഗിക്കാം.'),
+  ('ക്വിക്ക് ഡോക്യുമെന്റ് സ്കാനർ, സ്നാപ്പ് ഫോട്ടോ & OCR (Ctrl + Alt + C)', 'ലാപ്‌ടോപ്പിൽ നിന്ന് ഫോൺ ഡോക്യുമെന്റ് സ്കാനും ഫോട്ടോയും ടെക്സ്റ്റ് OCR-ഉം തുറക്കാം.'),
+  ('VLC 4K സിനിമ മോഡ് (ലോസ്‌ലെസ് സ്ട്രീമിംഗ് & സബ്‌ടൈറ്റിലുകൾ)', 'VLC-യിൽ ഓടുന്ന 4K/HDR സിനിമകൾ യഥാർത്ഥ ശബ്ദത്തോടും സബ്‌ടൈറ്റിലുകളോടും കൂടി ഫോണിൽ കാണാം.'),
+  ('പ്രസന്റേഷൻ റിമോട്ടും ഗൈറോസ്കോപ്പ് എയർ-ലേസർ പോയിന്ററും', 'സ്ലൈഡുകൾ നിയന്ത്രിക്കാനും ഫോൺ ചലിപ്പിച്ച് സ്ക്രീനിൽ ലേസർ പോയിന്റർ തെളിക്കാനും സാധിക്കും.'),
+  ('മാക്രോ ഡെക്ക് (കസ്റ്റം ഷോർട്ട്‌കട്ടുകളും PC കമാൻഡുകളും)', 'ഫോണിൽ നിന്ന് കസ്റ്റം PC ഷോർട്ട്‌കട്ടുകളും മീഡിയ കമാൻഡുകളും പ്രവർത്തിപ്പിക്കാം.'),
+  ('ടു-വേ മീഡിയ & വോളിയം കൺട്രോൾ', 'ലാപ്‌ടോപ്പിൽ നിന്ന് ഫോൺ മീഡിയ പ്ലേബാക്ക്, വോളിയം സ്ലൈഡറുകൾ, മ്യൂട്ട്, റിംഗർ മോഡ് എന്നിവ നിയന്ത്രിക്കാം.'),
+  ('ക്ലിക്കബിൾ Wi-Fi, ബ്ലൂടൂത്ത് & ഹോട്ട്‌സ്‌പോട്ട് ടോഗിളുകൾ + ഓഫ്‌ലൈൻ ഇൻസ്റ്റന്റ് ഹോട്ട്‌സ്‌പോട്ട്', 'Windows-ൽ നിന്ന് ഫോൺ Wi-Fi/BT/Hotspot മാറ്റാനും ഓഫ്‌ലൈനിൽ ബ്ലൂടൂത്ത് വഴി ഹോട്ട്‌സ്‌പോട്ട് ഓണാക്കാനും സാധിക്കും.'),
+  ('പവർ കൺട്രോൾ, സ്ക്രീൻ ലോക്ക് & റിമോട്ട് ബയോമെട്രിക് / കോൾഡ്-ബൂട്ട് അൺലോക്ക്', 'PC ലോക്ക് ചെയ്യാനും ഫോൺ ഫിംഗർപ്രിന്റ് ഉപയോഗിച്ച് Lock/Boot സ്ക്രീനിൽ അൺലോക്ക് ചെയ്യാനും കഴിയും.'),
+  ('പ്രോക്സിമിറ്റി ഓട്ടോ-ലോക്ക് (Phone-as-Key)', 'ഫോണുമായി ലാപ്‌ടോപ്പിൽ നിന്ന് അകന്നുപോകുമ്പോൾ PC തനിയെ ലോക്ക് ആകുന്നു.'),
+  ('ടു-വേ ലിങ്ക് ഹാൻഡ്‌ഓഫ് (Phone ↔ PC)', 'വെബ് ലിങ്കുകൾ ഫോണിൽ നിന്നും ലാപ്‌ടോപ്പിലേക്കും തിരിച്ചും തത്സമയം തുറക്കാം.'),
+  ('ഡെസ്ക്ടോപ്പ് കമ്പാനിയൻ മിനി സൈഡ് പാനൽ (Ctrl + Alt + A)', 'വലതുവശത്ത് തുറക്കുന്ന ഗ്ലാസ് പാനലിൽ ടോഗിളുകൾ, നോട്ടിഫിക്കേഷനുകൾ, ഡ്രാഗ്-ഡ്രോപ്പ് ഫയൽ സെൻഡ് എന്നിവ ലഭ്യമാണ്.'),
+  ('സ്മാർട്ട് ഫോൺ & ലാപ്‌ടോപ്പ് യൂട്ടിലിറ്റികൾ (Find My Phone, DND, ബാറ്ററി അലേർട്ട്, വാൾപേപ്പർ സിങ്ക്)', 'ഫോൺ റിംഗ് ചെയ്യിക്കാനും DND മാറ്റാനും ബാറ്ററി അലേർട്ടുകളും ലൈവ് സ്റ്റാറ്റസും കാണാനും സാധിക്കും.'),
+  ('അഡീഷണൽ ഫീച്ചേഴ്സ് സ്റ്റോർ (ഓൺ-ഡിമാൻഡ് ക്ലൗഡ് പാക്കുകൾ)', 'ആവശ്യമുള്ളപ്പോൾ മാത്രം ക്ലൗഡിൽ നിന്ന് അധിക ഫീച്ചർ പാക്കുകൾ ഡൗൺലോഡ് ചെയ്യാം.'),
+  ('AI വോളിയം ബൂസ്റ്റർ പാക്ക് (900% ലാപ്‌ടോപ്പ് / 500% ഫോൺ + AI ക്ലാരിറ്റി & OEM ഓഡിയോ സംരക്ഷണം)', 'AI ക്ലാരിറ്റിയോടെ ലാപ്‌ടോപ്പ് 900%-ഉം ഫോൺ 500%-ഉം വരെ ശബ്ദം കൂട്ടാം; OFF ചെയ്യുമ്പോൾ OEM ഓഡിയോ പൂർണ്ണമായി തിരികെ ലഭിക്കും.'),
+  ('അഡാപ്റ്റീവ് AI ഓട്ടോ-കോൺഫിഗറേറ്റർ, മാസ്റ്റർ പവർ കൺട്രോൾ, ലിക്വിഡ് ഗ്ലാസ് UI & ഇൻ-ആപ്പ് അപ്‌ഡേറ്റർ', 'നിങ്ങളുടെ ഫോണും ലാപ്‌ടോപ്പും സ്വയം തിരിച്ചറിഞ്ഞ് ഫീച്ചറുകൾ ക്രമീകരിക്കുകയും സുരക്ഷിതമായ ഇൻ-ആപ്പ് അപ്‌ഡേറ്റുകൾ നൽകുകയും ചെയ്യുന്നു.'),
+];
+
+const List<(String, String)> _mobilePrivacyEn = [
+  ('No Account or Third-Party Cloud Storage', 'No sign-in or email is needed. Your files, photos, messages, and clipboard travel directly between your own paired devices.'),
+  ('Private End-to-End Encryption', 'Everything sent between your phone and laptop is encrypted using unique keys created during your QR code pairing.'),
+  ('Explicit Approval & Full Control', 'Sensitive actions like camera and screen casting require your Allow/Reject tap on the phone, and every feature has its own ON/OFF switch.'),
+  ('Verified Updates & Clean Removal', 'App updates and optional packs are verified before installation, and Unpair or Uninstall cleanly removes stored keys and pack files.'),
+];
+
+const List<(String, String)> _mobilePrivacyMl = [
+  ('അക്കൗണ്ടോ തേർഡ്-പാർട്ടി സ്റ്റോറേജോ ഇല്ല', 'ലോഗിൻ ആവശ്യമില്ല. നിങ്ങളുടെ ഫയലുകളും സന്ദേശങ്ങളും ക്ലിപ്പ്‌ബോർഡും സ്വന്തം ഉപകരണങ്ങൾക്കിടയിൽ മാത്രമാണ് കൈമാറുന്നത്.'),
+  ('സ്വകാര്യ എൻഡ്-ടു-എൻഡ് എൻക്രിപ്ഷൻ', 'QR പെയറിംഗിൽ നിർമ്മിക്കുന്ന പ്രത്യേക കീകൾ ഉപയോഗിച്ച് ഫോണും ലാപ്‌ടോപ്പും തമ്മിലുള്ള എല്ലാ വിവരങ്ങളും എൻക്രിപ്റ്റ് ചെയ്യുന്നു.'),
+  ('വ്യക്തമായ അനുമതിയും പൂർണ്ണ നിയന്ത്രണവും', 'ക്യാമറ, സ്ക്രീൻ കാസ്റ്റ് എന്നിവ ഫോണിൽ Allow നൽകിയാൽ മാത്രമേ പ്രവർത്തിക്കൂ; എല്ലാ ഫീച്ചറുകൾക്കും പ്രത്യേകം ON/OFF സ്വിച്ചുണ്ട്.'),
+  ('സുരക്ഷിത അപ്‌ഡേറ്റുകളും ക്ലീൻ അൺഇൻസ്റ്റാളും', 'അപ്‌ഡേറ്റുകളും പാക്കുകളും പരിശോധിച്ച ശേഷമേ ഇൻസ്റ്റാൾ ചെയ്യൂ; Unpair അല്ലെങ്കിൽ Uninstall ചെയ്യുമ്പോൾ കീകൾ നീക്കം ചെയ്യപ്പെടും.'),
+];
 
 class _SectionCard extends StatelessWidget {
   final String title;

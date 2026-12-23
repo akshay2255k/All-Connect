@@ -18,6 +18,7 @@
 #include <audioenginebaseapo.h>
 #include <audiomediatype.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include <wchar.h>
 #include <vector>
@@ -43,7 +44,6 @@ public:
     bool EnsureOpen() {
         if (m_pView != nullptr) return true;
 
-        // First try opening existing mapping with minimal read+write access (FILE_MAP_ALL_ACCESS fails from restricted audiodg token).
         m_hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, AC_AUDIO_SHM_NAME);
         if (!m_hMap) {
             PSECURITY_DESCRIPTOR pSD = nullptr;
@@ -66,7 +66,6 @@ public:
             if (pSD) LocalFree(pSD);
         }
         if (!m_hMap) {
-            // Fallback read-only open if ACL restricts write.
             m_hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, AC_AUDIO_SHM_NAME);
         }
         if (!m_hMap) return false;
@@ -118,7 +117,8 @@ private:
 };
 
 // ============================================================================
-// DSP Primitives: Biquad, Linkwitz-Riley 4th-order Crossover, Look-Ahead Limiter
+// DSP Primitives: Biquad, LR4 Crossover, 4-Band Compressor, 3ms Look-Ahead
+// Zero heap allocations on the audio RT thread!
 // ============================================================================
 struct Biquad {
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
@@ -131,7 +131,6 @@ struct Biquad {
         float y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
-        // Prevent denormals inside audiodg.exe RT thread
         if (fabsf(z1) < 1.0e-20f) z1 = 0.0f;
         if (fabsf(z2) < 1.0e-20f) z2 = 0.0f;
         return y;
@@ -222,64 +221,81 @@ struct BandCompState {
     }
 };
 
-class UltraClarityDsp {
+class IntelligentAiUltraDsp {
 public:
     static constexpr uint32_t MAX_CHANNELS = 8;
-    static constexpr float CEILING = 0.96605088f; // -0.3 dBFS
+    static constexpr float CEILING = 0.97162795f; // -0.25 dBFS true-peak ceiling
 
     void Configure(float sampleRate, uint32_t channels) {
         m_fs = std::max(8000.0f, std::min(sampleRate, 192000.0f));
         m_channels = std::max(1u, std::min(channels, MAX_CHANNELS));
 
-        // 2.5 ms look-ahead delay buffer for brickwall limiter
-        m_lookaheadFrames = std::max(1u, std::min(512u, static_cast<uint32_t>(m_fs * 0.0025f)));
+        // 3.0 ms look-ahead delay buffer for true-peak brickwall limiter
+        m_lookaheadFrames = std::max(1u, std::min(768u, static_cast<uint32_t>(m_fs * 0.0030f)));
         m_delayBuf.assign(m_lookaheadFrames * m_channels, 0.0f);
         m_delayIdx = 0;
 
-        // Envelope time constants
-        m_rmsAttack = expf(-1.0f / (m_fs * 0.015f));  // 15 ms fast follow
-        m_rmsRelease = expf(-1.0f / (m_fs * 0.250f)); // 250 ms smooth release
-        m_limAttack = expf(-1.0f / (m_fs * 0.0005f)); // 0.5 ms
-        m_limRelease = expf(-1.0f / (m_fs * 0.055f)); // 55 ms
-        m_smoothCoeff = expf(-1.0f / (m_fs * 0.012f)); // 12 ms gain smoothing (click-free)
+        // Dual-time-constant RMS + peak + ZCR scene intelligence
+        m_rmsFastAtk  = expf(-1.0f / (m_fs * 0.012f)); // 12 ms momentary
+        m_rmsFastRel  = expf(-1.0f / (m_fs * 0.140f)); // 140 ms
+        m_rmsSlowRel  = expf(-1.0f / (m_fs * 0.650f)); // 650 ms program loudness
+        m_peakAtk     = expf(-1.0f / (m_fs * 0.003f));
+        m_peakRel     = expf(-1.0f / (m_fs * 0.180f));
+        m_zcrSmooth   = expf(-1.0f / (m_fs * 0.080f));
+        m_limAttack   = expf(-1.0f / (m_fs * 0.0004f)); // 0.4 ms
+        m_limRelease  = expf(-1.0f / (m_fs * 0.055f));  // 55 ms
+        m_smoothCoeff = expf(-1.0f / (m_fs * 0.012f));  // 12 ms de-zippering
 
-        // 3-band compressor envelopes
+        // 4-band Linkwitz-Riley compressor constants
         m_lowAtk  = expf(-1.0f / (m_fs * 0.008f));
-        m_lowRel  = expf(-1.0f / (m_fs * 0.120f));
-        m_midAtk  = expf(-1.0f / (m_fs * 0.004f));
-        m_midRel  = expf(-1.0f / (m_fs * 0.090f));
+        m_lowRel  = expf(-1.0f / (m_fs * 0.130f));
+        m_lmidAtk = expf(-1.0f / (m_fs * 0.006f));
+        m_lmidRel = expf(-1.0f / (m_fs * 0.105f));
+        m_midAtk  = expf(-1.0f / (m_fs * 0.0035f));
+        m_midRel  = expf(-1.0f / (m_fs * 0.085f));
         m_highAtk = expf(-1.0f / (m_fs * 0.002f));
-        m_highRel = expf(-1.0f / (m_fs * 0.065f));
+        m_highRel = expf(-1.0f / (m_fs * 0.060f));
 
         for (uint32_t c = 0; c < MAX_CHANNELS; ++c) {
             m_hpf[c].SetHighPass(m_fs, 80.0f, 0.70710678f);
-            m_xoverLow[c].Configure(m_fs, 250.0f);
+            m_subLp[c].SetLowPass(m_fs, 110.0f, 0.70710678f);
+            m_harmHpf[c].SetHighPass(m_fs, 95.0f, 0.70710678f);
+            m_xoverLow[c].Configure(m_fs, 180.0f);
+            m_xoverMid[c].Configure(m_fs, 700.0f);
             m_xoverHigh[c].Configure(m_fs, 3500.0f);
-            m_eqMud[c].SetPeakingEQ(m_fs, 260.0f, -1.4f, 1.1f);
-            m_eqClarity[c].SetPeakingEQ(m_fs, 2000.0f, 2.4f, 1.05f);
-            m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 3800.0f, -1.8f, 1.9f);
-            m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 7800.0f, -1.6f, 1.6f);
+            m_eqMud[c].SetPeakingEQ(m_fs, 260.0f, -1.2f, 1.1f);
+            m_eqClarity[c].SetPeakingEQ(m_fs, 2100.0f, 2.2f, 1.0f);
+            m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 3800.0f, -1.6f, 1.9f);
+            m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 7800.0f, -1.5f, 1.6f);
         }
-        m_lastEqBoost = 100;
+        m_lastParamBoost = 100;
         Reset();
     }
 
     void Reset() {
         for (uint32_t c = 0; c < MAX_CHANNELS; ++c) {
             m_hpf[c].Reset();
+            m_subLp[c].Reset();
+            m_harmHpf[c].Reset();
             m_xoverLow[c].Reset();
+            m_xoverMid[c].Reset();
             m_xoverHigh[c].Reset();
             m_eqMud[c].Reset();
             m_eqClarity[c].Reset();
             m_eqDeHarsh1[c].Reset();
             m_eqDeHarsh2[c].Reset();
             m_compLow[c].Reset();
+            m_compLowMid[c].Reset();
             m_compMid[c].Reset();
             m_compHigh[c].Reset();
         }
         std::fill(m_delayBuf.begin(), m_delayBuf.end(), 0.0f);
         m_delayIdx = 0;
-        m_rmsSq = 0.0f;
+        m_rmsFastSq = 0.0f;
+        m_rmsSlowSq = 0.0f;
+        m_peakEnv = 0.0f;
+        m_zcrEnv = 0.0f;
+        m_prevMono = 0.0f;
         m_currentGain = 1.0f;
         m_limiterGain = 1.0f;
     }
@@ -290,94 +306,124 @@ public:
         if (boostPercent <= 100) {
             return; // Bit-transparent pass-through
         }
-        boostPercent = std::min(400u, boostPercent);
+        boostPercent = std::min(900u, boostPercent);
 
-        // Update dynamic de-harsher scaling smoothly when boost moves > 180%
-        if (aiClarity && boostPercent != m_lastEqBoost) {
-            m_lastEqBoost = boostPercent;
-            float t = std::max(0.0f, std::min(1.0f, (static_cast<float>(boostPercent) - 100.0f) / 300.0f));
-            float harshT = std::max(0.0f, std::min(1.0f, (static_cast<float>(boostPercent) - 180.0f) / 220.0f));
-            float clarityDb = 1.2f + 1.8f * t;       // +1.2..+3.0 dB at 2.0 kHz
-            float mudDb = -0.8f - 1.2f * t;          // -0.8..-2.0 dB at 260 Hz
-            float deHarsh3k8 = -0.6f - 2.2f * harshT; // -0.6..-2.8 dB at 3.8 kHz
-            float deHarsh7k8 = -0.5f - 2.0f * harshT; // -0.5..-2.5 dB at 7.8 kHz
+        // Update adaptive HPF cutoff (75 Hz -> 115 Hz) & clarity/de-harsher curves when slider moves
+        if (aiClarity && boostPercent != m_lastParamBoost) {
+            m_lastParamBoost = boostPercent;
+            float t = std::max(0.0f, std::min(1.0f, (static_cast<float>(boostPercent) - 100.0f) / 800.0f));
+            float harshT = std::max(0.0f, std::min(1.0f, (static_cast<float>(boostPercent) - 350.0f) / 550.0f));
+            float hpfHz = 75.0f + 40.0f * t;         // 75 Hz -> 115 Hz anti-rattle
+            float mudDb = -0.8f - 1.6f * t;          // -0.8..-2.4 dB at 260 Hz
+            float clarityDb = 1.4f + 2.1f * t;       // +1.4..+3.5 dB at 2.1 kHz
+            float deHarsh3k8 = -0.7f - 2.6f * harshT; // -0.7..-3.3 dB at 3.8 kHz
+            float deHarsh7k8 = -0.6f - 2.4f * harshT; // -0.6..-3.0 dB at 7.8 kHz
             for (uint32_t c = 0; c < m_channels; ++c) {
+                m_hpf[c].SetHighPass(m_fs, hpfHz, 0.70710678f);
                 m_eqMud[c].SetPeakingEQ(m_fs, 260.0f, mudDb, 1.1f);
-                m_eqClarity[c].SetPeakingEQ(m_fs, 2000.0f, clarityDb, 1.05f);
+                m_eqClarity[c].SetPeakingEQ(m_fs, 2100.0f, clarityDb, 1.0f);
                 m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 3800.0f, deHarsh3k8, 1.9f);
                 m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 7800.0f, deHarsh7k8, 1.6f);
             }
         }
 
-        const float linearTarget = static_cast<float>(boostPercent) / 100.0f; // 1.0..4.0 (+12.04 dB)
+        const float linearTarget = static_cast<float>(boostPercent) / 100.0f; // 1.0..9.0 (+19.08 dB)
         const uint32_t ch = m_channels;
         const uint32_t delayLen = m_lookaheadFrames;
+        const float boostNorm = std::max(0.0f, std::min(1.0f, (linearTarget - 1.0f) / 8.0f));
+        const float exciterMix = 0.06f + 0.09f * boostNorm;
 
         for (uint32_t i = 0; i < frames; ++i) {
             float* frame = buf + static_cast<size_t>(i) * ch;
 
-            // 1. Track RMS across channels for adaptive smart loudness
+            // 1. Intelligent Real-Time Audio Scene & Loudness Engine
             float sumSq = 0.0f;
+            float mono = 0.0f;
+            float instPeak = 0.0f;
             for (uint32_t c = 0; c < ch; ++c) {
-                sumSq += frame[c] * frame[c];
+                float s = frame[c];
+                sumSq += s * s;
+                mono += s;
+                float as = fabsf(s);
+                if (as > instPeak) instPeak = as;
             }
+            mono /= static_cast<float>(ch);
             float meanSq = sumSq / static_cast<float>(ch);
-            if (meanSq > m_rmsSq) m_rmsSq = m_rmsAttack * m_rmsSq + (1.0f - m_rmsAttack) * meanSq;
-            else                  m_rmsSq = m_rmsRelease * m_rmsSq + (1.0f - m_rmsRelease) * meanSq;
-            float rms = sqrtf(std::max(0.0f, m_rmsSq));
+
+            if (meanSq > m_rmsFastSq) m_rmsFastSq = m_rmsFastAtk * m_rmsFastSq + (1.0f - m_rmsFastAtk) * meanSq;
+            else                      m_rmsFastSq = m_rmsFastRel * m_rmsFastSq + (1.0f - m_rmsFastRel) * meanSq;
+            if (meanSq > m_rmsSlowSq) m_rmsSlowSq = m_rmsFastAtk * m_rmsSlowSq + (1.0f - m_rmsFastAtk) * meanSq;
+            else                      m_rmsSlowSq = m_rmsSlowRel * m_rmsSlowSq + (1.0f - m_rmsSlowRel) * meanSq;
+            if (instPeak > m_peakEnv) m_peakEnv = m_peakAtk * m_peakEnv + (1.0f - m_peakAtk) * instPeak;
+            else                      m_peakEnv = m_peakRel * m_peakEnv + (1.0f - m_peakRel) * instPeak;
+
+            float zc = ((mono >= 0.0f) != (m_prevMono >= 0.0f)) ? 1.0f : 0.0f;
+            m_prevMono = mono;
+            m_zcrEnv = m_zcrSmooth * m_zcrEnv + (1.0f - m_zcrSmooth) * zc;
+
+            float rmsProgram = sqrtf(std::max(0.0f, 0.55f * m_rmsFastSq + 0.45f * m_rmsSlowSq));
+            float crest = (rmsProgram > 1.0e-5f) ? (m_peakEnv / rmsProgram) : 3.0f;
 
             float targetGain = linearTarget;
             if (aiClarity) {
-                // Boost quiet dialogue/videos up to full linearTarget, gently moderate already-hot tracks
-                if (rms > 0.35f) {
-                    float hotRatio = std::min(1.0f, (rms - 0.35f) / 0.55f);
-                    float moderated = 1.0f + (linearTarget - 1.0f) * (1.0f - 0.35f * hotRatio);
+                // Scene classification:
+                // - Quiet dialogue / high crest + mid ZCR -> allow full 900% adaptive lift
+                // - Hot mastered music (high RMS > 0.32 & low crest < 2.5) -> protect speakers smoothly
+                float isSpeechOrQuiet = (rmsProgram < 0.14f || (crest > 3.2f && m_zcrEnv > 0.04f)) ? 1.0f : 0.0f;
+                if (rmsProgram > 0.28f && isSpeechOrQuiet < 0.5f) {
+                    float hotRatio = std::min(1.0f, (rmsProgram - 0.28f) / 0.50f);
+                    float crestFactor = (crest < 2.4f) ? 0.48f : 0.32f;
+                    float moderated = 1.0f + (linearTarget - 1.0f) * (1.0f - crestFactor * hotRatio);
                     targetGain = std::max(1.0f, moderated);
                 }
             }
             m_currentGain = m_smoothCoeff * m_currentGain + (1.0f - m_smoothCoeff) * targetGain;
 
-            // 2-4. Per-channel HPF + 3-band Linkwitz-Riley + Clarity/De-Harsher + Gain
+            // 2-5. Per-channel HPF + Virtual Bass Exciter + 4-band LR4 + Clarity/De-Harsher
             float peakNow = 0.0f;
             float processed[MAX_CHANNELS];
             for (uint32_t c = 0; c < ch; ++c) {
-                float x = frame[c];
+                float raw = frame[c];
                 if (aiClarity) {
-                    // Speaker protection HPF (80 Hz Butterworth)
-                    x = m_hpf[c].Process(x);
+                    // Psychoacoustic Virtual Bass Harmonic Exciter (musical 2nd/3rd harmonics from sub-HPF energy)
+                    float sub = m_subLp[c].Process(raw);
+                    float subScaled = std::max(-0.8f, std::min(0.8f, sub * 2.2f));
+                    float harm = (0.14f * subScaled * subScaled) + (0.08f * subScaled * subScaled * subScaled);
+                    harm = m_harmHpf[c].Process(harm) * exciterMix;
 
-                    // Pre-level boost
-                    x *= m_currentGain;
+                    // Dynamic anti-rattle speaker-protection HPF + de-zippered boost
+                    float x = (m_hpf[c].Process(raw) + harm) * m_currentGain;
 
-                    // 3-band LR4 split: Low <250Hz, Mid 250-3500Hz, High >3500Hz
-                    float low = 0.0f, midHigh = 0.0f;
-                    float mid = 0.0f, high = 0.0f;
-                    m_xoverLow[c].Split(x, low, midHigh);
-                    m_xoverHigh[c].Split(midHigh, mid, high);
+                    // 4-band Linkwitz-Riley split: Low <180, Low-Mid 180-700, Vocal 700-3500, High >3500
+                    float low = 0.0f, upper1 = 0.0f;
+                    float lowMid = 0.0f, upper2 = 0.0f;
+                    float vocalMid = 0.0f, high = 0.0f;
+                    m_xoverLow[c].Split(x, low, upper1);
+                    m_xoverMid[c].Split(upper1, lowMid, upper2);
+                    m_xoverHigh[c].Split(upper2, vocalMid, high);
 
-                    // Independent multiband dynamic control (preserves speech over bass)
-                    low  = m_compLow[c].Apply(low,  0.52f, 2.4f, m_lowAtk,  m_lowRel,  1.04f);
-                    mid  = m_compMid[c].Apply(mid,  0.60f, 1.8f, m_midAtk,  m_midRel,  1.10f);
-                    high = m_compHigh[c].Apply(high, 0.55f, 2.1f, m_highAtk, m_highRel, 1.02f);
+                    // Adaptive multiband dynamic compression & smart makeup
+                    low      = m_compLow[c].Apply(low,       0.50f, 2.5f, m_lowAtk,  m_lowRel,  1.04f);
+                    lowMid   = m_compLowMid[c].Apply(lowMid, 0.55f, 2.1f, m_lmidAtk, m_lmidRel, 1.03f);
+                    vocalMid = m_compMid[c].Apply(vocalMid,  0.62f, 1.7f, m_midAtk,  m_midRel,  1.12f);
+                    high     = m_compHigh[c].Apply(high,     0.56f, 2.2f, m_highAtk, m_highRel, 1.02f);
 
-                    x = low + mid + high;
+                    x = low + lowMid + vocalMid + high;
 
-                    // Psychoacoustic Vocal Clarity & Dynamic De-Harsher
+                    // Adaptive Vocal Clarity Presence + Dynamic De-Harsher
                     x = m_eqMud[c].Process(x);
                     x = m_eqClarity[c].Process(x);
                     x = m_eqDeHarsh1[c].Process(x);
                     x = m_eqDeHarsh2[c].Process(x);
+                    processed[c] = x;
                 } else {
-                    x *= m_currentGain;
+                    processed[c] = raw * m_currentGain;
                 }
-
-                // Store into look-ahead buffer and track peak for brickwall limiter
-                float ax = fabsf(x);
+                float ax = fabsf(processed[c]);
                 if (ax > peakNow) peakNow = ax;
-                processed[c] = x;
             }
 
-            // 5. True Look-Ahead Brickwall Soft Limiter (-0.3 dBFS ceiling)
+            // 6. True-Peak 3ms Look-Ahead Brickwall Soft-Knee Limiter (-0.25 dBFS)
             float neededLim = (peakNow > CEILING && peakNow > 1.0e-7f) ? (CEILING / peakNow) : 1.0f;
             if (neededLim < m_limiterGain) {
                 m_limiterGain = m_limAttack * m_limiterGain + (1.0f - m_limAttack) * neededLim;
@@ -391,8 +437,7 @@ public:
                 delaySlot[c] = processed[c];
 
                 float y = delayed * m_limiterGain;
-                // Smooth tanh soft-knee saturation for absolute zero digital clipping
-                if (y > 0.85f || y < -0.85f) {
+                if (y > 0.86f || y < -0.86f) {
                     y = CEILING * tanhf(y / CEILING);
                 }
                 if (y > CEILING) y = CEILING;
@@ -406,31 +451,34 @@ public:
 private:
     float m_fs = 48000.0f;
     uint32_t m_channels = 2;
-    uint32_t m_lookaheadFrames = 120;
+    uint32_t m_lookaheadFrames = 144;
     uint32_t m_delayIdx = 0;
-    uint32_t m_lastEqBoost = 100;
+    uint32_t m_lastParamBoost = 100;
 
-    float m_rmsAttack = 0.99f;
-    float m_rmsRelease = 0.999f;
-    float m_limAttack = 0.95f;
-    float m_limRelease = 0.999f;
-    float m_smoothCoeff = 0.99f;
+    float m_rmsFastAtk = 0.99f, m_rmsFastRel = 0.999f, m_rmsSlowRel = 0.9998f;
+    float m_peakAtk = 0.99f, m_peakRel = 0.999f, m_zcrSmooth = 0.999f;
+    float m_limAttack = 0.95f, m_limRelease = 0.999f, m_smoothCoeff = 0.99f;
     float m_lowAtk = 0.99f, m_lowRel = 0.999f;
+    float m_lmidAtk = 0.99f, m_lmidRel = 0.999f;
     float m_midAtk = 0.99f, m_midRel = 0.999f;
     float m_highAtk = 0.99f, m_highRel = 0.999f;
 
-    float m_rmsSq = 0.0f;
-    float m_currentGain = 1.0f;
-    float m_limiterGain = 1.0f;
+    float m_rmsFastSq = 0.0f, m_rmsSlowSq = 0.0f;
+    float m_peakEnv = 0.0f, m_zcrEnv = 0.0f, m_prevMono = 0.0f;
+    float m_currentGain = 1.0f, m_limiterGain = 1.0f;
 
     Biquad m_hpf[MAX_CHANNELS];
+    Biquad m_subLp[MAX_CHANNELS];
+    Biquad m_harmHpf[MAX_CHANNELS];
     LR4Split m_xoverLow[MAX_CHANNELS];
+    LR4Split m_xoverMid[MAX_CHANNELS];
     LR4Split m_xoverHigh[MAX_CHANNELS];
     Biquad m_eqMud[MAX_CHANNELS];
     Biquad m_eqClarity[MAX_CHANNELS];
     Biquad m_eqDeHarsh1[MAX_CHANNELS];
     Biquad m_eqDeHarsh2[MAX_CHANNELS];
     BandCompState m_compLow[MAX_CHANNELS];
+    BandCompState m_compLowMid[MAX_CHANNELS];
     BandCompState m_compMid[MAX_CHANNELS];
     BandCompState m_compHigh[MAX_CHANNELS];
     std::vector<float> m_delayBuf;
@@ -449,7 +497,7 @@ static bool ExtractFloatFormat(
     if (SUCCEEDED(pMediaType->GetUncompressedAudioFormat(&fmt))) {
         bool isFloat = IsEqualGUID(fmt.guidFormatType, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
         if (isFloat && fmt.dwBytesPerSampleContainer == 4 &&
-            fmt.dwSamplesPerFrame >= 1 && fmt.dwSamplesPerFrame <= UltraClarityDsp::MAX_CHANNELS &&
+            fmt.dwSamplesPerFrame >= 1 && fmt.dwSamplesPerFrame <= IntelligentAiUltraDsp::MAX_CHANNELS &&
             fmt.fFramesPerSecond >= 8000.0f && fmt.fFramesPerSecond <= 192000.0f) {
             outSampleRate = fmt.fFramesPerSecond;
             outChannels = fmt.dwSamplesPerFrame;
@@ -467,7 +515,7 @@ static bool ExtractFloatFormat(
         isFloat = IsEqualGUID(pExt->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
     }
     if (isFloat && pWfx->wBitsPerSample == 32 &&
-        pWfx->nChannels >= 1 && pWfx->nChannels <= UltraClarityDsp::MAX_CHANNELS &&
+        pWfx->nChannels >= 1 && pWfx->nChannels <= IntelligentAiUltraDsp::MAX_CHANNELS &&
         pWfx->nSamplesPerSec >= 8000 && pWfx->nSamplesPerSec <= 192000) {
         outSampleRate = static_cast<float>(pWfx->nSamplesPerSec);
         outChannels = pWfx->nChannels;
@@ -478,7 +526,7 @@ static bool ExtractFloatFormat(
 }
 
 // ============================================================================
-// COM APO Class
+// COM APO Class (supports Windows 11 audiodg.exe COM aggregation)
 // ============================================================================
 class CAllConnectAudioAPO :
     public IAudioProcessingObject,
@@ -486,7 +534,6 @@ class CAllConnectAudioAPO :
     public IAudioProcessingObjectConfiguration,
     public IAudioSystemEffects2 {
 public:
-    // Non-delegating IUnknown required for Windows 11 audiodg.exe COM aggregation
     struct NonDelegatingUnknown : public IUnknown {
         CAllConnectAudioAPO* parent;
         explicit NonDelegatingUnknown(CAllConnectAudioAPO* p) : parent(p) {}
@@ -511,7 +558,7 @@ public:
           m_bInstanceCounted(false) {
         InterlockedIncrement(&g_cDllRefs);
         if (m_shm.EnsureOpen() && m_shm.View()) {
-            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x01); // bit0: ctor
+            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x01);
         }
     }
 
@@ -521,7 +568,6 @@ public:
         InterlockedDecrement(&g_cDllRefs);
     }
 
-    // Delegating IUnknown (forwards to outer aggregator when aggregated by audiodg.exe)
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         return m_pOuter->QueryInterface(riid, ppv);
     }
@@ -532,7 +578,6 @@ public:
         return m_pOuter->Release();
     }
 
-    // Non-delegating IUnknown implementation
     STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
@@ -554,8 +599,6 @@ public:
         } else {
             return E_NOINTERFACE;
         }
-        // Standard COM aggregation rule: delegating interfaces AddRef the outer unknown
-        // because Release() on those pointers delegates to m_pOuter->Release().
         m_pOuter->AddRef();
         return S_OK;
     }
@@ -570,7 +613,6 @@ public:
         return static_cast<ULONG>(c);
     }
 
-    // IAudioProcessingObject
     STDMETHODIMP Reset() override {
         m_dsp.Reset();
         return S_OK;
@@ -578,7 +620,7 @@ public:
 
     STDMETHODIMP GetLatency(HNSTIME* pTime) override {
         if (!pTime) return E_POINTER;
-        *pTime = 25000; // 2.5 ms look-ahead in 100ns units
+        *pTime = 30000; // 3.0 ms look-ahead in 100ns units
         return S_OK;
     }
 
@@ -595,9 +637,9 @@ public:
             APO_FLAG_SAMPLESPERFRAME_MUST_MATCH |
             APO_FLAG_FRAMESPERSECOND_MUST_MATCH |
             APO_FLAG_BITSPERSAMPLE_MUST_MATCH);
-        wcscpy_s(pProps->szFriendlyName, L"All Connect AI Clarity Audio Engine");
+        wcscpy_s(pProps->szFriendlyName, L"All Connect AI Clarity Ultra Audio Engine");
         wcscpy_s(pProps->szCopyrightInfo, L"Copyright (c) Across / All Connect");
-        pProps->u32MajorVersion = 2;
+        pProps->u32MajorVersion = 3;
         pProps->u32MinorVersion = 0;
         pProps->u32MinInputConnections = 1;
         pProps->u32MaxInputConnections = 1;
@@ -614,7 +656,7 @@ public:
         (void)cbDataSize;
         (void)pbyData;
         if (m_shm.EnsureOpen() && m_shm.View()) {
-            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x02); // bit1: Initialize
+            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x02);
         }
         return S_OK;
     }
@@ -639,7 +681,6 @@ public:
         return S_OK;
     }
 
-    // IAudioProcessingObjectConfiguration
     STDMETHODIMP LockForProcess(
         UINT32 u32NumInputConnections,
         APO_CONNECTION_DESCRIPTOR** ppInputConnections,
@@ -655,7 +696,7 @@ public:
         uint32_t ch = 2, bits = 32;
         if (!ExtractFloatFormat(ppInputConnections[0]->pFormat, fs, ch, bits)) {
             if (m_shm.EnsureOpen() && m_shm.View()) {
-                InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x100); // format rejected
+                InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x100);
             }
             return APOERR_FORMAT_NOT_SUPPORTED;
         }
@@ -667,7 +708,7 @@ public:
         if (m_shm.EnsureOpen()) {
             AllConnectAudioBoostShm* v = m_shm.View();
             if (v) {
-                InterlockedOr(reinterpret_cast<volatile LONG*>(&v->reserved), 0x08); // bit3: LockForProcess ok
+                InterlockedOr(reinterpret_cast<volatile LONG*>(&v->reserved), 0x08);
                 v->sample_rate = static_cast<uint32_t>(m_fSampleRate);
                 v->channels = m_uChannels;
                 if (!m_bInstanceCounted) {
@@ -690,7 +731,6 @@ public:
         return S_OK;
     }
 
-    // IAudioProcessingObjectRT
     STDMETHODIMP_(void) APOProcess(
         UINT32 u32NumInputConnections,
         APO_CONNECTION_PROPERTY** ppInputConnections,
@@ -707,13 +747,11 @@ public:
         pOut->u32ValidFrameCount = frames;
 
         AllConnectAudioBoostShm* v = m_shm.View();
-        if (!v) {
-            if (m_shm.EnsureOpen()) {
-                v = m_shm.View();
-            }
+        if (!v && m_shm.EnsureOpen()) {
+            v = m_shm.View();
         }
         if (v) {
-            InterlockedOr(reinterpret_cast<volatile LONG*>(&v->reserved), 0x10); // bit4: APOProcess called
+            InterlockedOr(reinterpret_cast<volatile LONG*>(&v->reserved), 0x10);
             if (frames > 0) {
                 InterlockedAdd64(reinterpret_cast<volatile LONGLONG*>(&v->processed_frames), static_cast<LONGLONG>(frames));
             }
@@ -739,7 +777,7 @@ public:
         pOut->u32BufferFlags = BUFFER_VALID;
 
         if (!v || v->magic != AC_AUDIO_SHM_MAGIC || !v->enabled || v->boost_percent <= 100) {
-            return; // Zero-alteration bit-transparent pass-through
+            return;
         }
 
         const uint32_t boostPct = v->boost_percent;
@@ -755,7 +793,6 @@ public:
         return u32InputFrameCount;
     }
 
-    // IAudioSystemEffects2
     STDMETHODIMP GetEffectsList(LPGUID* ppEffectsIds, UINT* pcEffects, HANDLE Event) override {
         (void)Event;
         if (!ppEffectsIds || !pcEffects) return E_POINTER;
@@ -782,11 +819,11 @@ private:
         float reqFs = 0.0f;
         uint32_t reqCh = 0, reqBits = 0;
         if (m_shm.EnsureOpen() && m_shm.View()) {
-            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x04); // bit2: CheckFormat called
+            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x04);
         }
         if (!ExtractFloatFormat(pRequestedFormat, reqFs, reqCh, reqBits)) {
             if (m_shm.View()) {
-                InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x200); // CheckFormat rejected
+                InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x200);
             }
             return APOERR_FORMAT_NOT_SUPPORTED;
         }
@@ -815,7 +852,7 @@ private:
     uint32_t m_uChannels;
     bool m_bInstanceCounted;
     SharedBoostControl m_shm;
-    UltraClarityDsp m_dsp;
+    IntelligentAiUltraDsp m_dsp;
 };
 
 // ============================================================================
@@ -920,21 +957,20 @@ STDAPI DllRegisterServer(void) {
     swprintf_s(inprocKey, L"CLSID\\%s\\InprocServer32", clsidStr);
     swprintf_s(apoKey, L"AudioEngine\\AudioProcessingObjects\\%s", clsidStr);
 
-    HRESULT hr = SetRegString(HKEY_CLASSES_ROOT, clsidKey, nullptr, L"All Connect AI Clarity Audio Engine");
+    HRESULT hr = SetRegString(HKEY_CLASSES_ROOT, clsidKey, nullptr, L"All Connect AI Clarity Ultra Audio Engine");
     if (FAILED(hr)) return hr;
     hr = SetRegString(HKEY_CLASSES_ROOT, inprocKey, nullptr, szModule);
     if (FAILED(hr)) return hr;
     hr = SetRegString(HKEY_CLASSES_ROOT, inprocKey, L"ThreadingModel", L"Both");
     if (FAILED(hr)) return hr;
 
-    // APO registration properties required by Windows 11 audiodg.exe
-    hr = SetRegString(HKEY_CLASSES_ROOT, apoKey, L"FriendlyName", L"All Connect AI Clarity Audio Engine");
+    hr = SetRegString(HKEY_CLASSES_ROOT, apoKey, L"FriendlyName", L"All Connect AI Clarity Ultra Audio Engine");
     if (FAILED(hr)) return hr;
     hr = SetRegString(HKEY_CLASSES_ROOT, apoKey, L"Copyright", L"Copyright (c) Across / All Connect");
     if (FAILED(hr)) return hr;
-    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MajorVersion", 2);
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MajorVersion", 3);
     SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MinorVersion", 0);
-    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"Flags", 0x0000000F); // INPLACE | SAMPLES | FRAMES | BITS
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"Flags", 0x0000000F);
     SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MinInputConnections", 1);
     SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MaxInputConnections", 1);
     SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MinOutputConnections", 1);

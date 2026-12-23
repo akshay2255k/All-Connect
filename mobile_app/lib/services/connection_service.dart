@@ -177,6 +177,10 @@ class ConnectionService extends ChangeNotifier {
   final List<DateTime> _phoneScreenSendTimes = <DateTime>[];
   int _phoneScreenStreamW = 0;
   int _phoneScreenStreamH = 0;
+  WebSocket? _phoneAudioSocket;
+  StreamSubscription<dynamic>? _phoneAudioSub;
+  final List<Uint8List> _phoneAudioQueue = <Uint8List>[];
+  bool _phoneAudioSending = false;
   bool _pendingRemoteDocScan = false;
   bool _laserSending = false;
   double? _pendingLaserNx;
@@ -196,6 +200,9 @@ class ConnectionService extends ChangeNotifier {
   String _statusMessage = 'Not connected';
   String _connectionMode = 'local';
   Map<String, bool> _toggles = {};
+  Map<String, dynamic> _deviceCapabilities = {};
+  Map<String, dynamic> get deviceCapabilities =>
+      Map<String, dynamic>.unmodifiable(_deviceCapabilities);
   final Map<String, bool> _bgPrefs = {
     'bg_wallpaper_sync': true,
     'bg_persistent_notif': true,
@@ -468,6 +475,7 @@ class ConnectionService extends ChangeNotifier {
       _nativeChannel.setMethodCallHandler(_handleNativeCall);
       _deviceId = await _security.getOrCreateDeviceId();
       await _loadTransferPrefs();
+      unawaited(refreshDeviceCapabilities());
       await _syncNativeMasterState(_appServiceEnabled);
       _pairedPc = await _security.loadPairedPc();
 
@@ -589,9 +597,26 @@ class ConnectionService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<Map<String, dynamic>> refreshDeviceCapabilities() async {
+    try {
+      final raw = await _nativeChannel.invokeMethod<dynamic>('getDeviceCapabilities');
+      if (raw is Map) {
+        final next = <String, dynamic>{};
+        raw.forEach((k, v) {
+          next[k.toString()] = v;
+        });
+        _deviceCapabilities = next;
+        notifyListeners();
+        return _deviceCapabilities;
+      }
+    } catch (_) {}
+    return _deviceCapabilities;
+  }
+
   Future<void> _sendPhoneTelemetry() async {
     if (!isOnline || !_appServiceEnabled) return;
     try {
+      final caps = await refreshDeviceCapabilities();
       final raw = await _nativeChannel.invokeMethod<dynamic>(
         'getPhoneTelemetry',
       );
@@ -600,6 +625,9 @@ class ConnectionService extends ChangeNotifier {
         raw.forEach((key, value) {
           payload[key.toString()] = value;
         });
+        if (caps.isNotEmpty) {
+          payload['capabilities'] = caps;
+        }
         await _sendEncrypted(payload);
       }
     } catch (_) {}
@@ -722,6 +750,7 @@ class ConnectionService extends ChangeNotifier {
     if (command == 'stop_screen_cast') {
       _latestScreenArgs = null;
       unawaited(_closePhoneScreenSocket());
+      unawaited(_closePhoneAudioSocket());
       try {
         await _nativeChannel.invokeMethod<bool>('stopScreenCast');
       } catch (_) {}
@@ -730,6 +759,37 @@ class ConnectionService extends ChangeNotifier {
 
     if (command == 'sync_calls_data') {
       await _sendContactsAndCallLog();
+      return;
+    }
+
+    if (command == 'toggle_wifi' ||
+        command == 'toggle_bluetooth' ||
+        command == 'toggle_hotspot') {
+      final kind = command.substring('toggle_'.length);
+      try {
+        final raw = await _nativeChannel.invokeMethod<dynamic>(
+          'toggleQuickSetting',
+          {'kind': kind},
+        );
+        final res = raw is Map ? Map<String, dynamic>.from(raw) : const {};
+        final ok = res['ok'] == true;
+        final msg = (res['message'] as String?) ??
+            (ok ? 'Toggled $kind' : 'Could not toggle $kind');
+        await _sendEncrypted({
+          'action': 'control_ack',
+          'ok': ok,
+          'silent': false,
+          'message': msg,
+        });
+        unawaited(_sendPhoneTelemetry());
+      } catch (e) {
+        await _sendEncrypted({
+          'action': 'control_ack',
+          'ok': false,
+          'silent': false,
+          'message': 'Toggle $kind failed: $e',
+        });
+      }
       return;
     }
 
@@ -1150,6 +1210,7 @@ class ConnectionService extends ChangeNotifier {
     final title = ((raw['title'] as String?) ?? '').trim();
     final text = ((raw['text'] as String?) ?? '').trim();
     final otp = ((raw['otp'] as String?) ?? '').trim();
+    final iconB64 = ((raw['iconB64'] as String?) ?? '').trim();
     final ts = (raw['ts'] as num?)?.toInt() ??
         (DateTime.now().millisecondsSinceEpoch ~/ 1000);
 
@@ -1159,7 +1220,7 @@ class ConnectionService extends ChangeNotifier {
 
     final canSend = isOnline;
     if (canSend) {
-      await _sendEncrypted({
+      final msg = <String, dynamic>{
         'action': 'phone_notification',
         'app_name': appName,
         'package_name': packageName,
@@ -1170,7 +1231,11 @@ class ConnectionService extends ChangeNotifier {
         'otp': otp,
         'auto_copy_otp': _autoCopyOtpEnabled,
         'ts': ts,
-      });
+      };
+      if (iconB64.isNotEmpty) {
+        msg['icon_b64'] = iconB64;
+      }
+      await _sendEncrypted(msg);
     }
 
     _recentNotifications.insert(
@@ -1827,6 +1892,20 @@ class ConnectionService extends ChangeNotifier {
           unawaited(_flushScreenFrames());
         }
       }
+    } else if (call.method == 'onScreenAudioChunk') {
+      final raw = call.arguments;
+      if (raw is Uint8List &&
+          raw.isNotEmpty &&
+          isOnline &&
+          _appServiceEnabled) {
+        if (_phoneAudioQueue.length >= 16) {
+          _phoneAudioQueue.removeAt(0);
+        }
+        _phoneAudioQueue.add(raw);
+        if (!_phoneAudioSending) {
+          unawaited(_flushPhoneAudio());
+        }
+      }
     } else if (call.method == 'onScreenCastStatus') {
       final args = call.arguments;
       if (args is Map) {
@@ -1834,6 +1913,7 @@ class ConnectionService extends ChangeNotifier {
         if (!active) {
           _latestScreenArgs = null;
           unawaited(_closePhoneScreenSocket());
+          unawaited(_closePhoneAudioSocket());
         }
         if (isOnline) {
           await _sendEncrypted({
@@ -1937,6 +2017,7 @@ class ConnectionService extends ChangeNotifier {
             'action': 'clipboard_image_push',
             'image_b64': b64,
             'auto': true,
+            if (args['source'] != null) 'source': args['source'].toString(),
           });
         }
       }
@@ -1958,6 +2039,17 @@ class ConnectionService extends ChangeNotifier {
       final args = call.arguments;
       if (args is Map) {
         await _handleIncomingPhoneNotification(args);
+      }
+    } else if (call.method == 'onPhoneNotificationRemoved') {
+      final args = call.arguments;
+      if (args is Map && isOnline) {
+        final notifKey = ((args['notifKey'] as String?) ?? '').trim();
+        if (notifKey.isNotEmpty) {
+          unawaited(_sendEncrypted({
+            'action': 'phone_notification_removed',
+            'notif_key': notifKey,
+          }));
+        }
       }
     } else if (call.method == 'onCallStateChanged') {
       final args = call.arguments;
@@ -2183,6 +2275,87 @@ class ConnectionService extends ChangeNotifier {
     _phoneScreenInFlight = 0;
     _phoneScreenSendTimes.clear();
     _screenSlowStreak = 0;
+    if (sub != null) {
+      try {
+        await sub.cancel();
+      } catch (_) {}
+    }
+    if (s != null) {
+      try {
+        await s.close().timeout(const Duration(milliseconds: 300));
+      } catch (_) {}
+    }
+  }
+
+  Future<WebSocket?> _ensurePhoneAudioSocket() async {
+    final cur = _phoneAudioSocket;
+    if (cur != null && cur.readyState == WebSocket.open) {
+      return cur;
+    }
+    if (_deviceId == null || _sharedKeyBytes == null) return null;
+    final rawWsUrl = (_connectionMode == 'global')
+        ? _globalWsUrl
+        : (_activeLanIp.isNotEmpty ? 'ws://$_activeLanIp:8765' : '');
+    if (rawWsUrl.isEmpty) return null;
+    try {
+      final hmacHeaders = await _security.buildHmacHeaders(
+        method: 'GET',
+        pathOnly: '/stream/phone_audio',
+        deviceId: _deviceId!,
+        sharedKeyBytes: _sharedKeyBytes!,
+      );
+      final q = {
+        'device_id': hmacHeaders['X-AC-Device']!,
+        'ts': hmacHeaders['X-AC-Ts']!,
+        'nonce': hmacHeaders['X-AC-Nonce']!,
+        'sig': hmacHeaders['X-AC-Sig']!,
+      };
+      final baseWs = _wsWithPath(rawWsUrl, '/stream/phone_audio');
+      final uri = Uri.parse(baseWs).replace(queryParameters: q);
+      final sock = await WebSocket.connect(
+        uri.toString(),
+        headers: hmacHeaders,
+        compression: CompressionOptions.compressionOff,
+      ).timeout(const Duration(seconds: 6));
+      sock.pingInterval = const Duration(seconds: 15);
+      _phoneAudioSocket = sock;
+      _phoneAudioSub?.cancel();
+      _phoneAudioSub = sock.listen(
+        (_) {},
+        onDone: () => unawaited(_closePhoneAudioSocket()),
+        onError: (_) => unawaited(_closePhoneAudioSocket()),
+        cancelOnError: true,
+      );
+      return sock;
+    } catch (_) {
+      await _closePhoneAudioSocket();
+      return null;
+    }
+  }
+
+  Future<void> _flushPhoneAudio() async {
+    if (_phoneAudioSending) return;
+    _phoneAudioSending = true;
+    try {
+      while (_phoneAudioQueue.isNotEmpty && isOnline && _appServiceEnabled) {
+        final chunk = _phoneAudioQueue.removeAt(0);
+        final sock = await _ensurePhoneAudioSocket();
+        if (sock == null) break;
+        sock.add(chunk);
+      }
+    } catch (_) {
+      await _closePhoneAudioSocket();
+    } finally {
+      _phoneAudioSending = false;
+    }
+  }
+
+  Future<void> _closePhoneAudioSocket() async {
+    final sub = _phoneAudioSub;
+    _phoneAudioSub = null;
+    final s = _phoneAudioSocket;
+    _phoneAudioSocket = null;
+    _phoneAudioQueue.clear();
     if (sub != null) {
       try {
         await sub.cancel();
@@ -2685,6 +2858,7 @@ class ConnectionService extends ChangeNotifier {
         return;
       }
       _startFirebaseDeviceWatch();
+      unawaited(refreshDeviceCapabilities());
       unawaited(_syncLastTransferState());
       if (_pairedPc != null && !_manualDisconnect && !isOnline) {
         _recoverStuckLocks();
@@ -2739,6 +2913,7 @@ class ConnectionService extends ChangeNotifier {
 
   Future<PermissionStatusMap> getBackgroundPermissionsStatus() async {
     try {
+      unawaited(refreshDeviceCapabilities());
       final raw = await _nativeChannel.invokeMethod<dynamic>(
         'getPermissionsStatus',
       );
@@ -5137,6 +5312,15 @@ class ConnectionService extends ChangeNotifier {
         }
       } else if (action == 'notification_reply') {
         await _handleNotificationReplyFromPc(payload);
+      } else if (action == 'notification_dismiss') {
+        final notifKey = (payload['notif_key'] as String?)?.trim() ?? '';
+        if (notifKey.isNotEmpty) {
+          unawaited(
+            _nativeChannel
+                .invokeMethod<bool>('dismissNotification', {'notifKey': notifKey})
+                .catchError((_) => false),
+          );
+        }
       } else if (action == 'pc_screen_status') {
         _pcScreenActive = payload['active'] == true;
         final w = (payload['w'] as num?)?.toInt() ?? 0;
@@ -5640,6 +5824,8 @@ class ConnectionService extends ChangeNotifier {
         'thread_id': (payload['thread_id'] as String?) ?? '',
         'address': (payload['address'] as String?) ?? '',
         'body': (payload['body'] as String?) ?? '',
+        'image_b64': (payload['image_b64'] as String?) ?? '',
+        'image_mime': (payload['image_mime'] as String?) ?? 'image/jpeg',
       });
       final resp = <String, dynamic>{
         'action': 'sms_response',

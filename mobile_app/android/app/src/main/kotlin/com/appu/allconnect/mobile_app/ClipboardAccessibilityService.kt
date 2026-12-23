@@ -15,8 +15,18 @@ class ClipboardAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    override fun onCreate() {
+        try {
+            super.onCreate()
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onServiceConnected() {
-        super.onServiceConnected()
+        try {
+            super.onServiceConnected()
+        } catch (_: Throwable) {
+        }
         instance = this
     }
 
@@ -24,24 +34,30 @@ class ClipboardAccessibilityService : AccessibilityService() {
     private var lastTriggerMs: Long = 0L
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!AppPowerState.isEnabled(this)) return
-        if (event == null) return
-        if (event.packageName?.toString() == packageName) return
-        if (KeepAliveService.isRecentlyWrittenFromPc()) return
+        try {
+            if (!AppPowerState.isEnabled(this)) return
+            if (event == null) return
+            if (event.packageName?.toString() == packageName) return
+            if (KeepAliveService.isRecentlyWrittenFromPc()) return
 
-        if (isCopyRelatedEvent(event)) {
-            val now = System.currentTimeMillis()
-            if (now - lastTriggerMs < 600L) return
-            lastTriggerMs = now
+            if (isCopyRelatedEvent(event)) {
+                val now = System.currentTimeMillis()
+                if (now - lastTriggerMs < 600L) return
+                lastTriggerMs = now
 
-            mainHandler.postDelayed(
-                {
-                    if (AppPowerState.isEnabled(this@ClipboardAccessibilityService)) {
-                        KeepAliveService.requestClipboardRead(this@ClipboardAccessibilityService)
-                    }
-                },
-                250L
-            )
+                mainHandler.postDelayed(
+                    {
+                        try {
+                            if (AppPowerState.isEnabled(this@ClipboardAccessibilityService)) {
+                                KeepAliveService.requestClipboardRead(this@ClipboardAccessibilityService)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    },
+                    250L
+                )
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -122,11 +138,26 @@ class ClipboardAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // No cleanup needed
+        try {
+            // No cleanup needed
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        if (instance === this) instance = null
+        return try {
+            super.onUnbind(intent)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     override fun onDestroy() {
         if (instance === this) instance = null
-        super.onDestroy()
+        try {
+            super.onDestroy()
+        } catch (_: Throwable) {
+        }
     }
 }

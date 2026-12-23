@@ -28,6 +28,7 @@ class FeatureToggles:
     phone_camera: bool = True               # All Connect Virtual Camera (Windows 11 MF)
     vlc_cinema_mode: bool = True            # VLC Direct 4K Cinema Stream (Local Wi-Fi)
     remote_pc_unlock: bool = False # (Session 0 Biometric Unlock)
+    companion_side_panel: bool = True       # Desktop Companion Mini Side Panel (Ctrl+Alt+A)
 
 
 class SettingsManager:

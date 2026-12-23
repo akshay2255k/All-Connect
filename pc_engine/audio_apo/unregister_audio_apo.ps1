@@ -1,23 +1,24 @@
-# All Connect - Native Windows Audio Engine (AllConnectAudioAPO.dll) Unregistrar (Admin)
+# All Connect - Universal OEM Audio Restoration & Unregistrar (Admin)
 param(
     [string]$BackupPath = "",
-    [switch]$Silent
+    [switch]$Silent,
+    [switch]$DetachOnly
 )
 $ErrorActionPreference = 'Continue'
 
 $Clsid = '{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}'
 $LogDir = Join-Path $env:LOCALAPPDATA 'AllConnect\additional_packs\volume_booster'
 $LogFile = Join-Path $LogDir 'apo_setup.log'
-if (-not $BackupPath) {
-    $BackupPath = Join-Path $LogDir 'fx_backup.json'
-}
 $InstallDir = Join-Path $env:ProgramData 'AllConnect\audio_apo'
 $DllDest = Join-Path $InstallDir 'AllConnectAudioAPO.dll'
+if (-not $BackupPath) {
+    $BackupPath = Join-Path $InstallDir 'oem_audio_original_backup.json'
+}
 
 function Write-Log([string]$msg) {
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg"
     if (-not $Silent) { Write-Host $line }
-    if (Test-Path $LogDir) { Add-Content -Path $LogFile -Value $line }
+    if (Test-Path $LogDir) { Add-Content -Path $LogFile -Value $line -Encoding UTF8 }
 }
 
 Add-Type -TypeDefinition @"
@@ -82,7 +83,7 @@ function Ensure-FxWrite([string]$subKeyPath) {
     } finally { $key.Close() }
 }
 
-Write-Log 'Starting AllConnectAudioAPO clean uninstall...'
+Write-Log 'Starting universal OEM audio restoration...'
 
 $audioWasRunning = $false
 $svc = Get-Service -Name audiosrv -ErrorAction SilentlyContinue
@@ -92,95 +93,127 @@ if ($svc -and $svc.Status -eq 'Running') {
     Start-Sleep -Milliseconds 500
 }
 
-# 1. Restore exact FxProperties backup if present
+# 1. Restore complete immutable OEM snapshot (exact keys & exact registry types)
 if (Test-Path $BackupPath) {
     try {
-        $backup = Get-Content -Raw -Path $BackupPath | ConvertFrom-Json
-        foreach ($entry in @($backup)) {
-            $fxPath = [string]$entry.fx_path
-            if (-not $fxPath -or -not (Test-Path $fxPath)) { continue }
-            $fxRelPath = [string]$entry.fx_rel_path
-            if ($fxRelPath) { Ensure-FxWrite $fxRelPath }
-            $saved = $entry.values
-            foreach ($k in @(
-                '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13',
-                '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14',
-                '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15',
-                '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6',
-                '{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5'
-            )) {
-                $prop = $saved.PSObject.Properties[$k]
-                if ($null -ne $prop) {
-                    $kind = [string]$prop.Value.kind
-                    $val = $prop.Value.value
-                    if ($kind -eq 'MultiString') {
-                        New-ItemProperty -Path $fxPath -Name $k -PropertyType MultiString -Value ([string[]]@($val)) -Force | Out-Null
-                    } elseif ($kind -eq 'DWord') {
-                        New-ItemProperty -Path $fxPath -Name $k -PropertyType DWord -Value ([int]$val) -Force | Out-Null
-                    } else {
-                        New-ItemProperty -Path $fxPath -Name $k -PropertyType String -Value ([string]$val) -Force | Out-Null
+        $snapshot = Get-Content -Raw -Path $BackupPath -Encoding UTF8 | ConvertFrom-Json
+        $audioGlobalKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
+
+        # Restore DisableProtectedAudioDG to exact pre-install state (DELETE if existed == false!)
+        if ($null -ne $snapshot.disable_protected_audio_dg) {
+            if ($snapshot.disable_protected_audio_dg.existed -eq $true) {
+                New-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -PropertyType DWord -Value ([int]$snapshot.disable_protected_audio_dg.value) -Force | Out-Null
+                Write-Log "Restored DisableProtectedAudioDG=$($snapshot.disable_protected_audio_dg.value)."
+            } else {
+                Remove-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -ErrorAction SilentlyContinue
+                Write-Log 'Deleted DisableProtectedAudioDG (did not exist before AllConnectAudioAPO).'
+            }
+        }
+
+        if ($null -ne $snapshot.endpoints) {
+            foreach ($epProp in $snapshot.endpoints.PSObject.Properties) {
+                $entry = $epProp.Value
+                $fxPath = [string]$entry.fx_path
+                $fxRelPath = [string]$entry.fx_rel_path
+                if (-not $fxPath) { continue }
+
+                if ($entry.had_fx -eq $false) {
+                    if (Test-Path $fxPath) {
+                        if ($fxRelPath) { Ensure-FxWrite $fxRelPath }
+                        Remove-Item -Path $fxPath -Recurse -Force -ErrorAction SilentlyContinue
                     }
-                } else {
-                    Remove-ItemProperty -Path $fxPath -Name $k -ErrorAction SilentlyContinue
+                    continue
+                }
+
+                if (-not (Test-Path $fxPath)) { continue }
+                if ($fxRelPath) { Ensure-FxWrite $fxRelPath }
+                $saved = $entry.values
+                $savedNames = @{}
+                foreach ($p in $saved.PSObject.Properties) {
+                    $savedNames[$p.Name] = $true
+                }
+
+                # Delete any newly created keys that did not exist originally
+                $curItem = Get-Item -Path $fxPath
+                foreach ($existingName in @($curItem.GetValueNames())) {
+                    if (-not $savedNames.ContainsKey($existingName)) {
+                        Remove-ItemProperty -Path $fxPath -Name $existingName -ErrorAction SilentlyContinue
+                    }
+                }
+
+                # Restore every original FxProperties key with exact RegistryValueKind
+                foreach ($p in $saved.PSObject.Properties) {
+                    $k = $p.Name
+                    $kind = [string]$p.Value.kind
+                    $val = $p.Value.value
+                    switch ($kind) {
+                        'MultiString' {
+                            $arr = @()
+                            if ($null -ne $val) { $arr = [string[]]@($val) }
+                            New-ItemProperty -Path $fxPath -Name $k -PropertyType MultiString -Value $arr -Force | Out-Null
+                        }
+                        'DWord' {
+                            New-ItemProperty -Path $fxPath -Name $k -PropertyType DWord -Value ([int]$val) -Force | Out-Null
+                        }
+                        'QWord' {
+                            New-ItemProperty -Path $fxPath -Name $k -PropertyType QWord -Value ([long]$val) -Force | Out-Null
+                        }
+                        'Binary' {
+                            $bytes = [Convert]::FromBase64String([string]$val)
+                            New-ItemProperty -Path $fxPath -Name $k -PropertyType Binary -Value $bytes -Force | Out-Null
+                        }
+                        'ExpandString' {
+                            New-ItemProperty -Path $fxPath -Name $k -PropertyType ExpandString -Value ([string]$val) -Force | Out-Null
+                        }
+                        default {
+                            New-ItemProperty -Path $fxPath -Name $k -PropertyType String -Value ([string]$val) -Force | Out-Null
+                        }
+                    }
                 }
             }
         }
-        Write-Log "Restored FxProperties backup from $BackupPath."
+        Write-Log "Restored complete OEM snapshot from $BackupPath."
     } catch {
-        Write-Log "Backup restore note: $($_.Exception.Message)"
+        Write-Log "Snapshot restore note: $($_.Exception.Message)"
     }
     Remove-Item -Path $BackupPath -Force -ErrorAction SilentlyContinue
-} else {
-    $renderRelRoot = 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
-    $renderRoot = "HKLM:\$renderRelRoot"
-    Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue | ForEach-Object {
-        $fxPath = Join-Path $_.PSPath 'FxProperties'
-        if (-not (Test-Path $fxPath)) { return }
-        Ensure-FxWrite "$renderRelRoot\$($_.PSChildName)\FxProperties"
-        $item = Get-Item -Path $fxPath
-        foreach ($k in @(
-            '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13',
-            '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14',
-            '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15'
-        )) {
-            $val = $item.GetValue($k, $null)
-            if ($val -is [string[]]) {
-                $filtered = @($val | Where-Object { $_.ToUpperInvariant() -ne $Clsid.ToUpperInvariant() })
-                if ($filtered.Count -ne $val.Count) {
-                    if ($filtered.Count -gt 0) {
-                        New-ItemProperty -Path $fxPath -Name $k -PropertyType MultiString -Value $filtered -Force | Out-Null
-                    } else {
-                        Remove-ItemProperty -Path $fxPath -Name $k -ErrorAction SilentlyContinue
-                    }
+}
+
+# 2. Safety sweep: unconditionally strip only our CLSID from all render endpoints
+$renderRelRoot = 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+$renderRoot = "HKLM:\$renderRelRoot"
+Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue | ForEach-Object {
+    $fxPath = Join-Path $_.PSPath 'FxProperties'
+    if (-not (Test-Path $fxPath)) { return }
+    Ensure-FxWrite "$renderRelRoot\$($_.PSChildName)\FxProperties"
+    $item = Get-Item -Path $fxPath
+    foreach ($valName in @($item.GetValueNames())) {
+        $val = $item.GetValue($valName, $null)
+        if ($val -is [string[]]) {
+            $filtered = @($val | Where-Object { ([string]$_).ToUpperInvariant() -ne $Clsid.ToUpperInvariant() })
+            if ($filtered.Count -ne $val.Count) {
+                if ($filtered.Count -gt 0) {
+                    New-ItemProperty -Path $fxPath -Name $valName -PropertyType MultiString -Value $filtered -Force | Out-Null
+                } else {
+                    Remove-ItemProperty -Path $fxPath -Name $valName -ErrorAction SilentlyContinue
                 }
             }
+        } elseif ($val -is [string] -and $val.ToUpperInvariant() -eq $Clsid.ToUpperInvariant()) {
+            Remove-ItemProperty -Path $fxPath -Name $valName -ErrorAction SilentlyContinue
         }
     }
 }
 
-# Restore DisableProtectedAudioDG original value
-$dgBackupPath = "$BackupPath.dg"
-if (Test-Path $dgBackupPath) {
-    try {
-        $dg = Get-Content -Raw -Path $dgBackupPath | ConvertFrom-Json
-        $audioGlobalKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
-        if ($dg.had_value -eq $true) {
-            New-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -PropertyType DWord -Value ([int]$dg.value) -Force | Out-Null
-        } else {
-            Remove-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -ErrorAction SilentlyContinue
-        }
-    } catch {}
-    Remove-Item -Path $dgBackupPath -Force -ErrorAction SilentlyContinue
+# 3. Full uninstall only if -DetachOnly is NOT set (preserves DLL & scripts for zero-UAC re-enable)
+if (-not $DetachOnly) {
+    if (Test-Path $DllDest) {
+        Start-Process -FilePath 'regsvr32.exe' -ArgumentList "/u /s `"$DllDest`"" -Wait | Out-Null
+    }
+    Remove-Item -Path "Registry::HKEY_CLASSES_ROOT\CLSID\$Clsid" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "Registry::HKEY_CLASSES_ROOT\AudioEngine\AudioProcessingObjects\$Clsid" -Recurse -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+    Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-# 2. Unregister COM server & remove DLL folder
-if (Test-Path $DllDest) {
-    Start-Process -FilePath 'regsvr32.exe' -ArgumentList "/u /s `"$DllDest`"" -Wait | Out-Null
-}
-Remove-Item -Path "Registry::HKEY_CLASSES_ROOT\CLSID\$Clsid" -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Path "Registry::HKEY_CLASSES_ROOT\AudioEngine\AudioProcessingObjects\$Clsid" -Recurse -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
-Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
 
 if ($audioWasRunning) {
     Restart-Service -Name AudioEndpointBuilder -Force -ErrorAction SilentlyContinue
@@ -189,5 +222,5 @@ if ($audioWasRunning) {
     Start-Sleep -Seconds 2
 }
 
-Write-Log 'AllConnectAudioAPO uninstalled cleanly.'
+Write-Log 'Universal OEM audio restoration complete.'
 exit 0

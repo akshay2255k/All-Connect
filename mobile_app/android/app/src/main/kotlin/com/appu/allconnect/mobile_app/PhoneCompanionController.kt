@@ -23,6 +23,7 @@ import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -88,6 +89,7 @@ object PhoneCompanionController {
         val (networkBars, networkType) = getCellularInfo(context)
         val dndEnabled = isDndEnabled(context)
         val isMuted = isPhoneMuted(context)
+        val hotspotEnabled = isHotspotEnabled(context)
         val (phoneBtMac, phoneBtName) = getPhoneBluetoothInfo(context)
 
         return mapOf(
@@ -96,6 +98,7 @@ object PhoneCompanionController {
             "is_charging" to isCharging,
             "wifi_connected" to wifiConnected,
             "bluetooth_connected" to bluetoothConnected,
+            "hotspot_enabled" to hotspotEnabled,
             "bt_call_audio_ready" to hfpCallAudioReady,
             "bt_pc_in_range" to btPcInRange,
             "call_audio_on_pc" to callAudioOnPc,
@@ -107,6 +110,78 @@ object PhoneCompanionController {
             "is_muted" to isMuted,
             "is_ringing" to isRingingNow
         )
+    }
+
+    fun isHotspotEnabled(context: Context): Boolean {
+        return try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return false
+            val m = (wm as Any).javaClass.getDeclaredMethod("isWifiApEnabled")
+            m.isAccessible = true
+            (m.invoke(wm) as? Boolean) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getHotspotSsid(context: Context): String {
+        return try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return ""
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val m = (wm as Any).javaClass.getDeclaredMethod("getSoftApConfiguration")
+                m.isAccessible = true
+                val cfg = m.invoke(wm) ?: return ""
+                val ssidMethod = cfg.javaClass.getMethod("getSsid")
+                (ssidMethod.invoke(cfg) as? String) ?: ""
+            } else {
+                @Suppress("DEPRECATION")
+                val m = (wm as Any).javaClass.getDeclaredMethod("getWifiApConfiguration")
+                m.isAccessible = true
+                val cfg = m.invoke(wm) as? android.net.wifi.WifiConfiguration
+                cfg?.SSID ?: ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun toggleQuickSetting(context: Context, kind: String): Map<String, Any> {
+        val cleanKind = kind.trim().lowercase()
+        if (cleanKind !in listOf("wifi", "bluetooth", "hotspot")) {
+            return mapOf("ok" to false, "message" to "Unknown setting: $kind")
+        }
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+        if (km?.isKeyguardLocked == true) {
+            return mapOf(
+                "ok" to false,
+                "locked" to true,
+                "message" to "Unlock your phone screen first to toggle $cleanKind"
+            )
+        }
+        if (ScreenControlAccessibilityService.instance != null) {
+            val toggled = ScreenControlAccessibilityService.toggleQuickSettingsTile(cleanKind)
+            if (toggled) {
+                return mapOf("ok" to true, "message" to "Toggled $cleanKind on phone")
+            }
+        }
+        return try {
+            val intent = when (cleanKind) {
+                "wifi" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    Intent(Settings.Panel.ACTION_WIFI)
+                } else {
+                    Intent(Settings.ACTION_WIFI_SETTINGS)
+                }
+                "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                else -> Intent(Settings.ACTION_WIRELESS_SETTINGS)
+            }.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            mapOf("ok" to true, "fallback_settings" to true, "message" to "Opened $cleanKind settings on phone")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "message" to "Could not toggle $cleanKind: ${e.message}")
+        }
     }
 
     private const val BT_PREFS = "all_connect_bt_prefs"
