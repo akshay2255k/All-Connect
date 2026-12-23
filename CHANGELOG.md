@@ -4,6 +4,16 @@ All notable changes to **All Connect** are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.2.6] - 2026-12-23
+
+### Added & Upgraded
+- **Self-Contained Native Windows Audio Engine (`AllConnectAudioAPO.dll` — Zero Third-Party Apps):** Replaced Equalizer APO completely with our own signed 64-bit Windows Audio Processing Object (`AllConnectAudioAPO.dll`, COM aggregation compliant, < 1 ms shared-memory control via `Global\AllConnectAudioBoostMem`) inside the cloud-only `volume_booster` `v2.0.0` pack (`110,313` bytes). Verified live inside Windows 11 `audiodg.exe` (`48 kHz` stereo, `PROCESSED_FRAMES=98400`, clean backup & restore on uninstall).
+- **Ultra-Premium AI Clarity DSP (Laptop 400% & Phone 300%):** Windows APO adds adaptive smart RMS loudness, 80 Hz speaker-protection HPF, 3-band Linkwitz-Riley multiband dynamic compressor, psychoacoustic vocal clarity + dynamic de-harsher, and 2.5 ms look-ahead brickwall soft limiter (`-0.3 dBFS`). Android `VolumeBoosterEngine` upgraded to 10-band Pre-EQ, 4-band adaptive MBC (`+2.5 dB` makeup), 4-band Post-EQ, and `-0.4 dB` brickwall limiter. Setup button hides permanently once active.
+- **Phone Settings `ADDITIONAL` Section:** Moved **Additional Features** out of *Security & Device* into its own dedicated **`ADDITIONAL`** section directly below **Master Power Control**.
+
+### Fixed
+- **Unbreakable Wi-Fi, Mobile Hotspot & Global Cloud Reconnection:** Always probes LAN with fast `750ms` timeout on cellular/hotspot (never skips LAN), verifies hotspot reachability before tearing down LAN sockets on cellular callbacks, auto-recovers stuck Boot Unlock state when port `8765` responds alongside `8769`, eliminates stale-gen/timed-out socket leaks with `expectedGen` and `.then()` cleanup, widens watchdog to `30s` and heartbeat probes to `5000ms` with channel-identity guards, respects `Retry in Xs` rate limits, rejects reserved `trycloudflare.com` hosts (`api`, `www`, `dash`, `status`, `update`, `argotunnel`, or non-hyphenated subdomains) on both PC and phone, adds a `25s` tunnel startup watchdog, runs `_network_sync_loop` every `5s` without overwriting Firebase `global_url` with `""`, separates `http_rate_limiter` from WS `rate_limiter` (`HMAC_SKEW_SECONDS = 180`), and restricts `directPollRunnable` clipboard polling to foreground in `KeepAliveService.kt` with `onLinkPropertiesChanged`.
+
 ## [1.2.5] - 2026-12-22
 
 ### Fixed & Upgraded

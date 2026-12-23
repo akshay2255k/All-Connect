@@ -156,7 +156,7 @@ object VolumeBoosterEngine {
         val ok = attachedOk > 0 || enhancers.isNotEmpty()
         val msg = if (ok) {
             "Boosting $clamped% (+${"%.1f".format(gainDb)} dB)" +
-                if (aiClarity) " • AI Clarity" else ""
+                if (aiClarity) " • AI Clarity Ultra" else ""
         } else {
             "Audio effect unavailable on this device output. Start media playback and retry."
         }
@@ -238,14 +238,14 @@ object VolumeBoosterEngine {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         val config = DynamicsProcessing.Config.Builder(
             DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-            2, // Stereo
-            true,
-            4,
-            true,
-            2,
-            false,
-            0,
-            true
+            2,     // Full stereo
+            true,  // Pre-EQ enabled
+            10,    // 10-Band Pre-EQ
+            true,  // Multi-Band Compressor enabled
+            4,     // 4-Band Adaptive MBC
+            true,  // Post-EQ enabled
+            4,     // 4-Band Post-EQ
+            true   // Brickwall Limiter enabled
         ).build()
         return try {
             DynamicsProcessing(1000, sessionId, config)
@@ -256,65 +256,77 @@ object VolumeBoosterEngine {
 
     private fun applyClarityProfile(dp: DynamicsProcessing, percent: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-        val extraDb = ((percent - 100) / 200.0f * 2.5f).coerceIn(0f, 2.5f)
+        val t = ((percent - 100) / 200.0f).coerceIn(0f, 1f)
+        val extraDb = (t * 2.5f).coerceIn(0f, 2.5f)
         dp.setInputGainAllChannelsTo(extraDb)
 
-        // Stereo speaker-protection EQ: trim sub-bass rattle (~90 Hz), clean mud, lift vocals (2.2 kHz), smooth hiss.
-        val preEq = DynamicsProcessing.Eq(true, true, 4)
-        preEq.getBand(0).apply {
-            isEnabled = true
-            cutoffFrequency = 90f
-            gain = -2.0f
-        }
-        preEq.getBand(1).apply {
-            isEnabled = true
-            cutoffFrequency = 280f
-            gain = -1.0f
-        }
-        preEq.getBand(2).apply {
-            isEnabled = true
-            cutoffFrequency = 2200f
-            gain = 2.0f
-        }
-        preEq.getBand(3).apply {
-            isEnabled = true
-            cutoffFrequency = 9000f
-            gain = -1.2f
+        // Studio-grade 10-band Pre-EQ:
+        // 80 Hz speaker-protection roll-off, 250 Hz anti-mud cut, 1.8-3.0 kHz vocal presence lift, 8-12 kHz hiss control.
+        val preEq = DynamicsProcessing.Eq(true, true, 10)
+        val preBands = arrayOf(
+            80f to -2.8f,
+            140f to -1.0f,
+            250f to (-1.2f - 0.8f * t),
+            500f to -0.4f,
+            1000f to 0.4f,
+            1800f to (1.5f + 1.1f * t),
+            3000f to (1.2f + 0.8f * t),
+            5000f to -0.8f,
+            8000f to (-1.0f - 0.8f * t),
+            12000f to (-1.2f - 0.8f * t)
+        )
+        for (i in preBands.indices) {
+            val (freq, gainDb) = preBands[i]
+            preEq.getBand(i).apply {
+                isEnabled = true
+                cutoffFrequency = freq
+                gain = gainDb
+            }
         }
         dp.setPreEqAllChannelsTo(preEq)
 
-        // Peak-only MBC preserves LoudnessEnhancer jump while taming distortion/crackling.
-        val mbc = DynamicsProcessing.Mbc(true, true, 2)
-        mbc.getBand(0).apply {
-            isEnabled = true
-            cutoffFrequency = 450f
-            attackTime = 4f
-            releaseTime = 90f
-            ratio = 1.8f
-            threshold = -6.0f
-            kneeWidth = 5f
-            noiseGateThreshold = -70f
-            expanderRatio = 1f
-            preGain = 0f
-            postGain = 2.0f
-        }
-        mbc.getBand(1).apply {
-            isEnabled = true
-            cutoffFrequency = 20000f
-            attackTime = 2f
-            releaseTime = 75f
-            ratio = 1.8f
-            threshold = -6.0f
-            kneeWidth = 5f
-            noiseGateThreshold = -70f
-            expanderRatio = 1f
-            preGain = 0f
-            postGain = 2.0f
+        // 4-band Adaptive Multiband Compressor (peak-only control with +2.5 dB makeup so loudness jumps cleanly)
+        val mbc = DynamicsProcessing.Mbc(true, true, 4)
+        val mbcCutoffs = floatArrayOf(220f, 1200f, 4500f, 20000f)
+        val mbcAtk = floatArrayOf(5f, 3f, 2.5f, 2f)
+        val mbcRel = floatArrayOf(110f, 90f, 80f, 65f)
+        for (i in mbcCutoffs.indices) {
+            mbc.getBand(i).apply {
+                isEnabled = true
+                cutoffFrequency = mbcCutoffs[i]
+                attackTime = mbcAtk[i]
+                releaseTime = mbcRel[i]
+                ratio = 1.7f
+                threshold = -7.0f
+                kneeWidth = 5f
+                noiseGateThreshold = -70f
+                expanderRatio = 1f
+                preGain = 0f
+                postGain = 2.5f
+            }
         }
         dp.setMbcAllChannelsTo(mbc)
 
-        // Soft brickwall limiter at -0.5 dB prevents clipping while keeping audio loud and punchy.
-        val limiter = DynamicsProcessing.Limiter(true, true, 0, 2f, 80f, 10f, -0.5f, 0f)
+        // 4-band Post-EQ final polish for crisp vocals & clean highs
+        val postEq = DynamicsProcessing.Eq(true, true, 4)
+        val postBands = arrayOf(
+            120f to -0.8f,
+            1000f to 0.3f,
+            2400f to (0.9f + 0.5f * t),
+            10000f to (-0.6f - 0.4f * t)
+        )
+        for (i in postBands.indices) {
+            val (freq, gainDb) = postBands[i]
+            postEq.getBand(i).apply {
+                isEnabled = true
+                cutoffFrequency = freq
+                gain = gainDb
+            }
+        }
+        dp.setPostEqAllChannelsTo(postEq)
+
+        // Brickwall limiter at -0.4 dB prevents clipping while keeping audio loud and punchy.
+        val limiter = DynamicsProcessing.Limiter(true, true, 0, 1.5f, 75f, 10f, -0.4f, 0f)
         dp.setLimiterAllChannelsTo(limiter)
     }
 

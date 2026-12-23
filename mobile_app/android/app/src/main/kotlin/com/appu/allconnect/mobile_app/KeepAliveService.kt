@@ -17,6 +17,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -413,7 +414,9 @@ class KeepAliveService : Service() {
     private val directPollRunnable = object : Runnable {
         override fun run() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
-            tryReadClipboardDirect(this@KeepAliveService)
+            if (NativeBridge.isActivityForeground) {
+                tryReadClipboardDirect(this@KeepAliveService)
+            }
             mainHandler.postDelayed(this, 1200L)
         }
     }
@@ -621,6 +624,13 @@ class KeepAliveService : Service() {
                 override fun onCapabilitiesChanged(
                     network: Network,
                     caps: NetworkCapabilities
+                ) {
+                    handleConnectivityUpdate()
+                }
+
+                override fun onLinkPropertiesChanged(
+                    network: Network,
+                    linkProperties: LinkProperties
                 ) {
                     handleConnectivityUpdate()
                 }

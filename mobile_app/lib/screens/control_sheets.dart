@@ -432,7 +432,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
   String _labelFor(double pct, bool clarity) {
     if (pct <= 100.0) return 'Standard (100%)';
     final db = _dbFor(pct).toStringAsFixed(1);
-    return 'Active +$db dB${clarity ? " • AI Clarity" : ""}';
+    return 'Active +$db dB${clarity ? " • AI Clarity Ultra" : ""}';
   }
 
   Color _accentFor(double pct) {
@@ -591,7 +591,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                     Icon(Icons.auto_awesome_rounded, size: 15, color: accent),
                     const SizedBox(width: 6),
                     Text(
-                      'AI Clarity Boost',
+                      'AI Clarity Ultra',
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,

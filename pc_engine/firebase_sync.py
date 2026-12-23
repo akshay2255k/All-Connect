@@ -101,13 +101,14 @@ class FirebaseSyncManager:
             "pc_name": pc_name,
             "local_ips": local_ips,
             "port": int(port),
-            "global_url": global_ws_url,
             "boot_unlock_url": "",
             "boot_mode": False,
             "pc_locked": bool(pc_locked),
             "gateway_version": 2,
             "updated_at": now,
         }
+        if global_ws_url:
+            payload["global_url"] = global_ws_url
         return await asyncio.to_thread(
             _send_json_sync,
             f"{self.db_url}/devices/{safe_pc}.json",

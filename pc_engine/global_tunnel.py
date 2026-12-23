@@ -15,6 +15,22 @@ from app_paths import get_engine_dir
 from firebase_sync import normalize_firebase_db_url
 
 _TRY_CF_RE = re.compile(r"https://([a-zA-Z0-9-]+\.trycloudflare\.com)")
+_RESERVED_CF_SUBDOMAINS = {"api", "www", "dash", "status", "update", "argotunnel"}
+
+
+def is_valid_trycloudflare_host(host: str) -> bool:
+    """Reject reserved Cloudflare hosts and quick-tunnel subdomains missing a hyphen."""
+    clean = str(host or "").strip().lower().rstrip(".")
+    if not clean.endswith(".trycloudflare.com"):
+        return False
+    sub = clean[: -len(".trycloudflare.com")]
+    if not sub or "." in sub:
+        return False
+    if sub in _RESERVED_CF_SUBDOMAINS:
+        return False
+    if "-" not in sub:
+        return False
+    return True
 DEFAULT_FIREBASE_DB_URL = (
     "https://all-connect2255-default-rtdb.asia-southeast1.firebasedatabase.app"
 )
@@ -98,6 +114,8 @@ class GlobalTunnelManager:
         self._is_named: bool = False
         self._consecutive_failures: int = 0
         self._force_restart_now: bool = False
+        self._proc_started_at: float = 0.0
+        self._network_change_pending: bool = False
 
     def load_config(self) -> dict:
         default_cfg = {
@@ -207,6 +225,7 @@ class GlobalTunnelManager:
 
     def notify_network_change(self) -> None:
         """Signals watchdog to re-verify tunnel health immediately after network switches."""
+        self._network_change_pending = True
         self._restart_requested.set()
 
     def reconnect_now(self) -> None:
@@ -256,12 +275,15 @@ class GlobalTunnelManager:
             return False
 
     async def _health_watchdog_loop(self) -> None:
-        """Monitors cloudflared process + public /health reachability every 30s."""
+        """Monitors cloudflared startup (25s) + public /health reachability every 15s."""
         while not self._stopping:
             try:
+                triggered_by_network = False
                 try:
-                    await asyncio.wait_for(self._restart_requested.wait(), timeout=30.0)
+                    await asyncio.wait_for(self._restart_requested.wait(), timeout=15.0)
                     self._restart_requested.clear()
+                    triggered_by_network = self._network_change_pending
+                    self._network_change_pending = False
                     await asyncio.sleep(1.5)
                 except TimeoutError:
                     pass
@@ -271,6 +293,20 @@ class GlobalTunnelManager:
                 proc = self._proc
                 if proc is None or proc.poll() is not None:
                     continue
+
+                # 25-second startup watchdog for quick tunnels that never emitted a valid URL
+                if not self._is_named and not self.wss_url:
+                    if (
+                        self._proc_started_at > 0.0
+                        and (time.monotonic() - self._proc_started_at) >= 25.0
+                    ):
+                        print(
+                            "[GLOBAL WATCHDOG] Tunnel startup exceeded 25s without URL — restarting cloudflared..."
+                        )
+                        self._proc_started_at = time.monotonic()
+                        await asyncio.to_thread(self._kill_proc, proc)
+                    continue
+
                 if not self.wss_url:
                     continue
 
@@ -280,8 +316,13 @@ class GlobalTunnelManager:
                     continue
 
                 self._consecutive_failures += 1
-                if self._consecutive_failures >= 2:
-                    print("[GLOBAL WATCHDOG] Tunnel stalled — restarting cloudflared cleanly...")
+                if triggered_by_network or self._consecutive_failures >= 2:
+                    reason = (
+                        "Network changed & health probe failed"
+                        if triggered_by_network
+                        else "Tunnel stalled"
+                    )
+                    print(f"[GLOBAL WATCHDOG] {reason} — restarting cloudflared cleanly...")
                     self._consecutive_failures = 0
                     await asyncio.to_thread(self._kill_proc, proc)
             except asyncio.CancelledError:
@@ -309,6 +350,7 @@ class GlobalTunnelManager:
                 self.wss_url = ""
             self._consecutive_failures = 0
             try:
+                self._proc_started_at = time.monotonic()
                 self._proc = subprocess.Popen(cmd, **kwargs)
             except Exception as exc:
                 print(f"[GLOBAL] Failed to launch cloudflared: {exc}")
@@ -327,10 +369,10 @@ class GlobalTunnelManager:
                             break
                         if not is_named and not announced_this_run:
                             match = _TRY_CF_RE.search(line)
-                            if match:
+                            if match and is_valid_trycloudflare_host(match.group(1)):
                                 announced_this_run = True
                                 attempt = 0
-                                self.wss_url = f"wss://{match.group(1)}"
+                                self.wss_url = f"wss://{match.group(1).lower()}"
                                 self._url_ready.set()
                                 print(f"[GLOBAL READY] {self.wss_url}")
                                 if self._on_url_ready is not None:

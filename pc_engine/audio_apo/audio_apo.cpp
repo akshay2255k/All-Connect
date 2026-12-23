@@ -1,0 +1,958 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define _USE_MATH_DEFINES
+
+#include <windows.h>
+#include <objbase.h>
+#include <initguid.h>
+#include <sddl.h>
+#include <mmreg.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <audioenginebaseapo.h>
+#include <audiomediatype.h>
+#include <math.h>
+#include <string.h>
+#include <wchar.h>
+#include <vector>
+#include <algorithm>
+
+#include "shared_audio_boost.h"
+
+// {8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}
+DEFINE_GUID(CLSID_AllConnectAudioAPO,
+    0x8f3e6c1d, 0x4b2a, 0x4d7e, 0x9a, 0x15, 0x7c, 0x8b, 0x9e, 0x0f, 0x1a, 0x2b);
+
+static HINSTANCE g_hInstance = nullptr;
+static volatile LONG g_cDllRefs = 0;
+
+// ============================================================================
+// Shared Memory Helper (accessible by audiodg.exe LOCAL SERVICE + User)
+// ============================================================================
+class SharedBoostControl {
+public:
+    SharedBoostControl() : m_hMap(nullptr), m_pView(nullptr) {}
+    ~SharedBoostControl() { Close(); }
+
+    bool EnsureOpen() {
+        if (m_pView != nullptr) return true;
+
+        // First try opening existing mapping with minimal read+write access (FILE_MAP_ALL_ACCESS fails from restricted audiodg token).
+        m_hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, AC_AUDIO_SHM_NAME);
+        if (!m_hMap) {
+            PSECURITY_DESCRIPTOR pSD = nullptr;
+            SECURITY_ATTRIBUTES sa;
+            sa.nLength = sizeof(sa);
+            sa.bInheritHandle = FALSE;
+            sa.lpSecurityDescriptor = nullptr;
+            const wchar_t* sddl = L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;NS)(A;;GA;;;BA)(A;;GA;;;AU)(A;;GA;;;AC)S:(ML;;NW;;;LW)";
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl, SDDL_REVISION_1, &pSD, nullptr)) {
+                sa.lpSecurityDescriptor = pSD;
+            }
+            m_hMap = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                pSD ? &sa : nullptr,
+                PAGE_READWRITE,
+                0,
+                sizeof(AllConnectAudioBoostShm),
+                AC_AUDIO_SHM_NAME);
+            if (pSD) LocalFree(pSD);
+        }
+        if (!m_hMap) {
+            // Fallback read-only open if ACL restricts write.
+            m_hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, AC_AUDIO_SHM_NAME);
+        }
+        if (!m_hMap) return false;
+
+        bool createdFresh = (GetLastError() != ERROR_ALREADY_EXISTS);
+        m_pView = static_cast<AllConnectAudioBoostShm*>(
+            MapViewOfFile(m_hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(AllConnectAudioBoostShm)));
+        if (!m_pView) {
+            m_pView = static_cast<AllConnectAudioBoostShm*>(
+                MapViewOfFile(m_hMap, FILE_MAP_READ, 0, 0, sizeof(AllConnectAudioBoostShm)));
+        }
+        if (!m_pView) {
+            CloseHandle(m_hMap);
+            m_hMap = nullptr;
+            return false;
+        }
+        if (createdFresh || m_pView->magic != AC_AUDIO_SHM_MAGIC) {
+            m_pView->magic = AC_AUDIO_SHM_MAGIC;
+            m_pView->version = AC_AUDIO_SHM_VERSION;
+            m_pView->seq = 1;
+            m_pView->enabled = 0;
+            m_pView->boost_percent = 100;
+            m_pView->ai_clarity = 1;
+            m_pView->sample_rate = 0;
+            m_pView->channels = 0;
+            m_pView->processed_frames = 0;
+            m_pView->active_instances = 0;
+            m_pView->reserved = 0;
+        }
+        return true;
+    }
+
+    AllConnectAudioBoostShm* View() const { return m_pView; }
+
+    void Close() {
+        if (m_pView) {
+            UnmapViewOfFile(m_pView);
+            m_pView = nullptr;
+        }
+        if (m_hMap) {
+            CloseHandle(m_hMap);
+            m_hMap = nullptr;
+        }
+    }
+
+private:
+    HANDLE m_hMap;
+    AllConnectAudioBoostShm* m_pView;
+};
+
+// ============================================================================
+// DSP Primitives: Biquad, Linkwitz-Riley 4th-order Crossover, Look-Ahead Limiter
+// ============================================================================
+struct Biquad {
+    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
+    float a1 = 0.0f, a2 = 0.0f;
+    float z1 = 0.0f, z2 = 0.0f;
+
+    void Reset() { z1 = 0.0f; z2 = 0.0f; }
+
+    inline float Process(float x) {
+        float y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        // Prevent denormals inside audiodg.exe RT thread
+        if (fabsf(z1) < 1.0e-20f) z1 = 0.0f;
+        if (fabsf(z2) < 1.0e-20f) z2 = 0.0f;
+        return y;
+    }
+
+    void SetHighPass(float fs, float fc, float q = 0.70710678f) {
+        if (fs <= 0.0f) return;
+        fc = std::max(10.0f, std::min(fc, fs * 0.45f));
+        float w0 = 2.0f * static_cast<float>(M_PI) * fc / fs;
+        float cosw = cosf(w0);
+        float sinw = sinf(w0);
+        float alpha = sinw / (2.0f * q);
+        float invA0 = 1.0f / (1.0f + alpha);
+        b0 = ((1.0f + cosw) * 0.5f) * invA0;
+        b1 = (-(1.0f + cosw)) * invA0;
+        b2 = ((1.0f + cosw) * 0.5f) * invA0;
+        a1 = (-2.0f * cosw) * invA0;
+        a2 = (1.0f - alpha) * invA0;
+    }
+
+    void SetLowPass(float fs, float fc, float q = 0.70710678f) {
+        if (fs <= 0.0f) return;
+        fc = std::max(10.0f, std::min(fc, fs * 0.45f));
+        float w0 = 2.0f * static_cast<float>(M_PI) * fc / fs;
+        float cosw = cosf(w0);
+        float sinw = sinf(w0);
+        float alpha = sinw / (2.0f * q);
+        float invA0 = 1.0f / (1.0f + alpha);
+        b0 = ((1.0f - cosw) * 0.5f) * invA0;
+        b1 = (1.0f - cosw) * invA0;
+        b2 = ((1.0f - cosw) * 0.5f) * invA0;
+        a1 = (-2.0f * cosw) * invA0;
+        a2 = (1.0f - alpha) * invA0;
+    }
+
+    void SetPeakingEQ(float fs, float fc, float gainDb, float q) {
+        if (fs <= 0.0f) return;
+        fc = std::max(10.0f, std::min(fc, fs * 0.45f));
+        float A = powf(10.0f, gainDb / 40.0f);
+        float w0 = 2.0f * static_cast<float>(M_PI) * fc / fs;
+        float cosw = cosf(w0);
+        float sinw = sinf(w0);
+        float alpha = sinw / (2.0f * q);
+        float invA0 = 1.0f / (1.0f + alpha / A);
+        b0 = (1.0f + alpha * A) * invA0;
+        b1 = (-2.0f * cosw) * invA0;
+        b2 = (1.0f - alpha * A) * invA0;
+        a1 = (-2.0f * cosw) * invA0;
+        a2 = (1.0f - alpha / A) * invA0;
+    }
+};
+
+struct LR4Split {
+    Biquad lp1, lp2;
+    Biquad hp1, hp2;
+
+    void Configure(float fs, float fc) {
+        lp1.SetLowPass(fs, fc, 0.70710678f);
+        lp2.SetLowPass(fs, fc, 0.70710678f);
+        hp1.SetHighPass(fs, fc, 0.70710678f);
+        hp2.SetHighPass(fs, fc, 0.70710678f);
+    }
+    void Reset() {
+        lp1.Reset(); lp2.Reset();
+        hp1.Reset(); hp2.Reset();
+    }
+    inline void Split(float x, float& lowOut, float& highOut) {
+        lowOut = lp2.Process(lp1.Process(x));
+        highOut = hp2.Process(hp1.Process(x));
+    }
+};
+
+struct BandCompState {
+    float env = 0.0f;
+    void Reset() { env = 0.0f; }
+
+    inline float Apply(float x, float thresh, float ratio, float attackCoeff, float releaseCoeff, float makeup) {
+        float ax = fabsf(x);
+        if (ax > env) env = attackCoeff * env + (1.0f - attackCoeff) * ax;
+        else          env = releaseCoeff * env + (1.0f - releaseCoeff) * ax;
+        float gain = 1.0f;
+        if (env > thresh && env > 1.0e-7f) {
+            float overDb = 20.0f * log10f(env / thresh);
+            float redDb = overDb * (1.0f - 1.0f / ratio);
+            gain = powf(10.0f, -redDb / 20.0f);
+        }
+        return x * gain * makeup;
+    }
+};
+
+class UltraClarityDsp {
+public:
+    static constexpr uint32_t MAX_CHANNELS = 8;
+    static constexpr float CEILING = 0.96605088f; // -0.3 dBFS
+
+    void Configure(float sampleRate, uint32_t channels) {
+        m_fs = std::max(8000.0f, std::min(sampleRate, 192000.0f));
+        m_channels = std::max(1u, std::min(channels, MAX_CHANNELS));
+
+        // 2.5 ms look-ahead delay buffer for brickwall limiter
+        m_lookaheadFrames = std::max(1u, std::min(512u, static_cast<uint32_t>(m_fs * 0.0025f)));
+        m_delayBuf.assign(m_lookaheadFrames * m_channels, 0.0f);
+        m_delayIdx = 0;
+
+        // Envelope time constants
+        m_rmsAttack = expf(-1.0f / (m_fs * 0.015f));  // 15 ms fast follow
+        m_rmsRelease = expf(-1.0f / (m_fs * 0.250f)); // 250 ms smooth release
+        m_limAttack = expf(-1.0f / (m_fs * 0.0005f)); // 0.5 ms
+        m_limRelease = expf(-1.0f / (m_fs * 0.055f)); // 55 ms
+        m_smoothCoeff = expf(-1.0f / (m_fs * 0.012f)); // 12 ms gain smoothing (click-free)
+
+        // 3-band compressor envelopes
+        m_lowAtk  = expf(-1.0f / (m_fs * 0.008f));
+        m_lowRel  = expf(-1.0f / (m_fs * 0.120f));
+        m_midAtk  = expf(-1.0f / (m_fs * 0.004f));
+        m_midRel  = expf(-1.0f / (m_fs * 0.090f));
+        m_highAtk = expf(-1.0f / (m_fs * 0.002f));
+        m_highRel = expf(-1.0f / (m_fs * 0.065f));
+
+        for (uint32_t c = 0; c < MAX_CHANNELS; ++c) {
+            m_hpf[c].SetHighPass(m_fs, 80.0f, 0.70710678f);
+            m_xoverLow[c].Configure(m_fs, 250.0f);
+            m_xoverHigh[c].Configure(m_fs, 3500.0f);
+            m_eqMud[c].SetPeakingEQ(m_fs, 260.0f, -1.4f, 1.1f);
+            m_eqClarity[c].SetPeakingEQ(m_fs, 2000.0f, 2.4f, 1.05f);
+            m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 3800.0f, -1.8f, 1.9f);
+            m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 7800.0f, -1.6f, 1.6f);
+        }
+        m_lastEqBoost = 100;
+        Reset();
+    }
+
+    void Reset() {
+        for (uint32_t c = 0; c < MAX_CHANNELS; ++c) {
+            m_hpf[c].Reset();
+            m_xoverLow[c].Reset();
+            m_xoverHigh[c].Reset();
+            m_eqMud[c].Reset();
+            m_eqClarity[c].Reset();
+            m_eqDeHarsh1[c].Reset();
+            m_eqDeHarsh2[c].Reset();
+            m_compLow[c].Reset();
+            m_compMid[c].Reset();
+            m_compHigh[c].Reset();
+        }
+        std::fill(m_delayBuf.begin(), m_delayBuf.end(), 0.0f);
+        m_delayIdx = 0;
+        m_rmsSq = 0.0f;
+        m_currentGain = 1.0f;
+        m_limiterGain = 1.0f;
+    }
+
+    void ProcessInPlace(float* buf, uint32_t frames, uint32_t boostPercent, bool aiClarity) {
+        if (!buf || frames == 0 || m_channels == 0) return;
+
+        if (boostPercent <= 100) {
+            return; // Bit-transparent pass-through
+        }
+        boostPercent = std::min(400u, boostPercent);
+
+        // Update dynamic de-harsher scaling smoothly when boost moves > 180%
+        if (aiClarity && boostPercent != m_lastEqBoost) {
+            m_lastEqBoost = boostPercent;
+            float t = std::max(0.0f, std::min(1.0f, (static_cast<float>(boostPercent) - 100.0f) / 300.0f));
+            float harshT = std::max(0.0f, std::min(1.0f, (static_cast<float>(boostPercent) - 180.0f) / 220.0f));
+            float clarityDb = 1.2f + 1.8f * t;       // +1.2..+3.0 dB at 2.0 kHz
+            float mudDb = -0.8f - 1.2f * t;          // -0.8..-2.0 dB at 260 Hz
+            float deHarsh3k8 = -0.6f - 2.2f * harshT; // -0.6..-2.8 dB at 3.8 kHz
+            float deHarsh7k8 = -0.5f - 2.0f * harshT; // -0.5..-2.5 dB at 7.8 kHz
+            for (uint32_t c = 0; c < m_channels; ++c) {
+                m_eqMud[c].SetPeakingEQ(m_fs, 260.0f, mudDb, 1.1f);
+                m_eqClarity[c].SetPeakingEQ(m_fs, 2000.0f, clarityDb, 1.05f);
+                m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 3800.0f, deHarsh3k8, 1.9f);
+                m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 7800.0f, deHarsh7k8, 1.6f);
+            }
+        }
+
+        const float linearTarget = static_cast<float>(boostPercent) / 100.0f; // 1.0..4.0 (+12.04 dB)
+        const uint32_t ch = m_channels;
+        const uint32_t delayLen = m_lookaheadFrames;
+
+        for (uint32_t i = 0; i < frames; ++i) {
+            float* frame = buf + static_cast<size_t>(i) * ch;
+
+            // 1. Track RMS across channels for adaptive smart loudness
+            float sumSq = 0.0f;
+            for (uint32_t c = 0; c < ch; ++c) {
+                sumSq += frame[c] * frame[c];
+            }
+            float meanSq = sumSq / static_cast<float>(ch);
+            if (meanSq > m_rmsSq) m_rmsSq = m_rmsAttack * m_rmsSq + (1.0f - m_rmsAttack) * meanSq;
+            else                  m_rmsSq = m_rmsRelease * m_rmsSq + (1.0f - m_rmsRelease) * meanSq;
+            float rms = sqrtf(std::max(0.0f, m_rmsSq));
+
+            float targetGain = linearTarget;
+            if (aiClarity) {
+                // Boost quiet dialogue/videos up to full linearTarget, gently moderate already-hot tracks
+                if (rms > 0.35f) {
+                    float hotRatio = std::min(1.0f, (rms - 0.35f) / 0.55f);
+                    float moderated = 1.0f + (linearTarget - 1.0f) * (1.0f - 0.35f * hotRatio);
+                    targetGain = std::max(1.0f, moderated);
+                }
+            }
+            m_currentGain = m_smoothCoeff * m_currentGain + (1.0f - m_smoothCoeff) * targetGain;
+
+            // 2-4. Per-channel HPF + 3-band Linkwitz-Riley + Clarity/De-Harsher + Gain
+            float peakNow = 0.0f;
+            float processed[MAX_CHANNELS];
+            for (uint32_t c = 0; c < ch; ++c) {
+                float x = frame[c];
+                if (aiClarity) {
+                    // Speaker protection HPF (80 Hz Butterworth)
+                    x = m_hpf[c].Process(x);
+
+                    // Pre-level boost
+                    x *= m_currentGain;
+
+                    // 3-band LR4 split: Low <250Hz, Mid 250-3500Hz, High >3500Hz
+                    float low = 0.0f, midHigh = 0.0f;
+                    float mid = 0.0f, high = 0.0f;
+                    m_xoverLow[c].Split(x, low, midHigh);
+                    m_xoverHigh[c].Split(midHigh, mid, high);
+
+                    // Independent multiband dynamic control (preserves speech over bass)
+                    low  = m_compLow[c].Apply(low,  0.52f, 2.4f, m_lowAtk,  m_lowRel,  1.04f);
+                    mid  = m_compMid[c].Apply(mid,  0.60f, 1.8f, m_midAtk,  m_midRel,  1.10f);
+                    high = m_compHigh[c].Apply(high, 0.55f, 2.1f, m_highAtk, m_highRel, 1.02f);
+
+                    x = low + mid + high;
+
+                    // Psychoacoustic Vocal Clarity & Dynamic De-Harsher
+                    x = m_eqMud[c].Process(x);
+                    x = m_eqClarity[c].Process(x);
+                    x = m_eqDeHarsh1[c].Process(x);
+                    x = m_eqDeHarsh2[c].Process(x);
+                } else {
+                    x *= m_currentGain;
+                }
+
+                // Store into look-ahead buffer and track peak for brickwall limiter
+                float ax = fabsf(x);
+                if (ax > peakNow) peakNow = ax;
+                processed[c] = x;
+            }
+
+            // 5. True Look-Ahead Brickwall Soft Limiter (-0.3 dBFS ceiling)
+            float neededLim = (peakNow > CEILING && peakNow > 1.0e-7f) ? (CEILING / peakNow) : 1.0f;
+            if (neededLim < m_limiterGain) {
+                m_limiterGain = m_limAttack * m_limiterGain + (1.0f - m_limAttack) * neededLim;
+            } else {
+                m_limiterGain = m_limRelease * m_limiterGain + (1.0f - m_limRelease) * neededLim;
+            }
+
+            float* delaySlot = m_delayBuf.data() + static_cast<size_t>(m_delayIdx) * ch;
+            for (uint32_t c = 0; c < ch; ++c) {
+                float delayed = delaySlot[c];
+                delaySlot[c] = processed[c];
+
+                float y = delayed * m_limiterGain;
+                // Smooth tanh soft-knee saturation for absolute zero digital clipping
+                if (y > 0.85f || y < -0.85f) {
+                    y = CEILING * tanhf(y / CEILING);
+                }
+                if (y > CEILING) y = CEILING;
+                else if (y < -CEILING) y = -CEILING;
+                frame[c] = y;
+            }
+            m_delayIdx = (m_delayIdx + 1) % delayLen;
+        }
+    }
+
+private:
+    float m_fs = 48000.0f;
+    uint32_t m_channels = 2;
+    uint32_t m_lookaheadFrames = 120;
+    uint32_t m_delayIdx = 0;
+    uint32_t m_lastEqBoost = 100;
+
+    float m_rmsAttack = 0.99f;
+    float m_rmsRelease = 0.999f;
+    float m_limAttack = 0.95f;
+    float m_limRelease = 0.999f;
+    float m_smoothCoeff = 0.99f;
+    float m_lowAtk = 0.99f, m_lowRel = 0.999f;
+    float m_midAtk = 0.99f, m_midRel = 0.999f;
+    float m_highAtk = 0.99f, m_highRel = 0.999f;
+
+    float m_rmsSq = 0.0f;
+    float m_currentGain = 1.0f;
+    float m_limiterGain = 1.0f;
+
+    Biquad m_hpf[MAX_CHANNELS];
+    LR4Split m_xoverLow[MAX_CHANNELS];
+    LR4Split m_xoverHigh[MAX_CHANNELS];
+    Biquad m_eqMud[MAX_CHANNELS];
+    Biquad m_eqClarity[MAX_CHANNELS];
+    Biquad m_eqDeHarsh1[MAX_CHANNELS];
+    Biquad m_eqDeHarsh2[MAX_CHANNELS];
+    BandCompState m_compLow[MAX_CHANNELS];
+    BandCompState m_compMid[MAX_CHANNELS];
+    BandCompState m_compHigh[MAX_CHANNELS];
+    std::vector<float> m_delayBuf;
+};
+
+// ============================================================================
+// Helper: validate IEEE float32 uncompressed audio media type
+// ============================================================================
+static bool ExtractFloatFormat(
+    IAudioMediaType* pMediaType,
+    float& outSampleRate,
+    uint32_t& outChannels,
+    uint32_t& outBitsPerSample) {
+    if (!pMediaType) return false;
+    UNCOMPRESSEDAUDIOFORMAT fmt = {};
+    if (SUCCEEDED(pMediaType->GetUncompressedAudioFormat(&fmt))) {
+        bool isFloat = IsEqualGUID(fmt.guidFormatType, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
+        if (isFloat && fmt.dwBytesPerSampleContainer == 4 &&
+            fmt.dwSamplesPerFrame >= 1 && fmt.dwSamplesPerFrame <= UltraClarityDsp::MAX_CHANNELS &&
+            fmt.fFramesPerSecond >= 8000.0f && fmt.fFramesPerSecond <= 192000.0f) {
+            outSampleRate = fmt.fFramesPerSecond;
+            outChannels = fmt.dwSamplesPerFrame;
+            outBitsPerSample = 32;
+            return true;
+        }
+    }
+    const WAVEFORMATEX* pWfx = pMediaType->GetAudioFormat();
+    if (!pWfx) return false;
+    bool isFloat = false;
+    if (pWfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
+        isFloat = true;
+    } else if (pWfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && pWfx->cbSize >= 22) {
+        const WAVEFORMATEXTENSIBLE* pExt = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(pWfx);
+        isFloat = IsEqualGUID(pExt->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
+    }
+    if (isFloat && pWfx->wBitsPerSample == 32 &&
+        pWfx->nChannels >= 1 && pWfx->nChannels <= UltraClarityDsp::MAX_CHANNELS &&
+        pWfx->nSamplesPerSec >= 8000 && pWfx->nSamplesPerSec <= 192000) {
+        outSampleRate = static_cast<float>(pWfx->nSamplesPerSec);
+        outChannels = pWfx->nChannels;
+        outBitsPerSample = pWfx->wBitsPerSample;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// COM APO Class
+// ============================================================================
+class CAllConnectAudioAPO :
+    public IAudioProcessingObject,
+    public IAudioProcessingObjectRT,
+    public IAudioProcessingObjectConfiguration,
+    public IAudioSystemEffects2 {
+public:
+    // Non-delegating IUnknown required for Windows 11 audiodg.exe COM aggregation
+    struct NonDelegatingUnknown : public IUnknown {
+        CAllConnectAudioAPO* parent;
+        explicit NonDelegatingUnknown(CAllConnectAudioAPO* p) : parent(p) {}
+        STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+            return parent->NonDelegatingQueryInterface(riid, ppv);
+        }
+        STDMETHODIMP_(ULONG) AddRef() override {
+            return parent->NonDelegatingAddRef();
+        }
+        STDMETHODIMP_(ULONG) Release() override {
+            return parent->NonDelegatingRelease();
+        }
+    };
+
+    explicit CAllConnectAudioAPO(IUnknown* pOuter)
+        : m_cRef(1),
+          m_pOuter(pOuter ? pOuter : &m_innerUnknown),
+          m_innerUnknown(this),
+          m_bLocked(false),
+          m_fSampleRate(48000.0f),
+          m_uChannels(2),
+          m_bInstanceCounted(false) {
+        InterlockedIncrement(&g_cDllRefs);
+        if (m_shm.EnsureOpen() && m_shm.View()) {
+            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x01); // bit0: ctor
+        }
+    }
+
+    virtual ~CAllConnectAudioAPO() {
+        UnlockForProcess();
+        m_shm.Close();
+        InterlockedDecrement(&g_cDllRefs);
+    }
+
+    // Delegating IUnknown (forwards to outer aggregator when aggregated by audiodg.exe)
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        return m_pOuter->QueryInterface(riid, ppv);
+    }
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return m_pOuter->AddRef();
+    }
+    STDMETHODIMP_(ULONG) Release() override {
+        return m_pOuter->Release();
+    }
+
+    // Non-delegating IUnknown implementation
+    STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown)) {
+            *ppv = static_cast<IUnknown*>(&m_innerUnknown);
+            NonDelegatingAddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(riid, __uuidof(IAudioProcessingObject))) {
+            *ppv = static_cast<IAudioProcessingObject*>(this);
+        } else if (IsEqualIID(riid, __uuidof(IAudioProcessingObjectRT))) {
+            *ppv = static_cast<IAudioProcessingObjectRT*>(this);
+        } else if (IsEqualIID(riid, __uuidof(IAudioProcessingObjectConfiguration))) {
+            *ppv = static_cast<IAudioProcessingObjectConfiguration*>(this);
+        } else if (IsEqualIID(riid, __uuidof(IAudioSystemEffects))) {
+            *ppv = static_cast<IAudioSystemEffects*>(this);
+        } else if (IsEqualIID(riid, __uuidof(IAudioSystemEffects2))) {
+            *ppv = static_cast<IAudioSystemEffects2*>(this);
+        } else {
+            return E_NOINTERFACE;
+        }
+        // Standard COM aggregation rule: delegating interfaces AddRef the outer unknown
+        // because Release() on those pointers delegates to m_pOuter->Release().
+        m_pOuter->AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP_(ULONG) NonDelegatingAddRef() {
+        return static_cast<ULONG>(InterlockedIncrement(&m_cRef));
+    }
+
+    STDMETHODIMP_(ULONG) NonDelegatingRelease() {
+        LONG c = InterlockedDecrement(&m_cRef);
+        if (c == 0) delete this;
+        return static_cast<ULONG>(c);
+    }
+
+    // IAudioProcessingObject
+    STDMETHODIMP Reset() override {
+        m_dsp.Reset();
+        return S_OK;
+    }
+
+    STDMETHODIMP GetLatency(HNSTIME* pTime) override {
+        if (!pTime) return E_POINTER;
+        *pTime = 25000; // 2.5 ms look-ahead in 100ns units
+        return S_OK;
+    }
+
+    STDMETHODIMP GetRegistrationProperties(APO_REG_PROPERTIES** ppRegProps) override {
+        if (!ppRegProps) return E_POINTER;
+        *ppRegProps = nullptr;
+        APO_REG_PROPERTIES* pProps = static_cast<APO_REG_PROPERTIES*>(
+            CoTaskMemAlloc(sizeof(APO_REG_PROPERTIES)));
+        if (!pProps) return E_OUTOFMEMORY;
+        ZeroMemory(pProps, sizeof(APO_REG_PROPERTIES));
+        pProps->clsid = CLSID_AllConnectAudioAPO;
+        pProps->Flags = static_cast<APO_FLAG>(
+            APO_FLAG_INPLACE |
+            APO_FLAG_SAMPLESPERFRAME_MUST_MATCH |
+            APO_FLAG_FRAMESPERSECOND_MUST_MATCH |
+            APO_FLAG_BITSPERSAMPLE_MUST_MATCH);
+        wcscpy_s(pProps->szFriendlyName, L"All Connect AI Clarity Audio Engine");
+        wcscpy_s(pProps->szCopyrightInfo, L"Copyright (c) Across / All Connect");
+        pProps->u32MajorVersion = 2;
+        pProps->u32MinorVersion = 0;
+        pProps->u32MinInputConnections = 1;
+        pProps->u32MaxInputConnections = 1;
+        pProps->u32MinOutputConnections = 1;
+        pProps->u32MaxOutputConnections = 1;
+        pProps->u32MaxInstances = 0xFFFFFFFFu;
+        pProps->u32NumAPOInterfaces = 1;
+        pProps->iidAPOInterfaceList[0] = __uuidof(IAudioProcessingObject);
+        *ppRegProps = pProps;
+        return S_OK;
+    }
+
+    STDMETHODIMP Initialize(UINT32 cbDataSize, BYTE* pbyData) override {
+        (void)cbDataSize;
+        (void)pbyData;
+        if (m_shm.EnsureOpen() && m_shm.View()) {
+            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x02); // bit1: Initialize
+        }
+        return S_OK;
+    }
+
+    STDMETHODIMP IsInputFormatSupported(
+        IAudioMediaType* pOppositeFormat,
+        IAudioMediaType* pRequestedInputFormat,
+        IAudioMediaType** ppSupportedInputFormat) override {
+        return CheckFormat(pOppositeFormat, pRequestedInputFormat, ppSupportedInputFormat);
+    }
+
+    STDMETHODIMP IsOutputFormatSupported(
+        IAudioMediaType* pOppositeFormat,
+        IAudioMediaType* pRequestedOutputFormat,
+        IAudioMediaType** ppSupportedOutputFormat) override {
+        return CheckFormat(pOppositeFormat, pRequestedOutputFormat, ppSupportedOutputFormat);
+    }
+
+    STDMETHODIMP GetInputChannelCount(UINT32* pu32ChannelCount) override {
+        if (!pu32ChannelCount) return E_POINTER;
+        *pu32ChannelCount = m_uChannels;
+        return S_OK;
+    }
+
+    // IAudioProcessingObjectConfiguration
+    STDMETHODIMP LockForProcess(
+        UINT32 u32NumInputConnections,
+        APO_CONNECTION_DESCRIPTOR** ppInputConnections,
+        UINT32 u32NumOutputConnections,
+        APO_CONNECTION_DESCRIPTOR** ppOutputConnections) override {
+        if (m_bLocked) return APOERR_ALREADY_INITIALIZED;
+        if (u32NumInputConnections != 1 || u32NumOutputConnections != 1 ||
+            !ppInputConnections || !ppOutputConnections ||
+            !ppInputConnections[0] || !ppOutputConnections[0]) {
+            return E_INVALIDARG;
+        }
+        float fs = 48000.0f;
+        uint32_t ch = 2, bits = 32;
+        if (!ExtractFloatFormat(ppInputConnections[0]->pFormat, fs, ch, bits)) {
+            if (m_shm.EnsureOpen() && m_shm.View()) {
+                InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x100); // format rejected
+            }
+            return APOERR_FORMAT_NOT_SUPPORTED;
+        }
+        m_fSampleRate = fs;
+        m_uChannels = ch;
+        m_dsp.Configure(m_fSampleRate, m_uChannels);
+        m_bLocked = true;
+
+        if (m_shm.EnsureOpen()) {
+            AllConnectAudioBoostShm* v = m_shm.View();
+            if (v) {
+                InterlockedOr(reinterpret_cast<volatile LONG*>(&v->reserved), 0x08); // bit3: LockForProcess ok
+                v->sample_rate = static_cast<uint32_t>(m_fSampleRate);
+                v->channels = m_uChannels;
+                if (!m_bInstanceCounted) {
+                    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&v->active_instances));
+                    m_bInstanceCounted = true;
+                }
+            }
+        }
+        return S_OK;
+    }
+
+    STDMETHODIMP UnlockForProcess() override {
+        if (m_bLocked) {
+            m_bLocked = false;
+            if (m_bInstanceCounted && m_shm.View()) {
+                InterlockedDecrement(reinterpret_cast<volatile LONG*>(&m_shm.View()->active_instances));
+                m_bInstanceCounted = false;
+            }
+        }
+        return S_OK;
+    }
+
+    // IAudioProcessingObjectRT
+    STDMETHODIMP_(void) APOProcess(
+        UINT32 u32NumInputConnections,
+        APO_CONNECTION_PROPERTY** ppInputConnections,
+        UINT32 u32NumOutputConnections,
+        APO_CONNECTION_PROPERTY** ppOutputConnections) override {
+        if (u32NumInputConnections < 1 || u32NumOutputConnections < 1 ||
+            !ppInputConnections || !ppOutputConnections ||
+            !ppInputConnections[0] || !ppOutputConnections[0]) {
+            return;
+        }
+        APO_CONNECTION_PROPERTY* pIn = ppInputConnections[0];
+        APO_CONNECTION_PROPERTY* pOut = ppOutputConnections[0];
+        const UINT32 frames = pIn->u32ValidFrameCount;
+        pOut->u32ValidFrameCount = frames;
+
+        AllConnectAudioBoostShm* v = m_shm.View();
+        if (!v) {
+            if (m_shm.EnsureOpen()) {
+                v = m_shm.View();
+            }
+        }
+        if (v) {
+            InterlockedOr(reinterpret_cast<volatile LONG*>(&v->reserved), 0x10); // bit4: APOProcess called
+            if (frames > 0) {
+                InterlockedAdd64(reinterpret_cast<volatile LONGLONG*>(&v->processed_frames), static_cast<LONGLONG>(frames));
+            }
+        }
+
+        if (pIn->u32BufferFlags == BUFFER_SILENT || frames == 0) {
+            if (pOut->pBuffer && pOut->pBuffer != pIn->pBuffer && frames > 0) {
+                memset(reinterpret_cast<void*>(pOut->pBuffer), 0, static_cast<size_t>(frames) * m_uChannels * sizeof(float));
+            }
+            pOut->u32BufferFlags = BUFFER_SILENT;
+            return;
+        }
+
+        float* inBuf = reinterpret_cast<float*>(pIn->pBuffer);
+        float* outBuf = reinterpret_cast<float*>(pOut->pBuffer);
+        if (!inBuf || !outBuf) {
+            pOut->u32BufferFlags = BUFFER_SILENT;
+            return;
+        }
+        if (outBuf != inBuf) {
+            memcpy(outBuf, inBuf, static_cast<size_t>(frames) * m_uChannels * sizeof(float));
+        }
+        pOut->u32BufferFlags = BUFFER_VALID;
+
+        if (!v || v->magic != AC_AUDIO_SHM_MAGIC || !v->enabled || v->boost_percent <= 100) {
+            return; // Zero-alteration bit-transparent pass-through
+        }
+
+        const uint32_t boostPct = v->boost_percent;
+        const bool aiClarity = (v->ai_clarity != 0);
+        m_dsp.ProcessInPlace(outBuf, frames, boostPct, aiClarity);
+    }
+
+    STDMETHODIMP_(UINT32) CalcInputFrames(UINT32 u32OutputFrameCount) override {
+        return u32OutputFrameCount;
+    }
+
+    STDMETHODIMP_(UINT32) CalcOutputFrames(UINT32 u32InputFrameCount) override {
+        return u32InputFrameCount;
+    }
+
+    // IAudioSystemEffects2
+    STDMETHODIMP GetEffectsList(LPGUID* ppEffectsIds, UINT* pcEffects, HANDLE Event) override {
+        (void)Event;
+        if (!ppEffectsIds || !pcEffects) return E_POINTER;
+        *ppEffectsIds = nullptr;
+        *pcEffects = 0;
+        if (m_shm.View() && m_shm.View()->enabled && m_shm.View()->boost_percent > 100) {
+            GUID* pList = static_cast<GUID*>(CoTaskMemAlloc(sizeof(GUID)));
+            if (!pList) return E_OUTOFMEMORY;
+            *pList = CLSID_AllConnectAudioAPO;
+            *ppEffectsIds = pList;
+            *pcEffects = 1;
+        }
+        return S_OK;
+    }
+
+private:
+    HRESULT CheckFormat(
+        IAudioMediaType* pOppositeFormat,
+        IAudioMediaType* pRequestedFormat,
+        IAudioMediaType** ppSupportedFormat) {
+        if (!pRequestedFormat || !ppSupportedFormat) return E_POINTER;
+        *ppSupportedFormat = nullptr;
+
+        float reqFs = 0.0f;
+        uint32_t reqCh = 0, reqBits = 0;
+        if (m_shm.EnsureOpen() && m_shm.View()) {
+            InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x04); // bit2: CheckFormat called
+        }
+        if (!ExtractFloatFormat(pRequestedFormat, reqFs, reqCh, reqBits)) {
+            if (m_shm.View()) {
+                InterlockedOr(reinterpret_cast<volatile LONG*>(&m_shm.View()->reserved), 0x200); // CheckFormat rejected
+            }
+            return APOERR_FORMAT_NOT_SUPPORTED;
+        }
+        if (pOppositeFormat) {
+            float oppFs = 0.0f;
+            uint32_t oppCh = 0, oppBits = 0;
+            if (!ExtractFloatFormat(pOppositeFormat, oppFs, oppCh, oppBits)) {
+                return APOERR_FORMAT_NOT_SUPPORTED;
+            }
+            if (fabsf(reqFs - oppFs) > 0.5f || reqCh != oppCh || reqBits != oppBits) {
+                pOppositeFormat->AddRef();
+                *ppSupportedFormat = pOppositeFormat;
+                return S_FALSE;
+            }
+        }
+        pRequestedFormat->AddRef();
+        *ppSupportedFormat = pRequestedFormat;
+        return S_OK;
+    }
+
+    volatile LONG m_cRef;
+    IUnknown* m_pOuter;
+    NonDelegatingUnknown m_innerUnknown;
+    bool m_bLocked;
+    float m_fSampleRate;
+    uint32_t m_uChannels;
+    bool m_bInstanceCounted;
+    SharedBoostControl m_shm;
+    UltraClarityDsp m_dsp;
+};
+
+// ============================================================================
+// Class Factory & DLL Registration
+// ============================================================================
+class CClassFactory : public IClassFactory {
+public:
+    CClassFactory() : m_cRef(1) { InterlockedIncrement(&g_cDllRefs); }
+    virtual ~CClassFactory() { InterlockedDecrement(&g_cDllRefs); }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IClassFactory)) {
+            *ppv = static_cast<IClassFactory*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&m_cRef)); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG c = InterlockedDecrement(&m_cRef);
+        if (c == 0) delete this;
+        return static_cast<ULONG>(c);
+    }
+    STDMETHODIMP CreateInstance(IUnknown* pOuter, REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (pOuter && !IsEqualIID(riid, IID_IUnknown)) {
+            return CLASS_E_NOAGGREGATION;
+        }
+        CAllConnectAudioAPO* pApo = new (std::nothrow) CAllConnectAudioAPO(pOuter);
+        if (!pApo) return E_OUTOFMEMORY;
+        HRESULT hr = pApo->NonDelegatingQueryInterface(riid, ppv);
+        pApo->NonDelegatingRelease();
+        return hr;
+    }
+    STDMETHODIMP LockServer(BOOL fLock) override {
+        if (fLock) InterlockedIncrement(&g_cDllRefs);
+        else       InterlockedDecrement(&g_cDllRefs);
+        return S_OK;
+    }
+private:
+    volatile LONG m_cRef;
+};
+
+static HRESULT SetRegString(HKEY root, const wchar_t* subKey, const wchar_t* valName, const wchar_t* data) {
+    HKEY hKey = nullptr;
+    LONG rc = RegCreateKeyExW(root, subKey, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr);
+    if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
+    DWORD bytes = static_cast<DWORD>((wcslen(data) + 1) * sizeof(wchar_t));
+    rc = RegSetValueExW(hKey, valName, 0, REG_SZ, reinterpret_cast<const BYTE*>(data), bytes);
+    RegCloseKey(hKey);
+    return HRESULT_FROM_WIN32(rc);
+}
+
+static HRESULT SetRegDword(HKEY root, const wchar_t* subKey, const wchar_t* valName, DWORD data) {
+    HKEY hKey = nullptr;
+    LONG rc = RegCreateKeyExW(root, subKey, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr);
+    if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
+    rc = RegSetValueExW(hKey, valName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&data), sizeof(data));
+    RegCloseKey(hKey);
+    return HRESULT_FROM_WIN32(rc);
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID) {
+    if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
+        g_hInstance = hModule;
+        DisableThreadLibraryCalls(hModule);
+    }
+    return TRUE;
+}
+
+STDAPI DllCanUnloadNow(void) {
+    return (g_cDllRefs == 0) ? S_OK : S_FALSE;
+}
+
+STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (!IsEqualCLSID(rclsid, CLSID_AllConnectAudioAPO)) {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    CClassFactory* pFactory = new (std::nothrow) CClassFactory();
+    if (!pFactory) return E_OUTOFMEMORY;
+    HRESULT hr = pFactory->QueryInterface(riid, ppv);
+    pFactory->Release();
+    return hr;
+}
+
+STDAPI DllRegisterServer(void) {
+    wchar_t szModule[MAX_PATH] = {};
+    if (!GetModuleFileNameW(g_hInstance, szModule, MAX_PATH)) {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    const wchar_t* clsidStr = L"{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}";
+    wchar_t clsidKey[256];
+    wchar_t inprocKey[256];
+    wchar_t apoKey[256];
+    swprintf_s(clsidKey, L"CLSID\\%s", clsidStr);
+    swprintf_s(inprocKey, L"CLSID\\%s\\InprocServer32", clsidStr);
+    swprintf_s(apoKey, L"AudioEngine\\AudioProcessingObjects\\%s", clsidStr);
+
+    HRESULT hr = SetRegString(HKEY_CLASSES_ROOT, clsidKey, nullptr, L"All Connect AI Clarity Audio Engine");
+    if (FAILED(hr)) return hr;
+    hr = SetRegString(HKEY_CLASSES_ROOT, inprocKey, nullptr, szModule);
+    if (FAILED(hr)) return hr;
+    hr = SetRegString(HKEY_CLASSES_ROOT, inprocKey, L"ThreadingModel", L"Both");
+    if (FAILED(hr)) return hr;
+
+    // APO registration properties required by Windows 11 audiodg.exe
+    hr = SetRegString(HKEY_CLASSES_ROOT, apoKey, L"FriendlyName", L"All Connect AI Clarity Audio Engine");
+    if (FAILED(hr)) return hr;
+    hr = SetRegString(HKEY_CLASSES_ROOT, apoKey, L"Copyright", L"Copyright (c) Across / All Connect");
+    if (FAILED(hr)) return hr;
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MajorVersion", 2);
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MinorVersion", 0);
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"Flags", 0x0000000F); // INPLACE | SAMPLES | FRAMES | BITS
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MinInputConnections", 1);
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MaxInputConnections", 1);
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MinOutputConnections", 1);
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MaxOutputConnections", 1);
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"MaxInstances", 0xFFFFFFFFu);
+    SetRegDword(HKEY_CLASSES_ROOT, apoKey, L"NumAPOInterfaces", 1);
+    SetRegString(HKEY_CLASSES_ROOT, apoKey, L"APOInterface0", L"{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}");
+    return S_OK;
+}
+
+STDAPI DllUnregisterServer(void) {
+    const wchar_t* clsidStr = L"{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}";
+    wchar_t key[256];
+    swprintf_s(key, L"CLSID\\%s\\InprocServer32", clsidStr);
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, key);
+    swprintf_s(key, L"CLSID\\%s", clsidStr);
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, key);
+    swprintf_s(key, L"AudioEngine\\AudioProcessingObjects\\%s", clsidStr);
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, key);
+    return S_OK;
+}

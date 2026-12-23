@@ -431,6 +431,61 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
               const SizedBox(height: 24),
               Text(
+                'ADDITIONAL',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.1,
+                  color: p.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              LiquidGlassCard(
+                padding: EdgeInsets.zero,
+                borderRadius: 18,
+                child: ListTile(
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 6,
+                  ),
+                  leading: Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: p.primary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      Icons.extension_rounded,
+                      color: p.primary,
+                    ),
+                  ),
+                  title: Text(
+                    'Additional Features',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 15,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'Download optional feature packs & manage storage',
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    color: p.textSecondary,
+                  ),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const AdditionalFeaturesScreen(),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 24),
+              Text(
                 'CONTROLS',
                 style: TextStyle(
                   fontSize: 12,
@@ -1040,39 +1095,6 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     ListTile(
                       leading: Icon(
-                        Icons.extension_rounded,
-                        color: p.primary,
-                      ),
-                      title: Text(
-                        'Additional Features',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: p.textPrimary,
-                        ),
-                      ),
-                      subtitle: Text(
-                        'Download optional feature packs & manage storage',
-                        style: TextStyle(fontSize: 12, color: p.textSecondary),
-                      ),
-                      trailing: Icon(
-                        Icons.chevron_right_rounded,
-                        color: p.textSecondary,
-                      ),
-                      onTap: () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => const AdditionalFeaturesScreen(),
-                          ),
-                        );
-                      },
-                    ),
-                    Divider(
-                      height: 1,
-                      color: Colors.white.withValues(alpha: 0.06),
-                    ),
-                    ListTile(
-                      leading: Icon(
                         Icons.info_outline_rounded,
                         color: p.primary,
                       ),
@@ -1119,7 +1141,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      'All Connect • Version 1.2.5',
+                      'All Connect • Version 1.2.6',
                       style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],

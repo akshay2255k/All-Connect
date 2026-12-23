@@ -1,29 +1,42 @@
-"""Windows 11 System-Wide Self Volume Booster (100%..400%) with AI Clarity DSP."""
+"""Windows 11 Native System-Wide Self Volume Booster (100%..400%) with AI Clarity Ultra DSP.
+
+ZERO third-party apps — powered by our own signed AllConnectAudioAPO.dll
+controlled in <1ms via shared memory (Global\\AllConnectAudioBoostMem).
+"""
 
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import json
 import math
 from pathlib import Path
+import struct
 import sys
 from typing import Any
 
-from app_paths import get_data_dir
+from app_paths import get_data_dir, get_programdata_dir
 
 PACK_ID = "volume_booster"
-APO_DIR = Path(r"C:\Program Files\EqualizerAPO")
-APO_CONFIG_DIR = APO_DIR / "config"
-APO_MAIN_CONFIG = APO_CONFIG_DIR / "config.txt"
-APO_INCLUDE_NAME = "all_connect_volume_booster.txt"
-APO_INCLUDE_LINE = f"Include: {APO_INCLUDE_NAME}"
-APO_BOOSTER_FILE = APO_CONFIG_DIR / APO_INCLUDE_NAME
+APO_CLSID = "{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}"
+SHM_NAME = r"Global\AllConnectAudioBoostMem"
+SHM_MAGIC = 0x41434150
+SHM_VERSION = 2
+SHM_FMT = "<IIIIIIIIQII"
+SHM_SIZE = struct.calcsize(SHM_FMT)  # 48 bytes
+
+_FILE_MAP_READ_WRITE = 0x0006
+_PAGE_READWRITE = 0x04
+_INVALID_HANDLE = wintypes.HANDLE(-1)
 
 _MEMORY_STATE: dict[str, Any] = {
     "boost_percent": 100,
     "ai_clarity": True,
     "engine_setup_done": False,
 }
+
+_SHM_HANDLE: Any = None
+_SHM_VIEW: Any = None
 
 
 def _pack_dir() -> Path:
@@ -34,13 +47,21 @@ def _state_file() -> Path:
     return _pack_dir() / "booster_state.json"
 
 
-def _local_dsp_file() -> Path:
-    return _pack_dir() / "active_dsp.txt"
+def _installed_dll_path() -> Path:
+    return get_programdata_dir() / "audio_apo" / "AllConnectAudioAPO.dll"
+
+
+def _pack_dll_path() -> Path:
+    return _pack_dir() / "AllConnectAudioAPO.dll"
 
 
 def is_pack_installed() -> bool:
     pdir = _pack_dir()
-    return pdir.is_dir() and (pdir / "pack_manifest.json").is_file()
+    return (
+        pdir.is_dir()
+        and (pdir / "pack_manifest.json").is_file()
+        and _pack_dll_path().is_file()
+    )
 
 
 def percent_to_db(percent: int) -> float:
@@ -50,64 +71,159 @@ def percent_to_db(percent: int) -> float:
     return round(20.0 * math.log10(clamped / 100.0), 2)
 
 
-def is_apo_installed() -> bool:
-    return sys.platform == "win32" and APO_MAIN_CONFIG.is_file()
-
-
-def is_apo_writable() -> bool:
-    if not is_apo_installed():
+def is_engine_registered() -> bool:
+    if sys.platform != "win32":
         return False
-    probe = APO_CONFIG_DIR / ".ac_write_probe"
+    if not _installed_dll_path().is_file():
+        return False
     try:
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-        # Also verify main config.txt is writable
-        existing = APO_MAIN_CONFIG.read_text(encoding="utf-8", errors="replace")
-        APO_MAIN_CONFIG.write_text(existing, encoding="utf-8")
+        import winreg
+
+        key_path = rf"CLSID\{APO_CLSID}\InprocServer32"
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, key_path, 0, winreg.KEY_READ):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_shm() -> tuple[Any, Any]:
+    global _SHM_HANDLE, _SHM_VIEW
+    if sys.platform != "win32":
+        return None, None
+    if _SHM_VIEW:
+        return _SHM_HANDLE, _SHM_VIEW
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    k32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenFileMappingW.restype = wintypes.HANDLE
+    k32.MapViewOfFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+    ]
+    k32.MapViewOfFile.restype = ctypes.c_void_p
+
+    h_map = k32.OpenFileMappingW(_FILE_MAP_READ_WRITE, False, SHM_NAME)
+    if not h_map:
+        class _SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        p_sd = ctypes.c_void_p()
+        sddl = "D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;NS)(A;;GA;;;BA)(A;;GA;;;AU)(A;;GA;;;AC)S:(ML;;NW;;;LW)"
+        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        ok_sd = adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(p_sd), None
+        )
+        sa = _SECURITY_ATTRIBUTES(
+            ctypes.sizeof(_SECURITY_ATTRIBUTES),
+            p_sd if ok_sd else None,
+            False,
+        )
+        k32.CreateFileMappingW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_SECURITY_ATTRIBUTES),
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+        ]
+        k32.CreateFileMappingW.restype = wintypes.HANDLE
+        h_map = k32.CreateFileMappingW(
+            _INVALID_HANDLE,
+            ctypes.byref(sa) if ok_sd else None,
+            _PAGE_READWRITE,
+            0,
+            SHM_SIZE,
+            SHM_NAME,
+        )
+        if ok_sd and p_sd:
+            k32.LocalFree.argtypes = [ctypes.c_void_p]
+            k32.LocalFree(p_sd)
+
+    if not h_map:
+        return None, None
+
+    p_view = k32.MapViewOfFile(h_map, _FILE_MAP_READ_WRITE, 0, 0, SHM_SIZE)
+    if not p_view:
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle(h_map)
+        return None, None
+
+    _SHM_HANDLE = h_map
+    _SHM_VIEW = p_view
+    # Initialize header only if blank
+    try:
+        magic = struct.unpack_from("<I", ctypes.string_at(p_view, 4), 0)[0]
+        if magic != SHM_MAGIC:
+            ctypes.memmove(
+                p_view,
+                struct.pack(SHM_FMT, SHM_MAGIC, SHM_VERSION, 1, 0, 100, 1, 0, 0, 0, 0, 0),
+                SHM_SIZE,
+            )
+    except Exception:
+        pass
+    return _SHM_HANDLE, _SHM_VIEW
+
+
+def _read_shm_telemetry() -> dict[str, int]:
+    _, view = _ensure_shm()
+    if not view:
+        return {"sample_rate": 0, "channels": 0, "processed_frames": 0, "active_instances": 0, "seq": 0}
+    try:
+        raw = ctypes.string_at(view, SHM_SIZE)
+        magic, _ver, seq, _en, _bp, _cl, sr, ch, frames, inst, _res = struct.unpack(SHM_FMT, raw)
+        if magic != SHM_MAGIC:
+            return {"sample_rate": 0, "channels": 0, "processed_frames": 0, "active_instances": 0, "seq": 0}
+        return {
+            "sample_rate": int(sr),
+            "channels": int(ch),
+            "processed_frames": int(frames),
+            "active_instances": int(inst),
+            "seq": int(seq),
+        }
+    except Exception:
+        return {"sample_rate": 0, "channels": 0, "processed_frames": 0, "active_instances": 0, "seq": 0}
+
+
+def _write_shm_control(enabled: bool, boost_percent: int, ai_clarity: bool) -> bool:
+    _, view = _ensure_shm()
+    if not view:
+        return False
+    try:
+        cur = _read_shm_telemetry()
+        next_seq = (cur["seq"] + 1) & 0xFFFFFFFF
+        clamped = max(100, min(400, int(boost_percent)))
+        # Write magic+ver+seq+enabled+boost_percent+ai_clarity ONLY (preserve telemetry!)
+        ctypes.memmove(
+            view,
+            struct.pack(
+                "<IIIIII",
+                SHM_MAGIC,
+                SHM_VERSION,
+                next_seq,
+                1 if (enabled and clamped > 100) else 0,
+                clamped,
+                1 if ai_clarity else 0,
+            ),
+            24,
+        )
         return True
     except Exception:
-        try:
-            probe.unlink(missing_ok=True)
-        except Exception:
-            pass
         return False
-
-
-def build_apo_dsp_config(percent: int, ai_clarity: bool) -> str:
-    clamped = max(100, min(400, int(percent)))
-    raw_db = percent_to_db(clamped)
-    limiter_trim = -0.6 if (ai_clarity and clamped > 200) else (-0.2 if (ai_clarity and clamped > 100) else 0.0)
-    effective_db = round(max(0.0, raw_db + limiter_trim), 2) if clamped > 100 else 0.0
-
-    lines = [
-        "# All Connect Self Volume Booster (auto-generated)",
-        f"# Boost: {clamped}% (raw +{raw_db:.2f} dB, effective +{effective_db:.2f} dB)",
-        f"# AI Clarity & Anti-Noise: {'ON' if ai_clarity else 'OFF'}",
-        "Device: all",
-    ]
-    if clamped > 100:
-        lines.append(f"Preamp: {effective_db:.2f} dB")
-    else:
-        lines.append("Preamp: 0.00 dB")
-
-    if ai_clarity and clamped > 100:
-        lines.extend(
-            [
-                "# Speaker protection HPF (removes laptop speaker rattle/buzz)",
-                "Filter 1: ON HPQ Fc 75 Hz Q 0.707",
-                "# Cut muddy lower-mid resonance",
-                "Filter 2: ON PK Fc 250 Hz Gain -1.5 dB Q 1.0",
-                "# Vocal & dialogue clarity lift",
-                "Filter 3: ON PK Fc 1800 Hz Gain 2.0 dB Q 1.1",
-                "# Tame harsh upper-mid ear fatigue",
-                "Filter 4: ON PK Fc 3500 Hz Gain -1.8 dB Q 1.8",
-                "# Smooth hiss/sibilance at high boost",
-                "Filter 5: ON PK Fc 8000 Hz Gain -1.5 dB Q 1.5",
-                "# Soft-limiter safety headroom",
-                "Preamp: -0.40 dB",
-            ]
-        )
-    return "\n".join(lines) + "\n"
 
 
 def _load_persisted_state() -> tuple[int, bool, bool]:
@@ -131,7 +247,11 @@ def _load_persisted_state() -> tuple[int, bool, bool]:
     )
 
 
-def _save_persisted_state(percent: int, ai_clarity: bool, engine_setup_done: bool | None = None) -> None:
+def _save_persisted_state(
+    percent: int,
+    ai_clarity: bool,
+    engine_setup_done: bool | None = None,
+) -> None:
     if engine_setup_done is None:
         _, _, engine_setup_done = _load_persisted_state()
     _MEMORY_STATE["boost_percent"] = percent
@@ -152,94 +272,54 @@ def _save_persisted_state(percent: int, ai_clarity: bool, engine_setup_done: boo
         )
 
 
-def _ensure_apo_include(enable: bool) -> tuple[bool, str]:
-    if not is_apo_installed():
-        return False, "apo_not_installed"
-    try:
-        content = APO_MAIN_CONFIG.read_text(encoding="utf-8", errors="replace")
-        lines = [ln for ln in content.splitlines() if ln.strip().lower() != APO_INCLUDE_LINE.lower()]
-        if enable:
-            lines.append(APO_INCLUDE_LINE)
-        new_text = "\n".join(lines).rstrip() + "\n"
-        if new_text != content:
-            APO_MAIN_CONFIG.write_text(new_text, encoding="utf-8")
-        return True, "ok"
-    except PermissionError:
-        return False, "Run 'Enable System Audio Engine (Admin)' to grant config write access."
-    except Exception as exc:
-        return False, str(exc)
-
-
-def _apply_dsp_to_disk(percent: int, ai_clarity: bool) -> tuple[bool, str]:
-    dsp_text = build_apo_dsp_config(percent, ai_clarity)
-
-    pdir = _pack_dir()
-    if pdir.is_dir():
-        try:
-            _local_dsp_file().write_text(dsp_text, encoding="utf-8")
-        except Exception:
-            pass
-
-    if not is_apo_installed():
-        return False, "System Audio Engine not installed. Click 'Enable System Audio Engine (Admin)'."
-
-    if percent <= 100:
-        _ensure_apo_include(False)
-        try:
-            if APO_BOOSTER_FILE.exists():
-                APO_BOOSTER_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
-        return True, "Standby (100% standard volume)"
-
-    try:
-        APO_BOOSTER_FILE.write_text(dsp_text, encoding="utf-8")
-        inc_ok, inc_msg = _ensure_apo_include(True)
-        if not inc_ok:
-            return False, inc_msg
-        return True, f"Active (+{percent_to_db(percent):.1f} dB system-wide)"
-    except PermissionError:
-        return False, "Run 'Enable System Audio Engine (Admin)' to grant config write access."
-    except Exception as exc:
-        return False, str(exc)
-
-
 def get_state() -> dict[str, Any]:
     installed = is_pack_installed()
     pct, clarity, done = _load_persisted_state() if installed else (100, True, False)
-    apo_ok = is_apo_installed()
-    apo_write = is_apo_writable() if apo_ok else False
-    apo_ready = apo_ok and apo_write
-    if apo_ready and installed and not done:
+    engine_ok = is_engine_registered()
+    shm_ok = bool(_ensure_shm()[1]) if sys.platform == "win32" else False
+    engine_ready = engine_ok and shm_ok
+    if engine_ready and installed and not done:
         _save_persisted_state(pct, clarity, engine_setup_done=True)
         done = True
 
-    apo_active = bool(apo_ready and installed and pct > 100 and APO_BOOSTER_FILE.is_file())
+    telemetry = _read_shm_telemetry() if engine_ready else {
+        "sample_rate": 0,
+        "channels": 0,
+        "processed_frames": 0,
+        "active_instances": 0,
+    }
+    active = bool(engine_ready and installed and pct > 100)
+
     if not installed:
         status_label = "Not installed"
-    elif not apo_ok:
-        status_label = "System Audio Engine setup needed (Admin)"
-    elif not apo_write:
-        status_label = "Grant audio engine write access (Admin)"
+    elif not engine_ok:
+        status_label = "Native Audio Engine setup needed (Admin)"
     elif pct <= 100:
         status_label = "Standby (100% standard)"
-    elif apo_active:
-        status_label = f"Boosting {pct}% (+{percent_to_db(pct):.1f} dB){' • AI Clarity' if clarity else ''}"
+    elif active:
+        status_label = (
+            f"Boosting {pct}% (+{percent_to_db(pct):.1f} dB)"
+            f"{' • AI Clarity Ultra' if clarity else ''}"
+        )
     else:
         status_label = "Ready — move slider to boost"
 
     return {
         "installed": installed,
+        "engine": "AllConnectAudioAPO.dll",
         "boost_percent": pct,
         "gain_db": percent_to_db(pct),
         "ai_clarity": clarity,
-        "apo_installed": apo_ok,
-        "apo_writable": apo_write,
-        "apo_ready": apo_ready,
+        "engine_ready": engine_ready,
+        "apo_installed": engine_ok,
+        "apo_writable": engine_ready,
+        "apo_ready": engine_ready,
         "engine_setup_done": done,
-        "apo_active": apo_active,
-        "apo_config_path": str(APO_BOOSTER_FILE),
-        "active_dsp_path": str(_local_dsp_file()),
+        "apo_active": active,
+        "processed_frames": telemetry["processed_frames"],
+        "active_instances": telemetry["active_instances"],
+        "sample_rate": telemetry["sample_rate"],
+        "channels": telemetry["channels"],
         "status_label": status_label,
     }
 
@@ -251,60 +331,69 @@ def set_boost(percent: int, ai_clarity: bool | None = None) -> dict[str, Any]:
     _, cur_clarity, done = _load_persisted_state()
     next_pct = max(100, min(400, int(percent)))
     next_clarity = cur_clarity if ai_clarity is None else bool(ai_clarity)
-    applied, msg = _apply_dsp_to_disk(next_pct, next_clarity)
 
-    # Return clear error when user tries boosting >100% without a working system-wide engine.
-    if next_pct > 100 and not applied:
+    engine_ok = is_engine_registered()
+    shm_written = _write_shm_control(next_pct > 100, next_pct, next_clarity)
+
+    if next_pct > 100 and not (engine_ok and shm_written):
         _save_persisted_state(next_pct, next_clarity, engine_setup_done=done)
-        st = get_state()
+        msg = (
+            "Click 'Enable System Audio Engine (Admin)' once to activate native boosting."
+            if not engine_ok
+            else "Audio engine shared memory unavailable."
+        )
         return {
             "ok": False,
             "applied_system_wide": False,
             "message": msg,
-            **st,
+            **get_state(),
         }
 
-    _save_persisted_state(next_pct, next_clarity, engine_setup_done=(done or applied))
-    st = get_state()
+    _save_persisted_state(next_pct, next_clarity, engine_setup_done=(done or (engine_ok and shm_written)))
+    msg = (
+        "Standby (100% standard volume)"
+        if next_pct <= 100
+        else f"Active (+{percent_to_db(next_pct):.1f} dB native system-wide)"
+    )
     return {
         "ok": True,
-        "applied_system_wide": applied,
+        "applied_system_wide": bool(engine_ok and shm_written),
         "message": msg,
-        **st,
+        **get_state(),
     }
 
 
 def reset_and_cleanup() -> None:
-    """Reset self-boost to 100% and cleanly remove all Equalizer APO includes/files."""
+    """Reset self-boost to 100% and cleanly unregister AllConnectAudioAPO.dll."""
     _MEMORY_STATE["boost_percent"] = 100
     _MEMORY_STATE["ai_clarity"] = True
     _MEMORY_STATE["engine_setup_done"] = False
-    try:
-        if is_apo_installed():
-            _ensure_apo_include(False)
-        if APO_BOOSTER_FILE.exists():
-            APO_BOOSTER_FILE.unlink(missing_ok=True)
-    except Exception:
-        pass
-    try:
-        if _local_dsp_file().exists():
-            _local_dsp_file().unlink(missing_ok=True)
-    except Exception:
-        pass
+    _write_shm_control(False, 100, True)
+
+    if sys.platform == "win32" and is_engine_registered():
+        unreg = _pack_dir() / "scripts" / "unregister_audio_apo.ps1"
+        if unreg.is_file():
+            try:
+                params = f'-NoProfile -ExecutionPolicy Bypass -File "{unreg}" -Silent'
+                ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, None, 0)
+            except Exception:
+                pass
 
 
 def trigger_apo_setup() -> tuple[bool, str]:
-    """Run bundled Equalizer APO configuration/installer helper with UAC elevation."""
+    """Register our native AllConnectAudioAPO.dll with UAC elevation (ZERO third-party apps)."""
     if sys.platform != "win32":
         return False, "Windows only"
-    helper = _pack_dir() / "scripts" / "setup_equalizer_apo.ps1"
-    if not helper.is_file():
-        return False, "Helper script not found. Re-download Volume Booster pack."
+    helper = _pack_dir() / "scripts" / "register_audio_apo.ps1"
+    dll = _pack_dll_path()
+    if not helper.is_file() or not dll.is_file():
+        return False, "Native audio engine files missing. Re-download Volume Booster v2.0.0."
     try:
-        params = f'-NoProfile -ExecutionPolicy Bypass -File "{helper}"'
+        _ensure_shm()
+        params = f'-NoProfile -ExecutionPolicy Bypass -File "{helper}" -DllSource "{dll}"'
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, None, 1)
         if rc > 32:
-            return True, "Launched System Audio Engine setup (approve UAC prompt)."
+            return True, "Launched native Audio Engine setup (approve UAC prompt)."
         return False, f"UAC elevation cancelled or failed (code {rc})."
     except Exception as exc:
-        return False, f"Could not launch System Audio Engine setup: {exc}"
+        return False, f"Could not launch native Audio Engine setup: {exc}"

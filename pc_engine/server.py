@@ -1359,13 +1359,17 @@ class AllConnectServer:
             return
         local_ips = await asyncio.to_thread(get_all_local_ips)
         local_ip = local_ips[0] if local_ips else await asyncio.to_thread(get_local_ip)
-        global_url = self.global_tunnel.wss_url
+        raw_global_url = str(self.global_tunnel.wss_url or "").strip()
+        # Never overwrite Firebase global_url with "" during transient tunnel restarts.
+        global_url = raw_global_url or str(self._last_published_global or "").strip()
         pc_locked = await asyncio.to_thread(is_windows_workstation_locked)
         prev_ips = getattr(self, "_last_published_ips", None)
         prev_locked = getattr(self, "_last_published_locked", None)
         ip_changed = prev_ips is not None and local_ips != prev_ips
         locked_changed = prev_locked is not None and pc_locked != prev_locked
-        if ip_changed:
+        # Catch Wi-Fi off -> on toggles even when the same DHCP IP returns.
+        had_no_ip = prev_ips is not None and not prev_ips and bool(local_ips)
+        if ip_changed or had_no_ip:
             self.global_tunnel.notify_network_change()
         if (
             not force
@@ -1406,7 +1410,7 @@ class AllConnectServer:
 
     async def _network_sync_loop(self) -> None:
         while True:
-            await asyncio.sleep(15.0)
+            await asyncio.sleep(5.0)
             try:
                 await self._publish_firebase_endpoints(force=False)
             except asyncio.CancelledError:

@@ -75,17 +75,17 @@ class MobilePackStore {
     MobileFeaturePack(
       id: 'volume_booster',
       name: 'Volume Booster',
-      version: '1.0.0',
+      version: '2.0.0',
       description:
-          'Boost your phone audio output cleanly up to 300% with '
-          'real-time AI Clarity EQ, speaker protection, and soft-limiting anti-distortion.',
+          'Built-in AI Clarity Ultra engine! Boost your phone audio output cleanly up to 300% '
+          'with 10-band EQ, 4-band adaptive compression, vocal presence, and brickwall anti-clipping.',
       whereToAccessMobile: 'Open Media & Volume → scroll to Self Boost at the bottom',
       icon: Icons.volume_up_rounded,
-      catalogSizeBytes: 2712,
+      catalogSizeBytes: 110313,
       downloadUrl:
-          'https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v1.0.0/volume_booster_pack.zip',
+          'https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v2.0.0/volume_booster_pack.zip',
       expectedSha256:
-          'ef3eefa0f6c15eb8b35d6aeefaff097bc6da4b72a9aa5887a0f0b31a8b00a4c8',
+          '6ebb83961e8ea4af00bee207f0da41276ebde560037be1d5c1cb707cb2672271',
       downloaded: false,
       installedSizeBytes: 0,
     ),
@@ -149,7 +149,12 @@ class MobilePackStore {
       final packDir = Directory('${root.path}/${item.id}');
       final entry = state[item.id];
       final exists = await packDir.exists();
-      final downloaded = entry is Map && entry['active'] == true && exists;
+      final installedVer = (entry is Map ? entry['version']?.toString() : null) ?? '0.0.0';
+      // Auto-upgrade guard: prompt 1-tap upgrade when older v1.0.0 pack is installed.
+      final downloaded = entry is Map &&
+          entry['active'] == true &&
+          exists &&
+          installedVer == item.version;
       final size = downloaded ? await _dirSize(packDir) : 0;
       out.add(item.copyWith(downloaded: downloaded, installedSizeBytes: size));
     }

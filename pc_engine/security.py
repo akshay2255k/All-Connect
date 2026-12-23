@@ -24,7 +24,7 @@ PAIRED_DEVICES_FILE = BASE_DIR / "paired_devices.json"
 PROTOCOL_INFO = b"AllConnect-v1-AES256GCM"
 PAIRING_TTL_SECONDS = 60
 PAIRING_GRACE_TTL_SECONDS = 120
-HMAC_SKEW_SECONDS = 90
+HMAC_SKEW_SECONDS = 180
 TOKEN_DEFAULT_TTL_SECONDS = 900
 
 _FORBIDDEN_FILENAMES = {
@@ -261,6 +261,7 @@ class SecurityManager:
         self._active_pairing_tokens: dict[str, float] = {}
         self._seen_nonces: dict[tuple[str, str], float] = {}
         self.rate_limiter = AuthRateLimiter()
+        self.http_rate_limiter = AuthRateLimiter()
         self.identity = self._load_or_create_identity()
         self.paired_devices = self._load_paired_devices()
 
@@ -452,14 +453,14 @@ class SecurityManager:
         sig = str(headers.get("x-ac-sig", "")).strip()
 
         for rk in (peer_ip, dev_id):
-            blocked, rem = self.rate_limiter.is_blocked(rk)
+            blocked, rem = self.http_rate_limiter.is_blocked(rk)
             if blocked:
                 return False, dev_id, f"Rate limited. Retry in {rem}s"
 
         key = self.get_hmac_key(dev_id)
         if key is None:
             if peer_ip:
-                self.rate_limiter.record_failure(peer_ip)
+                self.http_rate_limiter.record_failure(peer_ip)
             return False, dev_id, "Unknown or untrusted device"
 
         ok, msg = verify_hmac_signature(
@@ -474,13 +475,13 @@ class SecurityManager:
         )
         if not ok:
             if peer_ip:
-                self.rate_limiter.record_failure(peer_ip)
+                self.http_rate_limiter.record_failure(peer_ip)
             elif dev_id:
-                self.rate_limiter.record_failure(dev_id)
+                self.http_rate_limiter.record_failure(dev_id)
             return False, dev_id, msg
 
-        self.rate_limiter.clear(peer_ip)
-        self.rate_limiter.clear(dev_id)
+        self.http_rate_limiter.clear(peer_ip)
+        self.http_rate_limiter.clear(dev_id)
         return True, dev_id, "OK"
 
     def mint_scoped_token(

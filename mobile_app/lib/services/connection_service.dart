@@ -260,6 +260,7 @@ class ConnectionService extends ChangeNotifier {
   String _bootUnlockUrl = '';
   bool _bootMode = false;
   int _reconnectAttempts = 0;
+  DateTime? _rateLimitedUntil;
   String _activeNetworkTransport = '';
   String? _queuedNetworkTransport;
   int _connectGen = 0;
@@ -381,6 +382,33 @@ class ConnectionService extends ChangeNotifier {
   String get pcBtMac => _pcBtMac;
   String get pcBtName => _pcBtName;
   bool get pcBtBonded => _pcBtBonded;
+
+  static const Set<String> _reservedCfHosts = {
+    'api.trycloudflare.com',
+    'www.trycloudflare.com',
+    'dash.trycloudflare.com',
+    'status.trycloudflare.com',
+    'update.trycloudflare.com',
+    'argotunnel.com',
+  };
+
+  bool _isValidGlobalWsUrl(String url) {
+    final normalized = _normalizeWsUrl(url);
+    if (normalized.isEmpty) return false;
+    final uri = Uri.tryParse(normalized);
+    if (uri == null || uri.host.isEmpty) return false;
+    final host = uri.host.toLowerCase();
+    if (_reservedCfHosts.contains(host) || host.endsWith('.argotunnel.com')) {
+      return false;
+    }
+    if (host.endsWith('.trycloudflare.com')) {
+      final sub = host.substring(0, host.length - '.trycloudflare.com'.length);
+      if (sub.isEmpty || sub.contains('.') || !sub.contains('-')) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   String _normalizeWsUrl(String raw) {
     var clean = raw.trim();
@@ -507,6 +535,9 @@ class ConnectionService extends ChangeNotifier {
 
     if (!enabled) {
       _manualDisconnect = true;
+      _connectGen++;
+      _isConnecting = false;
+      _connectingStartedAt = null;
       _reconnectTimer?.cancel();
       _localProbeTimer?.cancel();
       _statusMessage = 'Shutting down All Connect...';
@@ -846,9 +877,17 @@ class ConnectionService extends ChangeNotifier {
           await _prefsStorage.read(key: 'app_service_enabled');
       _appServiceEnabled = appEnabledPref != 'false';
 
-      _globalWsUrl = _normalizeWsUrl(
+      final rawSavedGlobal = _normalizeWsUrl(
         (await _prefsStorage.read(key: 'global_ws_url')) ?? '',
       );
+      if (rawSavedGlobal.isNotEmpty && _isValidGlobalWsUrl(rawSavedGlobal)) {
+        _globalWsUrl = rawSavedGlobal;
+      } else {
+        _globalWsUrl = '';
+        if (rawSavedGlobal.isNotEmpty) {
+          await _prefsStorage.delete(key: 'global_ws_url');
+        }
+      }
       _bootUnlockUrl = _normalizeHttpBaseUrl(
         (await _prefsStorage.read(key: 'boot_unlock_url')) ?? '',
       );
@@ -1032,16 +1071,33 @@ class ConnectionService extends ChangeNotifier {
     if (ips.isEmpty) return;
     _probingUnlockPort = true;
     var reachable = false;
+    var mainPortAliveIp = '';
     try {
       for (final ip in ips.take(4)) {
         final ok = await _probeHttpHealthUrl('http://$ip:8769/health');
         if (ok) {
           reachable = true;
+          final mainOk = await _probeHttpHealthUrl(
+            'http://$ip:${pc.port}/health',
+            expectedPcId: pc.pcId,
+            timeout: const Duration(milliseconds: 900),
+          );
+          if (mainOk) {
+            mainPortAliveIp = ip;
+          }
           break;
         }
       }
     } finally {
       _probingUnlockPort = false;
+    }
+    if (mainPortAliveIp.isNotEmpty &&
+        !isOnline &&
+        _appServiceEnabled &&
+        !_manualDisconnect) {
+      _activeLanIp = mainPortAliveIp;
+      _bootMode = false;
+      unawaited(connectToSavedPc(supersede: true));
     }
     if (reachable != _unlockPortReachable) {
       _unlockPortReachable = reachable;
@@ -1149,7 +1205,8 @@ class ConnectionService extends ChangeNotifier {
 
   Future<void> setGlobalWsUrl(String rawUrl) async {
     final normalized = _normalizeWsUrl(rawUrl);
-    _globalWsUrl = normalized;
+    _globalWsUrl =
+        normalized.isNotEmpty && _isValidGlobalWsUrl(normalized) ? normalized : '';
     await _prefsStorage.write(key: 'global_ws_url', value: _globalWsUrl);
     await _syncNativeTransferConfig();
     notifyListeners();
@@ -1177,7 +1234,9 @@ class ConnectionService extends ChangeNotifier {
   Future<void> _applyGlobalUrl(Object? raw) async {
     if (raw is String && raw.trim().isNotEmpty) {
       final normalized = _normalizeWsUrl(raw);
-      if (normalized.isNotEmpty && normalized != _globalWsUrl) {
+      if (normalized.isNotEmpty &&
+          _isValidGlobalWsUrl(normalized) &&
+          normalized != _globalWsUrl) {
         _globalWsUrl = normalized;
         await _prefsStorage.write(key: 'global_ws_url', value: _globalWsUrl);
         await _syncNativeTransferConfig();
@@ -1386,7 +1445,9 @@ class ConnectionService extends ChangeNotifier {
     final rawGlobal = (data['global_url'] ?? '').toString().trim();
     if (rawGlobal.isNotEmpty) {
       final normG = _normalizeWsUrl(rawGlobal);
-      if (normG.isNotEmpty && normG != _globalWsUrl) {
+      if (normG.isNotEmpty &&
+          _isValidGlobalWsUrl(normG) &&
+          normG != _globalWsUrl) {
         _globalWsUrl = normG;
         await _prefsStorage.write(key: 'global_ws_url', value: _globalWsUrl);
         updated = true;
@@ -1429,6 +1490,7 @@ class ConnectionService extends ChangeNotifier {
     }
 
     if ((globalUrlChanged ||
+            ipsDiffer ||
             (triggerConnectIfBootEnded && prevBoot && !_bootMode)) &&
         !isOnline &&
         !_isConnecting &&
@@ -1604,7 +1666,10 @@ class ConnectionService extends ChangeNotifier {
         final req = await client.getUrl(uri).timeout(const Duration(seconds: 4));
         final resp = await req.close().timeout(const Duration(seconds: 4));
         if (resp.statusCode == 200) {
-          final body = await resp.transform(utf8.decoder).join();
+          final body = await resp
+              .transform(utf8.decoder)
+              .join()
+              .timeout(const Duration(seconds: 4));
           final decoded = jsonDecode(body);
           if (decoded is JsonMap && decoded['packet'] is JsonMap) {
             final payload = await _security.decryptPayload(
@@ -1635,7 +1700,9 @@ class ConnectionService extends ChangeNotifier {
               await _security.savePairedPc(_pairedPc!);
               gotEndpoint = true;
             }
-            if (newGlobal.isNotEmpty && newGlobal != _globalWsUrl) {
+            if (newGlobal.isNotEmpty &&
+                _isValidGlobalWsUrl(newGlobal) &&
+                newGlobal != _globalWsUrl) {
               _globalWsUrl = newGlobal;
               await _prefsStorage.write(
                 key: 'global_ws_url',
@@ -1948,8 +2015,10 @@ class ConnectionService extends ChangeNotifier {
         final idleSec = DateTime.now().difference(_lastServerActivity).inSeconds;
         if (idleSec >= 18) {
           final probeStart = DateTime.now();
+          final capturedChannel = _channel;
           unawaited(_sendEncrypted({'action': 'heartbeat'}));
-          Future<void>.delayed(const Duration(milliseconds: 2500), () {
+          Future<void>.delayed(const Duration(milliseconds: 5000), () {
+            if (!identical(_channel, capturedChannel)) return;
             if (_appServiceEnabled &&
                 !_manualDisconnect &&
                 isOnline &&
@@ -2438,7 +2507,7 @@ class ConnectionService extends ChangeNotifier {
     final now = DateTime.now();
     if (_isConnecting &&
         _connectingStartedAt != null &&
-        now.difference(_connectingStartedAt!).inSeconds >= 12) {
+        now.difference(_connectingStartedAt!).inSeconds >= 30) {
       _isConnecting = false;
       _connectingStartedAt = null;
       _connectGen++;
@@ -2447,7 +2516,7 @@ class ConnectionService extends ChangeNotifier {
     }
     if (_handlingNetworkSwitch &&
         _networkSwitchStartedAt != null &&
-        now.difference(_networkSwitchStartedAt!).inSeconds >= 12) {
+        now.difference(_networkSwitchStartedAt!).inSeconds >= 30) {
       _handlingNetworkSwitch = false;
       _networkSwitchStartedAt = null;
     }
@@ -2479,9 +2548,12 @@ class ConnectionService extends ChangeNotifier {
       final pc = _pairedPc!;
       if (cleanTransport == 'none') {
         _connectGen++;
+        _isConnecting = false;
+        _connectingStartedAt = null;
         if (!isOnline) {
           _statusMessage = 'Waiting for network...';
           notifyListeners();
+          _scheduleAutoReconnect();
         }
         return;
       }
@@ -2494,14 +2566,24 @@ class ConnectionService extends ChangeNotifier {
 
       if (cleanTransport == 'cellular') {
         if (_connectionMode == 'local') {
+          final hotspotLanIp = await _raceLocalHealth(
+            pc,
+            timeout: const Duration(milliseconds: 750),
+          );
+          if (hotspotLanIp != null) {
+            _activeLanIp = hotspotLanIp;
+            return;
+          }
           _statusMessage = 'Switching to Global Cloud...';
           _closeSocketOnly(notify: true);
           unawaited(connectToSavedPc(supersede: true));
           return;
         }
         final probeStart = DateTime.now();
+        final capturedChannel = _channel;
         unawaited(_sendEncrypted({'action': 'heartbeat'}));
-        Future<void>.delayed(const Duration(seconds: 4), () {
+        Future<void>.delayed(const Duration(milliseconds: 5000), () {
+          if (!identical(_channel, capturedChannel)) return;
           if (_appServiceEnabled &&
               isOnline &&
               !_manualDisconnect &&
@@ -2518,14 +2600,17 @@ class ConnectionService extends ChangeNotifier {
 
       if (_connectionMode == 'local' && !localOk) {
         final probeStart = DateTime.now();
+        final capturedChannel = _channel;
         unawaited(_sendEncrypted({'action': 'heartbeat'}));
-        Future<void>.delayed(const Duration(seconds: 4), () async {
+        Future<void>.delayed(const Duration(milliseconds: 5000), () async {
+          if (!identical(_channel, capturedChannel)) return;
           if (_appServiceEnabled &&
               isOnline &&
               _connectionMode == 'local' &&
               !_manualDisconnect &&
               _lastServerActivity.isBefore(probeStart)) {
             final recheckOk = await _isLocalReachable(pc);
+            if (!identical(_channel, capturedChannel)) return;
             if (!recheckOk &&
                 _appServiceEnabled &&
                 isOnline &&
@@ -2543,8 +2628,10 @@ class ConnectionService extends ChangeNotifier {
         unawaited(connectToSavedPc(supersede: true));
       } else if (_connectionMode == 'global' && !localOk) {
         final probeStart = DateTime.now();
+        final capturedChannel = _channel;
         unawaited(_sendEncrypted({'action': 'heartbeat'}));
-        Future<void>.delayed(const Duration(seconds: 4), () {
+        Future<void>.delayed(const Duration(milliseconds: 5000), () {
+          if (!identical(_channel, capturedChannel)) return;
           if (_appServiceEnabled &&
               isOnline &&
               !_manualDisconnect &&
@@ -2603,13 +2690,22 @@ class ConnectionService extends ChangeNotifier {
         _recoverStuckLocks();
         _reconnectTimer?.cancel();
         _reconnectAttempts = 0;
-        unawaited(_fetchEndpointsFromFirebase(force: true));
-        unawaited(connectToSavedPc(supersede: true));
+        unawaited(() async {
+          try {
+            await _fetchEndpointsFromFirebase(force: true)
+                .timeout(const Duration(seconds: 2));
+          } catch (_) {}
+          if (_appServiceEnabled && !_manualDisconnect && !isOnline) {
+            await connectToSavedPc(supersede: true);
+          }
+        }());
       } else if (isOnline) {
         _recoverStuckLocks();
         final probeStart = DateTime.now();
+        final capturedChannel = _channel;
         unawaited(_sendEncrypted({'action': 'heartbeat'}));
-        Future<void>.delayed(const Duration(milliseconds: 2500), () {
+        Future<void>.delayed(const Duration(milliseconds: 5000), () {
+          if (!identical(_channel, capturedChannel)) return;
           if (_appServiceEnabled &&
               !_manualDisconnect &&
               isOnline &&
@@ -2754,6 +2850,10 @@ class ConnectionService extends ChangeNotifier {
       await _syncNativeMasterState(true);
     }
     _manualDisconnect = false;
+    _connectGen++;
+    _isConnecting = false;
+    _connectingStartedAt = null;
+    final pairGen = _connectGen;
     _reconnectTimer?.cancel();
     try {
       final decoded = jsonDecode(rawQr);
@@ -2803,7 +2903,7 @@ class ConnectionService extends ChangeNotifier {
         return false;
       }
 
-      if (qrGlobalUrl.isNotEmpty) {
+      if (qrGlobalUrl.isNotEmpty && _isValidGlobalWsUrl(qrGlobalUrl)) {
         _globalWsUrl = qrGlobalUrl;
         await _prefsStorage.write(key: 'global_ws_url', value: _globalWsUrl);
       }
@@ -2844,6 +2944,7 @@ class ConnectionService extends ChangeNotifier {
       bool opened = await _openSocketUri(
         Uri.parse('ws://$ip:$port/ws'),
         'Pairing with laptop (Local Wi-Fi)...',
+        expectedGen: pairGen,
         timeout: const Duration(seconds: 5),
       );
       _connectionMode = 'local';
@@ -2852,6 +2953,7 @@ class ConnectionService extends ChangeNotifier {
         opened = await _openSocketUri(
           Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
           'Pairing via Global Cloud...',
+          expectedGen: pairGen,
           timeout: const Duration(seconds: 6),
         );
         _connectionMode = 'global';
@@ -2941,30 +3043,32 @@ class ConnectionService extends ChangeNotifier {
 
       bool opened = false;
       String attemptedMode = 'local';
-      final skipLanProbe = _activeNetworkTransport == 'cellular';
+      final lanProbeTimeout = _activeNetworkTransport == 'cellular'
+          ? const Duration(milliseconds: 750)
+          : const Duration(milliseconds: 1500);
 
-      final winningLanIp = skipLanProbe
-          ? null
-          : await _raceLocalHealth(
-              pc,
-              timeout: const Duration(milliseconds: 1500),
-            );
+      final winningLanIp = await _raceLocalHealth(
+        pc,
+        timeout: lanProbeTimeout,
+      );
       if (myGen != _connectGen) return false;
       if (winningLanIp != null) {
         _activeLanIp = winningLanIp;
         opened = await _openSocketUri(
           Uri.parse('ws://$winningLanIp:${pc.port}/ws'),
           'Connecting via Local LAN...',
+          expectedGen: myGen,
           timeout: const Duration(milliseconds: 2200),
         );
         if (myGen != _connectGen) return false;
         attemptedMode = 'local';
       }
 
-      if (!opened && _globalWsUrl.isNotEmpty) {
+      if (!opened && _globalWsUrl.isNotEmpty && _isValidGlobalWsUrl(_globalWsUrl)) {
         opened = await _openSocketUri(
           Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
           'Connecting via Global Cloud...',
+          expectedGen: myGen,
           timeout: const Duration(milliseconds: 6000),
         );
         if (myGen != _connectGen) return false;
@@ -2980,27 +3084,27 @@ class ConnectionService extends ChangeNotifier {
         if (myGen != _connectGen) return false;
         if (fetched && _pairedPc != null) {
           pc = _pairedPc!;
-          final newLanIp = skipLanProbe
-              ? null
-              : await _raceLocalHealth(
-                  pc,
-                  timeout: const Duration(milliseconds: 1500),
-                );
+          final newLanIp = await _raceLocalHealth(
+            pc,
+            timeout: lanProbeTimeout,
+          );
           if (myGen != _connectGen) return false;
           if (newLanIp != null) {
             _activeLanIp = newLanIp;
             opened = await _openSocketUri(
               Uri.parse('ws://$newLanIp:${pc.port}/ws'),
               'Connecting via Local LAN...',
+              expectedGen: myGen,
               timeout: const Duration(milliseconds: 2200),
             );
             if (myGen != _connectGen) return false;
             attemptedMode = 'local';
           }
-          if (!opened && _globalWsUrl.isNotEmpty) {
+          if (!opened && _globalWsUrl.isNotEmpty && _isValidGlobalWsUrl(_globalWsUrl)) {
             opened = await _openSocketUri(
               Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
               'Connecting via Global Cloud...',
+              expectedGen: myGen,
               timeout: const Duration(milliseconds: 6000),
             );
             if (myGen != _connectGen) return false;
@@ -3028,7 +3132,6 @@ class ConnectionService extends ChangeNotifier {
         aadText: _deviceId!,
       );
       if (myGen != _connectGen) {
-        _closeSocketOnly(notify: false);
         return false;
       }
       _channel?.sink.add(
@@ -3038,10 +3141,46 @@ class ConnectionService extends ChangeNotifier {
           'packet': helloPacket,
         }),
       );
-      final ok = await _awaitHandshake();
+      var ok = await _awaitHandshake();
       if (myGen != _connectGen) {
-        _closeSocketOnly(notify: false);
         return false;
+      }
+      // If LAN auth handshake failed, immediately try Global Cloud before waiting for retry
+      if (!ok &&
+          attemptedMode == 'local' &&
+          _globalWsUrl.isNotEmpty &&
+          _isValidGlobalWsUrl(_globalWsUrl) &&
+          _appServiceEnabled &&
+          !_manualDisconnect) {
+        final cloudOpened = await _openSocketUri(
+          Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
+          'Fallback to Global Cloud...',
+          expectedGen: myGen,
+          timeout: const Duration(milliseconds: 6000),
+        );
+        if (myGen != _connectGen) return false;
+        if (cloudOpened) {
+          _connectionMode = 'global';
+          _handshakeCompleter = Completer<bool>();
+          final fbPacket = await _security.encryptPayload(
+            aesKeyBytes: _sharedKeyBytes!,
+            data: {
+              'action': 'hello',
+              'ts': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            },
+            aadText: _deviceId!,
+          );
+          if (myGen != _connectGen) return false;
+          _channel?.sink.add(
+            jsonEncode({
+              'type': 'auth',
+              'device_id': _deviceId,
+              'packet': fbPacket,
+            }),
+          );
+          ok = await _awaitHandshake();
+          if (myGen != _connectGen) return false;
+        }
       }
       if (!ok) {
         _scheduleAutoReconnect();
@@ -3069,12 +3208,14 @@ class ConnectionService extends ChangeNotifier {
     if (!_appServiceEnabled || _connectionMode != 'global' || _pairedPc == null) {
       return;
     }
-    _localProbeTimer = Timer.periodic(const Duration(seconds: 6), (_) async {
+    final probeInterval = _activeNetworkTransport == 'cellular'
+        ? const Duration(seconds: 15)
+        : const Duration(seconds: 6);
+    _localProbeTimer = Timer.periodic(probeInterval, (_) async {
       if (!_appServiceEnabled ||
           _manualDisconnect ||
           !isOnline ||
           _connectionMode != 'global' ||
-          _activeNetworkTransport == 'cellular' ||
           _transferState.active ||
           _vlcCinemaActive ||
           _isConnecting) {
@@ -3082,7 +3223,10 @@ class ConnectionService extends ChangeNotifier {
       }
       final pc = _pairedPc;
       if (pc == null) return;
-      if (await _isLocalReachable(pc)) {
+      final timeout = _activeNetworkTransport == 'cellular'
+          ? const Duration(milliseconds: 750)
+          : const Duration(milliseconds: 1200);
+      if (await _raceLocalHealth(pc, timeout: timeout) != null) {
         _localProbeTimer?.cancel();
         _closeSocketOnly(notify: false, stopActiveMedia: false);
         unawaited(connectToSavedPc(supersede: true));
@@ -3106,9 +3250,18 @@ class ConnectionService extends ChangeNotifier {
       ),
     );
     const backoffSeconds = [2, 4, 8, 15];
-    final delaySec = backoffSeconds[_reconnectAttempts.clamp(0, backoffSeconds.length - 1)];
+    var delaySec = backoffSeconds[_reconnectAttempts.clamp(0, backoffSeconds.length - 1)];
     if (_reconnectAttempts < backoffSeconds.length - 1) {
       _reconnectAttempts++;
+    }
+    final rlUntil = _rateLimitedUntil;
+    if (rlUntil != null) {
+      final rem = rlUntil.difference(DateTime.now()).inSeconds;
+      if (rem > 0) {
+        delaySec = rem.clamp(delaySec, 60);
+      } else {
+        _rateLimitedUntil = null;
+      }
     }
     _reconnectTimer = Timer(Duration(seconds: delaySec), () {
       _recoverStuckLocks();
@@ -4453,6 +4606,9 @@ class ConnectionService extends ChangeNotifier {
 
   Future<void> unpair() async {
     _manualDisconnect = true;
+    _connectGen++;
+    _isConnecting = false;
+    _connectingStartedAt = null;
     _reconnectTimer?.cancel();
     _localProbeTimer?.cancel();
     _bootPollTimer?.cancel();
@@ -4494,6 +4650,9 @@ class ConnectionService extends ChangeNotifier {
 
   void disconnect({bool notify = true}) {
     _manualDisconnect = true;
+    _connectGen++;
+    _isConnecting = false;
+    _connectingStartedAt = null;
     _reconnectTimer?.cancel();
     _localProbeTimer?.cancel();
     _bootPollTimer?.cancel();
@@ -4566,6 +4725,7 @@ class ConnectionService extends ChangeNotifier {
   Future<bool> _openSocketUri(
     Uri uri,
     String message, {
+    required int expectedGen,
     Duration timeout = const Duration(seconds: 3),
   }) async {
     _closeSocketOnly(notify: false);
@@ -4574,12 +4734,21 @@ class ConnectionService extends ChangeNotifier {
     notifyListeners();
 
     WebSocketChannel? channel;
+    var timedOut = false;
     try {
       final connectFut = WebSocket.connect(
         uri.toString(),
         compression: CompressionOptions.compressionOff,
       );
-      var timedOut = false;
+      unawaited(
+        connectFut.then((ws) {
+          if (timedOut || expectedGen != _connectGen) {
+            try {
+              ws.close();
+            } catch (_) {}
+          }
+        }).catchError((_) {}),
+      );
       final rawWs = await connectFut.timeout(
         timeout,
         onTimeout: () {
@@ -4587,7 +4756,7 @@ class ConnectionService extends ChangeNotifier {
           throw TimeoutException('WebSocket connect timed out');
         },
       );
-      if (timedOut) {
+      if (expectedGen != _connectGen) {
         try {
           await rawWs.close();
         } catch (_) {}
@@ -4621,13 +4790,15 @@ class ConnectionService extends ChangeNotifier {
       try {
         await channel?.sink.close().timeout(const Duration(milliseconds: 400));
       } catch (_) {}
-      _status = ConnectionStatus.offline;
-      _statusMessage = !_appServiceEnabled
-          ? 'Powered OFF (All services stopped)'
-          : (_manualDisconnect
-              ? 'Disconnected'
-              : 'Waiting for laptop (auto-reconnecting)...');
-      notifyListeners();
+      if (expectedGen == _connectGen) {
+        _status = ConnectionStatus.offline;
+        _statusMessage = !_appServiceEnabled
+            ? 'Powered OFF (All services stopped)'
+            : (_manualDisconnect
+                ? 'Disconnected'
+                : 'Waiting for laptop (auto-reconnecting)...');
+        notifyListeners();
+      }
       return false;
     }
   }
@@ -4730,6 +4901,7 @@ class ConnectionService extends ChangeNotifier {
       await _applyTransferHandshake(welcome);
       _status = ConnectionStatus.online;
       _reconnectAttempts = 0;
+      _rateLimitedUntil = null;
       _bootMode = false;
       _lastServerActivity = DateTime.now();
       _lastSentPhoneWallpaperSig = '';
@@ -4772,8 +4944,10 @@ class ConnectionService extends ChangeNotifier {
       final retryMatch = RegExp(r'Retry in (\d+)s', caseSensitive: false).firstMatch(errMsg);
       if (retryMatch != null) {
         final sec = (int.tryParse(retryMatch.group(1)!) ?? 5).clamp(2, 60);
+        _rateLimitedUntil = DateTime.now().add(Duration(seconds: sec));
         _reconnectTimer?.cancel();
         _reconnectTimer = Timer(Duration(seconds: sec), () {
+          _rateLimitedUntil = null;
           if (_appServiceEnabled && !_manualDisconnect && !isOnline && _pairedPc != null) {
             unawaited(connectToSavedPc(supersede: true));
           }
@@ -4813,6 +4987,7 @@ class ConnectionService extends ChangeNotifier {
       await _applyTransferHandshake(ack);
       _status = ConnectionStatus.online;
       _reconnectAttempts = 0;
+      _rateLimitedUntil = null;
       _bootMode = false;
       _lastServerActivity = DateTime.now();
       _lastSentPhoneWallpaperSig = '';
@@ -5237,6 +5412,7 @@ class ConnectionService extends ChangeNotifier {
 
   Future<void> _sendEncrypted(JsonMap data) async {
     if (!_appServiceEnabled ||
+        !isOnline ||
         _channel == null ||
         _sharedKeyBytes == null ||
         _deviceId == null) {

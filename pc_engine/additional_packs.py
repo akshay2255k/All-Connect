@@ -22,19 +22,19 @@ PACK_CATALOG: list[dict[str, Any]] = [
     {
         "id": "volume_booster",
         "name": "Volume Booster",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "icon": "volume_up",
-        "catalog_size_bytes": 2712,
+        "catalog_size_bytes": 110313,
         "archive_name": "volume_booster_pack.zip",
-        "sha256": "ef3eefa0f6c15eb8b35d6aeefaff097bc6da4b72a9aa5887a0f0b31a8b00a4c8",
+        "sha256": "6ebb83961e8ea4af00bee207f0da41276ebde560037be1d5c1cb707cb2672271",
         "download_url": (
             "https://raw.githubusercontent.com/akshay2255k/All-Connect/"
-            "main/packs/volume_booster/v1.0.0/volume_booster_pack.zip"
+            "main/packs/volume_booster/v2.0.0/volume_booster_pack.zip"
         ),
         "description": (
-            "Boost your laptop (up to 400%) or phone (up to 300%) audio output cleanly "
-            "with real-time AI Clarity EQ, speaker-protection high-pass filtering, and "
-            "soft-limiting anti-distortion protection."
+            "Built-in native Windows Audio Engine (zero third-party apps) + Android AI Clarity Ultra! "
+            "Boost laptop audio up to 400% and phone audio up to 300% with adaptive smart loudness, "
+            "multi-band compression, vocal clarity, and brickwall anti-clipping protection."
         ),
         "where_to_access_pc": "Open the Media Controller from the bottom bar → Self Volume Boost",
         "where_to_access_mobile": "Open Media & Volume → scroll to Self Boost at the bottom",
@@ -126,7 +126,12 @@ def list_packs() -> list[dict[str, Any]]:
         pid = item["id"]
         pack_dir = PACKS_ROOT / pid
         entry = state.get(pid)
-        downloaded = bool(entry and pack_dir.is_dir() and (pack_dir / "pack_manifest.json").is_file())
+        manifest_ok = (pack_dir / "pack_manifest.json").is_file()
+        installed_ver = str((entry or {}).get("version", "0.0.0"))
+        # Auto-upgrade guard: old v1.0.0 Equalizer APO pack without native AllConnectAudioAPO.dll
+        engine_ok = (pid != "volume_booster") or (pack_dir / "AllConnectAudioAPO.dll").is_file()
+        version_ok = installed_ver == str(item["version"])
+        downloaded = bool(entry and pack_dir.is_dir() and manifest_ok and engine_ok and version_ok)
         installed_size = _dir_size_bytes(pack_dir) if downloaded else 0
         display_size = installed_size if downloaded and installed_size > 0 else int(item["catalog_size_bytes"])
         result.append(

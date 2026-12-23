@@ -772,7 +772,9 @@ class _WindowsSelfVolumeBoostCardState
     final resp = await widget.sendIpc({'action': 'get_volume_booster_state'});
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
-      final ready = resp['apo_ready'] == true ||
+      final ready = resp['engine_ready'] == true ||
+          resp['apo_ready'] == true ||
+          resp['engine_setup_done'] == true ||
           (resp['apo_installed'] == true && resp['apo_writable'] == true);
       setState(() {
         _installed = resp['installed'] == true;
@@ -822,7 +824,9 @@ class _WindowsSelfVolumeBoostCardState
     });
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
-      final ready = resp['apo_ready'] == true ||
+      final ready = resp['engine_ready'] == true ||
+          resp['apo_ready'] == true ||
+          resp['engine_setup_done'] == true ||
           (resp['apo_installed'] == true && resp['apo_writable'] == true);
       setState(() {
         _apoReady = ready;
@@ -979,7 +983,7 @@ class _WindowsSelfVolumeBoostCardState
               Icon(Icons.auto_awesome_rounded, size: 15, color: accent),
               const SizedBox(width: 6),
               Text(
-                'AI Clarity',
+                'AI Clarity Ultra',
                 style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w700,
