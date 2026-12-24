@@ -20,6 +20,7 @@ import time
 from typing import Any
 
 from app_paths import get_data_dir, is_frozen
+from notification_popup import encode_pipe_payload, decode_pipe_line
 
 DEFAULT_IPC_PORT = 8767
 PANEL_LOG_PATH = get_data_dir() / "companion_panel.log"
@@ -64,10 +65,16 @@ def is_foreground_fullscreen() -> bool:
         sh = user32.GetSystemMetrics(1)
         w = rect.right - rect.left
         h = rect.bottom - rect.top
-        # Exclude desktop/shell windows
+        # Exclude desktop/shell windows and normal maximized windows (with caption/thickframe)
         cls_buf = ctypes.create_unicode_buffer(64)
         user32.GetClassNameW(hwnd, cls_buf, 64)
         if cls_buf.value in ("Progman", "WorkerW", "Shell_TrayWnd"):
+            return False
+        GWL_STYLE = -16
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        if (style & WS_CAPTION) == WS_CAPTION or (style & WS_THICKFRAME):
             return False
         return rect.left <= 0 and rect.top <= 0 and w >= sw and h >= sh
     except Exception:
@@ -80,6 +87,11 @@ class CompanionPanelManager:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._err_fh = None
+        self._open_expected = False
+        try:
+            PANEL_OPEN_FLAG.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _ensure_worker_locked(self) -> subprocess.Popen[str] | None:
         if self._proc is not None and self._proc.poll() is None:
@@ -137,19 +149,27 @@ class CompanionPanelManager:
     def is_open(self) -> bool:
         with self._lock:
             alive = self._proc is not None and self._proc.poll() is None
-        return alive and PANEL_OPEN_FLAG.is_file()
+            if not alive:
+                self._open_expected = False
+                return False
+        return PANEL_OPEN_FLAG.is_file() or self._open_expected
 
-    def toggle(self) -> None:
+    def toggle(self) -> bool:
         if is_foreground_fullscreen():
-            return
+            return self.is_open()
+        next_state = not self.is_open()
+        self._open_expected = next_state
         self._send_cmd({"event": "toggle"})
+        return next_state
 
     def show(self) -> None:
         if is_foreground_fullscreen():
             return
+        self._open_expected = True
         self._send_cmd({"event": "show"})
 
     def hide(self) -> None:
+        self._open_expected = False
         self._send_cmd({"event": "hide"})
 
     def _send_cmd(self, payload: dict[str, Any]) -> None:
@@ -159,7 +179,7 @@ class CompanionPanelManager:
                 if proc is None or proc.stdin is None:
                     break
                 try:
-                    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    proc.stdin.write(encode_pipe_payload(payload))
                     proc.stdin.flush()
                     break
                 except Exception:
@@ -170,6 +190,11 @@ class CompanionPanelManager:
                     self._proc = None
 
     def stop(self) -> None:
+        self._open_expected = False
+        try:
+            PANEL_OPEN_FLAG.unlink(missing_ok=True)
+        except OSError:
+            pass
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -178,7 +203,7 @@ class CompanionPanelManager:
         if proc is not None:
             try:
                 if proc.stdin is not None:
-                    proc.stdin.write(json.dumps({"event": "shutdown"}) + "\n")
+                    proc.stdin.write(encode_pipe_payload({"event": "shutdown"}))
                     proc.stdin.flush()
                     proc.stdin.close()
                 proc.wait(timeout=2)
@@ -214,18 +239,33 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
     def stdin_reader() -> None:
         try:
-            for line in sys.stdin:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        msg_queue.put(obj)
-                        if obj.get("event") == "shutdown":
-                            return
-                except Exception:
-                    continue
+            buf_in = getattr(sys.stdin, "buffer", None)
+            if buf_in is not None:
+                for raw_line in buf_in:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = decode_pipe_line(line)
+                        if isinstance(obj, dict):
+                            msg_queue.put(obj)
+                            if obj.get("event") == "shutdown":
+                                return
+                    except Exception:
+                        continue
+            else:
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = decode_pipe_line(line)
+                        if isinstance(obj, dict):
+                            msg_queue.put(obj)
+                            if obj.get("event") == "shutdown":
+                                return
+                    except Exception:
+                        continue
         except Exception:
             pass
         msg_queue.put({"event": "shutdown"})
@@ -274,11 +314,20 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.setFixedSize(self._width + self._margin * 2, self._height + self._margin * 2)
             self._anim: QPropertyAnimation | None = None
             self._phone_connected = False
+            self._dnd_enabled = False
+            self._is_ringing = False
+            self._fetching = False
+            self._last_notif_sig: tuple = ()
+            self._last_auto_hide_ts = 0.0
             self._last_refresh_ts = 0.0
             self._refresh_timer = QTimer(self)
             self._refresh_timer.timeout.connect(self._fetch_state_async)
             self.dataLoaded.connect(self._apply_state)
             self.actionBanner.connect(self._show_status_hint)
+            try:
+                PANEL_OPEN_FLAG.unlink(missing_ok=True)
+            except OSError:
+                pass
             self._build_ui()
 
         def _build_ui(self) -> None:
@@ -304,6 +353,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             hdr = QHBoxLayout()
             self.phone_lbl = QLabel("All Connect", self.card)
             self.phone_lbl.setObjectName("PhoneTitle")
+            self.phone_lbl.setTextFormat(Qt.TextFormat.PlainText)
             hdr.addWidget(self.phone_lbl, 1)
 
             self.mode_badge = QLabel("OFFLINE", self.card)
@@ -323,6 +373,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             self.hint_lbl = QLabel("Ctrl+Alt+A • Quick Phone Companion", self.card)
             self.hint_lbl.setObjectName("HintLabel")
+            self.hint_lbl.setTextFormat(Qt.TextFormat.PlainText)
             root.addWidget(self.hint_lbl)
 
             # Quick Toggles Row
@@ -337,19 +388,21 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 (self.btn_wifi, "toggle_wifi"),
                 (self.btn_bt, "toggle_bluetooth"),
                 (self.btn_hotspot, "toggle_hotspot"),
-                (self.btn_dnd, "toggle_dnd"),
-                (self.btn_ring, "ring"),
+                (self.btn_dnd, "set_dnd"),
+                (self.btn_ring, "ring_phone"),
             ):
                 b.setObjectName("QuickBtn")
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
                 b.clicked.connect(lambda _, c=cmd: self._run_quick_cmd(c))
                 toggles_row.addWidget(b)
+            self.btn_hotspot.hide()
             root.addLayout(toggles_row)
 
             # Clipboard + SMS snippet bar
             clip_row = QHBoxLayout()
-            self.sms_lbl = QLabel("No recent SMS", self.card)
+            self.sms_lbl = QLabel("Offline", self.card)
             self.sms_lbl.setObjectName("SmsSnippet")
+            self.sms_lbl.setTextFormat(Qt.TextFormat.PlainText)
             self.sms_lbl.setWordWrap(True)
             clip_row.addWidget(self.sms_lbl, 1)
 
@@ -390,62 +443,62 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             root.addWidget(self.drop_zone)
 
             self.setStyleSheet(
-                f"""
-                QFrame#PanelCard {{
+                """
+                QFrame#PanelCard {
                     background-color: rgba(13, 19, 33, 245);
                     border: 1.5px solid rgba(0, 210, 184, 0.45);
                     border-radius: 18px;
-                }}
-                QLabel#PhoneTitle {{
-                    color: #F8FAFC; font-family: {font_stack}; font-size: 14px; font-weight: 800;
-                }}
-                QLabel#ModeBadge {{
+                }
+                QLabel#PhoneTitle {
+                    color: #F8FAFC; font-size: 14px; font-weight: 800;
+                }
+                QLabel#ModeBadge {
                     background-color: rgba(0, 210, 184, 0.16); color: #00D2B8;
                     border-radius: 8px; padding: 2px 7px; font-size: 10px; font-weight: 800;
-                }}
-                QLabel#BattLabel {{
+                }
+                QLabel#BattLabel {
                     color: #CBD5E1; font-size: 11px; font-weight: 700;
-                }}
-                QLabel#HintLabel {{
-                    color: #64748B; font-family: {font_stack}; font-size: 11px;
-                }}
-                QLabel#SectionHdr {{
+                }
+                QLabel#HintLabel {
+                    color: #64748B; font-size: 11px;
+                }
+                QLabel#SectionHdr {
                     color: #94A3B8; font-size: 10px; font-weight: 800; letter-spacing: 0.8px;
-                }}
-                QLabel#SmsSnippet {{
-                    color: #CBD5E1; font-family: {font_stack}; font-size: 11px;
-                }}
-                QPushButton#CloseBtn {{
+                }
+                QLabel#SmsSnippet {
+                    color: #CBD5E1; font-size: 11px;
+                }
+                QPushButton#CloseBtn {
                     background-color: rgba(148,163,184,0.14); color: #94A3B8;
                     border: none; border-radius: 12px; font-weight: 700;
-                }}
-                QPushButton#CloseBtn:hover {{
+                }
+                QPushButton#CloseBtn:hover {
                     background-color: rgba(239,68,68,0.25); color: #F87171;
-                }}
-                QPushButton#QuickBtn {{
+                }
+                QPushButton#QuickBtn {
                     background-color: #161F33; color: #E2E8F0;
                     border: 1px solid rgba(148,163,184,0.22); border-radius: 9px;
-                    padding: 6px 8px; font-family: {font_stack}; font-size: 11px; font-weight: 700;
-                }}
-                QPushButton#QuickBtn:hover {{
+                    padding: 6px 8px; font-size: 11px; font-weight: 700;
+                }
+                QPushButton#QuickBtn:hover {
                     border-color: #00D2B8; color: #00D2B8;
-                }}
-                QPushButton#AccentBtn {{
+                }
+                QPushButton#AccentBtn {
                     background-color: #00D2B8; color: #061311; border: none;
                     border-radius: 9px; padding: 6px 10px; font-size: 11px; font-weight: 800;
-                }}
-                QFrame#NotifItem {{
+                }
+                QFrame#NotifItem {
                     background-color: #141D30; border: 1px solid rgba(148,163,184,0.18);
                     border-radius: 12px;
-                }}
-                QFrame#DropZone {{
+                }
+                QFrame#DropZone {
                     background-color: rgba(0, 210, 184, 0.08);
                     border: 1.5px dashed rgba(0, 210, 184, 0.5);
                     border-radius: 12px;
-                }}
-                QLabel#DropLabel {{
-                    color: #00D2B8; font-family: {font_stack}; font-size: 11.5px; font-weight: 700;
-                }}
+                }
+                QLabel#DropLabel {
+                    color: #00D2B8; font-size: 11.5px; font-weight: 700;
+                }
                 """
             )
 
@@ -454,8 +507,10 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
         def _run_quick_cmd(self, cmd: str) -> None:
             def worker() -> None:
-                if cmd == "ring":
-                    res = _ipc_call({"action": "phone_control", "command": "ring", "ring": True}, ipc_port=ipc_port)
+                if cmd == "ring_phone":
+                    res = _ipc_call({"action": "phone_control", "command": "ring_phone", "ring": not self._is_ringing}, ipc_port=ipc_port)
+                elif cmd == "set_dnd":
+                    res = _ipc_call({"action": "phone_control", "command": "set_dnd", "enabled": not self._dnd_enabled}, ipc_port=ipc_port)
                 else:
                     res = _ipc_call({"action": "phone_control", "command": cmd}, ipc_port=ipc_port)
                 msg = str(res.get("message") or ("Done" if res.get("ok") else "Failed"))
@@ -474,7 +529,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
         def _on_files_dropped(self, paths: list[str]) -> None:
             def worker() -> None:
                 res = _ipc_call(
-                    {"action": "send_files_to_phone", "paths": paths},
+                    {"action": "send_files", "paths": paths},
                     ipc_port=ipc_port,
                     timeout=15.0,
                 )
@@ -483,12 +538,34 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             threading.Thread(target=worker, daemon=True).start()
 
         def _fetch_state_async(self) -> None:
+            if self._fetching:
+                return
+            self._fetching = True
+
             def worker() -> None:
-                st = _ipc_call({"action": "get_status"}, ipc_port=ipc_port, timeout=3.0)
-                notifs = _ipc_call({"action": "get_notifications"}, ipc_port=ipc_port, timeout=3.0)
-                self.dataLoaded.emit({"status": st, "notifs": notifs})
+                try:
+                    st = _ipc_call({"action": "get_status", "omit_wallpaper": True}, ipc_port=ipc_port, timeout=3.0)
+                    notifs = _ipc_call({"action": "get_notifications"}, ipc_port=ipc_port, timeout=3.0)
+                    self.dataLoaded.emit({"status": st, "notifs": notifs})
+                finally:
+                    self._fetching = False
 
             threading.Thread(target=worker, daemon=True).start()
+
+        def _style_toggle_btn(self, btn: QPushButton, active: bool, accent: str = "#00D2B8") -> None:
+            if active:
+                btn.setStyleSheet(
+                    f"background-color: rgba(0,210,184,0.18); color: {accent}; "
+                    f"border: 1px solid {accent}; border-radius: 9px; padding: 6px 8px; font-size: 11px; font-weight: 800;"
+                )
+            else:
+                btn.setStyleSheet("")
+
+        def _has_active_reply_input(self) -> bool:
+            for inp in self.notif_container.findChildren(QLineEdit):
+                if inp.hasFocus() or inp.text().strip():
+                    return True
+            return False
 
         def _apply_state(self, bundle: dict[str, Any]) -> None:
             st = bundle.get("status") or {}
@@ -500,9 +577,50 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.mode_badge.setText(mode if self._phone_connected else "OFFLINE")
             batt = ps.get("battery_percent")
             chg = " ⚡" if ps.get("is_charging") else ""
-            self.batt_lbl.setText(f"{batt}%{chg}" if isinstance(batt, (int, float)) else "--%")
+            if self._phone_connected and isinstance(batt, (int, float)) and batt > 0:
+                self.batt_lbl.setText(f"{int(batt)}%{chg}")
+            else:
+                self.batt_lbl.setText("--%")
+
+            wifi_on = bool(ps.get("wifi_connected"))
+            bt_on = bool(ps.get("bluetooth_connected"))
+            hs_on = bool(ps.get("hotspot_enabled"))
+            self._dnd_enabled = bool(ps.get("dnd_enabled"))
+            self._is_ringing = bool(ps.get("is_ringing"))
+            self._style_toggle_btn(self.btn_wifi, self._phone_connected and wifi_on)
+            self._style_toggle_btn(self.btn_bt, self._phone_connected and bt_on, "#3B82F6")
+            if self._phone_connected and hs_on:
+                self.btn_hotspot.show()
+                self._style_toggle_btn(self.btn_hotspot, True, "#F59E0B")
+            else:
+                self.btn_hotspot.hide()
+            self._style_toggle_btn(self.btn_dnd, self._phone_connected and self._dnd_enabled, "#A855F7")
+            self.btn_ring.setText("Stop Ring" if self._is_ringing else "Ring")
+            self._style_toggle_btn(self.btn_ring, self._phone_connected and self._is_ringing, "#EF4444")
 
             notifs_raw = (bundle.get("notifs") or {}).get("notifications") or []
+            sms_snip = ""
+            for n in notifs_raw:
+                pkg = str(n.get("package_name") or "").lower()
+                aname = str(n.get("app_name") or "").lower()
+                if "messaging" in pkg or "sms" in aname or "messages" in aname:
+                    t = str(n.get("title") or "").strip()
+                    b = str(n.get("text") or "").strip()
+                    sms_snip = f"SMS • {t}: {b}" if t else f"SMS • {b}"
+                    break
+            if sms_snip:
+                self.sms_lbl.setText(sms_snip[:70] + ("..." if len(sms_snip) > 70 else ""))
+            else:
+                self.sms_lbl.setText("Connected • Ready" if self._phone_connected else "Offline")
+
+            sig = tuple(
+                (str(n.get("id") or ""), str(n.get("notif_key") or ""), str(n.get("title") or ""), str(n.get("text") or ""))
+                for n in notifs_raw[:5]
+            )
+            if sig == self._last_notif_sig or self._has_active_reply_input():
+                return
+            self._last_notif_sig = sig
+
             while self.notif_layout.count() > 1:
                 it = self.notif_layout.takeAt(0)
                 if it.widget() is not None:
@@ -649,6 +767,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
         def changeEvent(self, event) -> None:
             if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+                if self.isVisible():
+                    self._last_auto_hide_ts = time.monotonic()
                 self.hide_panel()
             super().changeEvent(event)
 
@@ -665,6 +785,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     return
                 if ev == "toggle":
                     if panel.isVisible():
+                        panel.hide_panel()
+                    elif (time.monotonic() - panel._last_auto_hide_ts) < 0.35:
                         panel.hide_panel()
                     else:
                         panel.show_panel()

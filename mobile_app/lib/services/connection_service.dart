@@ -157,6 +157,7 @@ class ConnectionService extends ChangeNotifier {
   bool _handlingNetworkSwitch = false;
   DateTime? _networkSwitchStartedAt;
   bool _syncingCallsData = false;
+  DateTime? _lastContactsSyncAt;
   Map<String, dynamic>? _latestScreenArgs;
   bool _screenSendLoopRunning = false;
   int _screenSlowStreak = 0;
@@ -544,6 +545,8 @@ class ConnectionService extends ChangeNotifier {
       _connectingStartedAt = null;
       _reconnectTimer?.cancel();
       _localProbeTimer?.cancel();
+      _bootPollTimer?.cancel();
+      _stopFirebaseDeviceWatch();
       _statusMessage = 'Shutting down All Connect...';
       _closeSocketOnly(notify: false);
       notifyListeners();
@@ -612,7 +615,7 @@ class ConnectionService extends ChangeNotifier {
   Future<void> _sendPhoneTelemetry() async {
     if (!isOnline || !_appServiceEnabled) return;
     try {
-      final caps = await refreshDeviceCapabilities();
+      final caps = _deviceCapabilities;
       final raw = await _nativeChannel.invokeMethod<dynamic>(
         'getPhoneTelemetry',
       );
@@ -777,6 +780,11 @@ class ConnectionService extends ChangeNotifier {
           'message': msg,
         });
         unawaited(_sendPhoneTelemetry());
+        Future<void>.delayed(const Duration(milliseconds: 1200), () {
+          if (isOnline && _appServiceEnabled) {
+            unawaited(_sendPhoneTelemetry());
+          }
+        });
       } catch (e) {
         await _sendEncrypted({
           'action': 'control_ack',
@@ -861,12 +869,15 @@ class ConnectionService extends ChangeNotifier {
         final msg = res['message']?.toString() ?? '';
         if (msg.isNotEmpty) {
           _emitFeedback(msg);
+          unawaited(_sendEncrypted({'action': 'control_ack', 'ok': false, 'message': msg}));
         }
       }
-      final latestState =
-          await _nativeChannel.invokeMethod<dynamic>('getCallState');
-      if (latestState is Map) {
-        await _sendCallStateUpdate(Map<String, dynamic>.from(latestState));
+      if (cmd != 'answer_on_pc') {
+        final latestState =
+            await _nativeChannel.invokeMethod<dynamic>('getCallState');
+        if (latestState is Map) {
+          await _sendCallStateUpdate(Map<String, dynamic>.from(latestState));
+        }
       }
     } catch (_) {}
 
@@ -907,8 +918,10 @@ class ConnectionService extends ChangeNotifier {
         if (_lastTouchHintAt == null ||
             now.difference(_lastTouchHintAt!).inSeconds >= 8) {
           _lastTouchHintAt = now;
-          const hint =
-              'Enable "All Connect Remote Control" in Phone Accessibility Settings for PC touch & nav';
+          final remoteState = _deviceCapabilities['accessibility_remote_state']?.toString();
+          final hint = remoteState == 'not_working'
+              ? 'All Connect Remote Control is stuck in Android Accessibility — toggle it OFF then ON again.'
+              : 'Enable "All Connect Remote Control" in Phone Accessibility Settings for PC touch & nav';
           _emitFeedback(hint);
           if (isOnline) {
             unawaited(
@@ -2022,7 +2035,7 @@ class ConnectionService extends ChangeNotifier {
       }
     } else if (call.method == 'onPhoneNotificationRemoved') {
       final args = call.arguments;
-      if (args is Map && isOnline) {
+      if (args is Map && isOnline && _notificationSyncEnabled) {
         final notifKey = ((args['notifKey'] as String?) ?? '').trim();
         if (notifKey.isNotEmpty) {
           unawaited(_sendEncrypted({
@@ -2793,7 +2806,12 @@ class ConnectionService extends ChangeNotifier {
         unawaited(
           _sendPhoneWallpaper(force: _lastSentPhoneWallpaperSig.isEmpty),
         );
-        unawaited(_sendContactsAndCallLog());
+        final lastSyncAt = _lastContactsSyncAt;
+        if (lastSyncAt == null ||
+            DateTime.now().difference(lastSyncAt).inMinutes >= 5) {
+          _lastContactsSyncAt = DateTime.now();
+          unawaited(_sendContactsAndCallLog());
+        }
         Future<void>.delayed(
           const Duration(milliseconds: 250),
           () => syncPhoneClipboardNow(),
@@ -3256,7 +3274,7 @@ class ConnectionService extends ChangeNotifier {
           if (myGen != _connectGen) return false;
         }
       }
-      if (!ok) {
+      if (!ok && (_reconnectTimer == null || !_reconnectTimer!.isActive)) {
         _scheduleAutoReconnect();
       }
       return ok;
@@ -4318,10 +4336,15 @@ class ConnectionService extends ChangeNotifier {
       final comp = Completer<JsonMap>();
       _unlockEnrollCompleter = comp;
 
+      final phoneDevName = (_deviceCapabilities['device_model'] ??
+              _deviceCapabilities['device_name'] ??
+              '')
+          .toString()
+          .trim();
       await _sendEncrypted({
         'action': 'enroll_unlock_device',
         'public_key_spki_b64': spkiB64,
-        'device_name': _pairedPc?.pcName ?? 'Android Phone',
+        'device_name': phoneDevName.isNotEmpty ? phoneDevName : 'Android Phone',
       });
 
       return await comp.future.timeout(
@@ -4572,57 +4595,59 @@ class ConnectionService extends ChangeNotifier {
     }
 
     if (lanIps.isNotEmpty && !anyCandidateResponded) {
-      Socket? sock;
-      try {
-        sock = await Socket.connect(
-          lanIps.first,
-          8769,
-          timeout: const Duration(seconds: 2),
-        );
-        final lineIter = StreamIterator<String>(
-          utf8.decoder.bind(sock).transform(const LineSplitter()),
-        );
-        sock.write('${jsonEncode({'type': 'unlock_hello', 'device_id': devId})}\n');
-        await sock.flush();
-        if (await lineIter.moveNext().timeout(const Duration(seconds: 4))) {
-          final helloResp = jsonDecode(lineIter.current);
-          if (helloResp is Map && helloResp['type'] == 'challenge') {
-            final nonceB64 = (helloResp['nonce_b64'] ?? '').toString();
-            final pcId = (helloResp['pc_id'] ?? '').toString();
-            final ts = (helloResp['ts'] as num?)?.toInt() ?? 0;
-            final nonceBytes = base64Decode(nonceB64);
-            final metaBytes = utf8.encode('$pcId$devId$ts');
-            final challengeBytes =
-                Uint8List(nonceBytes.length + metaBytes.length)
-                  ..setRange(0, nonceBytes.length, nonceBytes)
-                  ..setRange(
-                    nonceBytes.length,
-                    nonceBytes.length + metaBytes.length,
-                    metaBytes,
-                  );
-            final signRes = await _nativeChannel.invokeMethod<dynamic>(
-              'signUnlockChallenge',
-              {'challenge': challengeBytes, 'pc_name': pc.pcName},
-            );
-            if (signRes is Map && signRes['ok'] == true) {
-              final sigB64 = (signRes['signature_b64'] ?? '').toString();
-              sock.write('${jsonEncode({'type': 'unlock_proof', 'signature_b64': sigB64})}\n');
-              await sock.flush();
-              if (await lineIter.moveNext().timeout(const Duration(seconds: 7))) {
-                final fin = jsonDecode(lineIter.current);
-                if (fin is Map && fin['ok'] == true) {
-                  await _onUnlockSucceeded(pc.pcName, wasOffline: !isOnline);
-                  return (true, 'Unlock signal sent to ${pc.pcName}!');
+      for (final ip in lanIps.take(4)) {
+        Socket? sock;
+        try {
+          sock = await Socket.connect(
+            ip,
+            8769,
+            timeout: const Duration(seconds: 2),
+          );
+          final lineIter = StreamIterator<String>(
+            utf8.decoder.bind(sock).transform(const LineSplitter()),
+          );
+          sock.write('${jsonEncode({'type': 'unlock_hello', 'device_id': devId})}\n');
+          await sock.flush();
+          if (await lineIter.moveNext().timeout(const Duration(seconds: 4))) {
+            final helloResp = jsonDecode(lineIter.current);
+            if (helloResp is Map && helloResp['type'] == 'challenge') {
+              final nonceB64 = (helloResp['nonce_b64'] ?? '').toString();
+              final pcId = (helloResp['pc_id'] ?? '').toString();
+              final ts = (helloResp['ts'] as num?)?.toInt() ?? 0;
+              final nonceBytes = base64Decode(nonceB64);
+              final metaBytes = utf8.encode('$pcId$devId$ts');
+              final challengeBytes =
+                  Uint8List(nonceBytes.length + metaBytes.length)
+                    ..setRange(0, nonceBytes.length, nonceBytes)
+                    ..setRange(
+                      nonceBytes.length,
+                      nonceBytes.length + metaBytes.length,
+                      metaBytes,
+                    );
+              final signRes = await _nativeChannel.invokeMethod<dynamic>(
+                'signUnlockChallenge',
+                {'challenge': challengeBytes, 'pc_name': pc.pcName},
+              );
+              if (signRes is Map && signRes['ok'] == true) {
+                final sigB64 = (signRes['signature_b64'] ?? '').toString();
+                sock.write('${jsonEncode({'type': 'unlock_proof', 'signature_b64': sigB64})}\n');
+                await sock.flush();
+                if (await lineIter.moveNext().timeout(const Duration(seconds: 7))) {
+                  final fin = jsonDecode(lineIter.current);
+                  if (fin is Map && fin['ok'] == true) {
+                    await _onUnlockSucceeded(pc.pcName, wasOffline: !isOnline);
+                    return (true, 'Unlock signal sent to ${pc.pcName}!');
+                  }
                 }
               }
             }
           }
+        } catch (_) {
+        } finally {
+          try {
+            sock?.destroy();
+          } catch (_) {}
         }
-      } catch (_) {
-      } finally {
-        try {
-          sock?.destroy();
-        } catch (_) {}
       }
     }
 
@@ -4679,6 +4704,12 @@ class ConnectionService extends ChangeNotifier {
   }
 
   Future<void> unpair() async {
+    if (isOnline) {
+      try {
+        await _sendEncrypted({'action': 'phone_unpaired'});
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      } catch (_) {}
+    }
     _manualDisconnect = true;
     _connectGen++;
     _isConnecting = false;
@@ -4693,6 +4724,9 @@ class ConnectionService extends ChangeNotifier {
     await _prefsStorage.delete(key: 'global_ws_url');
     await _prefsStorage.delete(key: 'boot_unlock_url');
     await _prefsStorage.delete(key: 'firebase_db_url');
+    await _prefsStorage.delete(key: 'biometric_unlock_enrolled');
+    await _prefsStorage.delete(key: 'transfer_key');
+    await _prefsStorage.delete(key: 'cached_toggles');
     try {
       await _nativeChannel.invokeMethod<bool>('clearTransferConfig');
     } catch (_) {}
@@ -4701,6 +4735,11 @@ class ConnectionService extends ChangeNotifier {
     _activeLanIp = '';
     _bootUnlockUrl = '';
     _bootMode = false;
+    _unlockEnrolled = false;
+    _pcBtMac = '';
+    _pcBtName = '';
+    _pcBtBonded = false;
+    _deviceCapabilities = const {};
     _scopedCinemaToken = '';
     _scopedCinemaMediaId = '';
     _toggles = {};
@@ -4730,6 +4769,7 @@ class ConnectionService extends ChangeNotifier {
     _reconnectTimer?.cancel();
     _localProbeTimer?.cancel();
     _bootPollTimer?.cancel();
+    _stopFirebaseDeviceWatch();
     _statusMessage = 'Disconnected';
     _closeSocketOnly(notify: notify);
     unawaited(_stopKeepAliveService());
@@ -5015,6 +5055,14 @@ class ConnectionService extends ChangeNotifier {
       _statusMessage = errMsg;
       _finishHandshake(false);
       _closeSocketOnly(notify: true, stopActiveMedia: false);
+      if (errMsg.toLowerCase().contains('unauthorized device')) {
+        _reconnectTimer?.cancel();
+        _reconnectTimer = null;
+        _rateLimitedUntil = null;
+        _statusMessage = 'Unpaired on PC — Scan QR to reconnect';
+        notifyListeners();
+        return;
+      }
       final retryMatch = RegExp(r'Retry in (\d+)s', caseSensitive: false).firstMatch(errMsg);
       if (retryMatch != null) {
         final sec = (int.tryParse(retryMatch.group(1)!) ?? 5).clamp(2, 60);
@@ -5111,10 +5159,12 @@ class ConnectionService extends ChangeNotifier {
       final action = payload['action'] as String?;
 
       if (action == 'heartbeat_ack') {
+        var changed = false;
         final nextMode = (payload['mode'] as String?) ?? _connectionMode;
         if (nextMode != _connectionMode) {
           final prevMode = _connectionMode;
           _connectionMode = nextMode;
+          changed = true;
           if (_connectionMode == 'global') {
             _startLocalReturnProbe();
           } else {
@@ -5127,9 +5177,18 @@ class ConnectionService extends ChangeNotifier {
             }
           }
         }
+        final prevBatt = _laptopBatteryPercent;
+        final prevChg = _laptopIsCharging;
         _applyLaptopBattery(payload['laptop_battery']);
+        if (prevBatt != _laptopBatteryPercent || prevChg != _laptopIsCharging) {
+          changed = true;
+        }
         if (payload.containsKey('pc_locked')) {
-          _pcLocked = payload['pc_locked'] == true;
+          final nextLocked = payload['pc_locked'] == true;
+          if (nextLocked != _pcLocked) {
+            _pcLocked = nextLocked;
+            changed = true;
+          }
         }
         if (payload['local_ips'] is List) {
           unawaited(_applyDeviceGatewayMetadata({
@@ -5139,8 +5198,13 @@ class ConnectionService extends ChangeNotifier {
         }
         unawaited(_applyGlobalUrl(payload['global_ws_url']));
         unawaited(_applyFirebaseUrl(payload['firebase_db_url']));
-        _status = ConnectionStatus.online;
-        notifyListeners();
+        if (_status != ConnectionStatus.online) {
+          _status = ConnectionStatus.online;
+          changed = true;
+        }
+        if (changed) {
+          notifyListeners();
+        }
       } else if (action == 'phone_fs_request') {
         unawaited(_handlePhoneFsRequest(payload));
       } else if (action == 'sms_request') {
@@ -5484,9 +5548,11 @@ class ConnectionService extends ChangeNotifier {
         }
       } else if (action == 'error') {
         final err = (payload['message'] as String?) ?? 'Server error';
-        _statusMessage = err;
         _emitFeedback(err);
-        notifyListeners();
+        if (!isOnline) {
+          _statusMessage = err;
+          notifyListeners();
+        }
       }
     } catch (_) {
       // Ignore tampered or unreadable packets

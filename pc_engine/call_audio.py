@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import queue
 import re
 import sys
 import threading
 import time
+
+_SD_INIT_LOCK = threading.Lock()
 
 
 def _clean_device_label(raw_name: str, fallback: str) -> str:
@@ -218,7 +221,11 @@ class CallAudioBridge:
         self._input_label = ""
         self._hfp_available = False
         self._last_error = ""
+        self._muted = False
         self._streams: list = []
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
 
     @property
     def is_active(self) -> bool:
@@ -266,6 +273,7 @@ class CallAudioBridge:
 
     @staticmethod
     def _is_bluetooth_headset_name(name_lower: str) -> bool:
+        name_lower = (name_lower or "").lower()
         bt_markers = (
             "bluetooth",
             "bth",
@@ -315,9 +323,11 @@ class CallAudioBridge:
             "microphone array",
             "stereo mix",
         )
+        if any(m in name_lower for m in bt_markers):
+            return True
         if any(b in name_lower for b in builtin_markers):
             return False
-        return any(m in name_lower for m in bt_markers)
+        return False
 
     @classmethod
     def _format_target_label(cls, name: str, is_capture: bool) -> str:
@@ -553,11 +563,12 @@ class CallAudioBridge:
             import sounddevice as sd
 
             if not self._active and not self._streams:
-                try:
-                    sd._terminate()
-                    sd._initialize()
-                except Exception:
-                    pass
+                with _SD_INIT_LOCK:
+                    try:
+                        sd._terminate()
+                        sd._initialize()
+                    except Exception:
+                        pass
             sel = self._select_devices(
                 sd,
                 phone_name or self._phone_name,
@@ -666,9 +677,9 @@ class CallAudioBridge:
             self._worker_thread = t
             t.start()
 
-        deadline = time.monotonic() + 2.2
+        deadline = time.monotonic() + 3.2
         while time.monotonic() < deadline:
-            if self._streams or self._last_error or not self._active:
+            if self._streams or not self._active:
                 break
             time.sleep(0.05)
 
@@ -745,81 +756,103 @@ class CallAudioBridge:
 
         t_out_ch = min(2, max(1, int(t_out_dev.get("max_output_channels") or 1)))
         t_in_ch = min(2, max(1, int(t_in_dev.get("max_input_channels") or 1)))
+        hfp_in_max = max(1, int(hfp_in_dev.get("max_input_channels") or 1))
+        hfp_out_max = max(1, int(hfp_out_dev.get("max_output_channels") or 1))
         hfp_in_ch = 1
         hfp_out_ch = 1
 
-        downlink_q: queue.Queue = queue.Queue(maxsize=8)
-        uplink_q: queue.Queue = queue.Queue(maxsize=8)
-        down_carry = np.empty(0, dtype=np.float32)
-        up_carry = np.empty(0, dtype=np.float32)
+        downlink_q: deque = deque(maxlen=12)
+        uplink_q: deque = deque(maxlen=12)
+        down_buf = np.zeros(0, dtype=np.float32)
+        up_buf = np.zeros(0, dtype=np.float32)
 
-        def push_nonblocking(q: queue.Queue, chunk) -> None:
+        def push_nonblocking(q: deque, chunk) -> None:
             try:
-                if q.full():
-                    try:
-                        q.get_nowait()
-                    except queue.Empty:
-                        pass
-                q.put_nowait(chunk)
+                q.append(chunk)
             except Exception:
                 pass
+
+        def pop_samples(q: deque, carry, frames: int, out_mono):
+            pos = 0
+            if len(carry) > 0:
+                take = min(len(carry), frames)
+                out_mono[:take] = carry[:take]
+                carry = carry[take:]
+                pos += take
+            while pos < frames:
+                try:
+                    nxt = q.popleft()
+                except IndexError:
+                    break
+                need = frames - pos
+                if len(nxt) <= need:
+                    out_mono[pos:pos + len(nxt)] = nxt
+                    pos += len(nxt)
+                else:
+                    out_mono[pos:frames] = nxt[:need]
+                    carry = nxt[need:]
+                    pos = frames
+            if pos < frames:
+                out_mono[pos:frames] = 0.0
+            return carry
 
         def on_hfp_in(indata, frames, time_info, status):
             mono = self._resample_mono(indata[:, 0], hfp_in_sr, t_out_sr)
             push_nonblocking(downlink_q, mono)
 
         def on_target_out(outdata, frames, time_info, status):
-            nonlocal down_carry
-            while len(down_carry) < frames:
-                try:
-                    nxt = downlink_q.get_nowait()
-                    down_carry = np.concatenate((down_carry, nxt)) if len(down_carry) else nxt
-                except queue.Empty:
-                    break
-            if len(down_carry) >= frames:
-                chunk = down_carry[:frames]
-                down_carry = down_carry[frames:]
-            elif len(down_carry) > 0:
-                chunk = np.pad(down_carry, (0, frames - len(down_carry)))
-                down_carry = np.empty(0, dtype=np.float32)
-            else:
-                chunk = np.zeros(frames, dtype=np.float32)
+            nonlocal down_buf
+            chunk = np.empty(frames, dtype=np.float32)
+            down_buf = pop_samples(downlink_q, down_buf, frames, chunk)
             for c in range(outdata.shape[1]):
                 outdata[:, c] = chunk
 
         def on_target_in(indata, frames, time_info, status):
+            if self._muted:
+                out_len = max(1, int(round(frames * (hfp_out_sr / max(1.0, t_in_sr)))))
+                push_nonblocking(uplink_q, np.zeros(out_len, dtype=np.float32))
+                return
             mono = self._resample_mono(indata, t_in_sr, hfp_out_sr)
             push_nonblocking(uplink_q, mono)
 
         def on_hfp_out(outdata, frames, time_info, status):
-            nonlocal up_carry
-            while len(up_carry) < frames:
-                try:
-                    nxt = uplink_q.get_nowait()
-                    up_carry = np.concatenate((up_carry, nxt)) if len(up_carry) else nxt
-                except queue.Empty:
-                    break
-            if len(up_carry) >= frames:
-                chunk = up_carry[:frames]
-                up_carry = up_carry[frames:]
-            elif len(up_carry) > 0:
-                chunk = np.pad(up_carry, (0, frames - len(up_carry)))
-                up_carry = np.empty(0, dtype=np.float32)
-            else:
-                chunk = np.zeros(frames, dtype=np.float32)
-            outdata[:, 0] = chunk
+            nonlocal up_buf
+            if self._muted:
+                outdata.fill(0.0)
+                return
+            chunk = np.empty(frames, dtype=np.float32)
+            up_buf = pop_samples(uplink_q, up_buf, frames, chunk)
+            for c in range(outdata.shape[1]):
+                outdata[:, c] = chunk
 
         opened = []
         try:
-            st_hfp_in = sd.InputStream(
-                device=hfp_in_idx,
-                samplerate=hfp_in_sr,
-                channels=hfp_in_ch,
-                dtype="float32",
-                blocksize=max(160, int(round(hfp_in_sr * 0.02))),
-                latency="low",
-                callback=on_hfp_in,
-            )
+            st_hfp_in = None
+            for ch_try in (min(2, hfp_in_max), 1) if hfp_in_max > 1 else (1,):
+                try:
+                    st_hfp_in = sd.InputStream(
+                        device=hfp_in_idx,
+                        samplerate=hfp_in_sr,
+                        channels=ch_try,
+                        dtype="float32",
+                        blocksize=max(160, int(round(hfp_in_sr * 0.02))),
+                        latency="low",
+                        callback=on_hfp_in,
+                    )
+                    hfp_in_ch = ch_try
+                    break
+                except Exception:
+                    st_hfp_in = None
+            if st_hfp_in is None:
+                st_hfp_in = sd.InputStream(
+                    device=hfp_in_idx,
+                    samplerate=hfp_in_sr,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=max(160, int(round(hfp_in_sr * 0.02))),
+                    latency="low",
+                    callback=on_hfp_in,
+                )
             opened.append(st_hfp_in)
             st_t_out = sd.OutputStream(
                 device=t_out_idx,
@@ -841,15 +874,32 @@ class CallAudioBridge:
                 callback=on_target_in,
             )
             opened.append(st_t_in)
-            st_hfp_out = sd.OutputStream(
-                device=hfp_out_idx,
-                samplerate=hfp_out_sr,
-                channels=hfp_out_ch,
-                dtype="float32",
-                blocksize=max(160, int(round(hfp_out_sr * 0.02))),
-                latency="low",
-                callback=on_hfp_out,
-            )
+            st_hfp_out = None
+            for ch_try in (1, min(2, hfp_out_max)) if hfp_out_max > 1 else (1,):
+                try:
+                    st_hfp_out = sd.OutputStream(
+                        device=hfp_out_idx,
+                        samplerate=hfp_out_sr,
+                        channels=ch_try,
+                        dtype="float32",
+                        blocksize=max(160, int(round(hfp_out_sr * 0.02))),
+                        latency="low",
+                        callback=on_hfp_out,
+                    )
+                    hfp_out_ch = ch_try
+                    break
+                except Exception:
+                    st_hfp_out = None
+            if st_hfp_out is None:
+                st_hfp_out = sd.OutputStream(
+                    device=hfp_out_idx,
+                    samplerate=hfp_out_sr,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=max(160, int(round(hfp_out_sr * 0.02))),
+                    latency="low",
+                    callback=on_hfp_out,
+                )
             opened.append(st_hfp_out)
 
             for st in opened:
@@ -886,11 +936,12 @@ class CallAudioBridge:
 
         while not self._stop_evt.is_set():
             self._close_streams()
-            try:
-                sd._terminate()
-                sd._initialize()
-            except Exception:
-                pass
+            with _SD_INIT_LOCK:
+                try:
+                    sd._terminate()
+                    sd._initialize()
+                except Exception:
+                    pass
 
             ok, err = self._open_pair_streams(sd, self._phone_name)
             if not ok:

@@ -80,7 +80,7 @@ object VolumeBoosterEngine {
             "max_boost_percent" to 500,
             "ai_clarity" to clarity,
             "gain_db" to (if (enabled) percentToMillibels(pct) / 100.0 else 0.0),
-            "active" to (enabled && pct > 100 && activeSessions > 0),
+            "active" to (enabled && (pct > 100 || clarity) && (activeSessions > 0 || dynamics.values.any { try { it.enabled } catch (_: Exception) { false } })),
             "attached_sessions" to activeSessions
         )
     }
@@ -91,18 +91,26 @@ object VolumeBoosterEngine {
         val pct = prefs.getInt(KEY_BOOST, 100).coerceIn(100, 500)
         val clarity = prefs.getBoolean(KEY_CLARITY, true)
         currentEnabled = enabled
-        if (enabled && pct > 100) {
+        currentBoostPercent = pct
+        currentAiClarity = clarity
+        if (enabled && (pct > 100 || clarity)) {
             dspExecutor.execute {
-                setBoost(context, pct, clarity, true)
+                synchronized(lock) {
+                    if (currentEnabled && (currentBoostPercent > 100 || currentAiClarity)) {
+                        attachToSession(0, currentBoostPercent, currentAiClarity)
+                        registerPlaybackCallback(context.applicationContext)
+                        boostActivePlaybackSessions(context.applicationContext, currentBoostPercent, currentAiClarity)
+                    }
+                }
             }
         }
     }
 
     fun attachControlSession(context: Context, sessionId: Int) {
-        if (sessionId <= 0 || !currentEnabled || currentBoostPercent <= 100) return
+        if (sessionId <= 0 || !currentEnabled || (currentBoostPercent <= 100 && !currentAiClarity)) return
         dspExecutor.execute {
             synchronized(lock) {
-                if (currentEnabled && currentBoostPercent > 100) {
+                if (currentEnabled && (currentBoostPercent > 100 || currentAiClarity)) {
                     attachToSession(sessionId, currentBoostPercent, currentAiClarity)
                 }
             }
@@ -152,7 +160,7 @@ object VolumeBoosterEngine {
             .apply()
 
         if (!nextEnabled) {
-            releaseAll(appCtx)
+            dspExecutor.execute { releaseAll(appCtx) }
             return mapOf(
                 "ok" to true,
                 "enabled" to false,
@@ -166,14 +174,14 @@ object VolumeBoosterEngine {
             )
         }
 
-        if (clamped <= 100) {
-            releaseAll(appCtx)
+        if (clamped <= 100 && !aiClarity) {
+            dspExecutor.execute { releaseAll(appCtx) }
             return mapOf(
                 "ok" to true,
                 "enabled" to true,
                 "boost_percent" to 100,
                 "max_boost_percent" to 500,
-                "ai_clarity" to aiClarity,
+                "ai_clarity" to false,
                 "gain_db" to 0.0,
                 "active" to false,
                 "attached_sessions" to 0,
@@ -181,29 +189,31 @@ object VolumeBoosterEngine {
             )
         }
 
-        var attachedOk = 0
-        synchronized(lock) {
-            if (attachToSession(0, clamped, aiClarity)) attachedOk++
-            registerPlaybackCallback(appCtx)
-            attachedOk += boostActivePlaybackSessions(appCtx, clamped, aiClarity)
+        dspExecutor.execute {
+            synchronized(lock) {
+                if (currentEnabled && (currentBoostPercent > 100 || currentAiClarity)) {
+                    attachToSession(0, currentBoostPercent, currentAiClarity)
+                    registerPlaybackCallback(appCtx)
+                    boostActivePlaybackSessions(appCtx, currentBoostPercent, currentAiClarity)
+                }
+            }
         }
 
         val gainDb = percentToMillibels(clamped) / 100.0
-        val ok = attachedOk > 0 || enhancers.isNotEmpty()
-        val msg = if (ok) {
-            "Boosting $clamped% (+${"%.1f".format(gainDb)} dB)" +
-                if (aiClarity) " • AI Clarity Ultra" else ""
+        val msg = if (clamped <= 100 && aiClarity) {
+            "AI Clarity Ultra Pro (100%)"
         } else {
-            "Audio effect unavailable on this device output. Start media playback and retry."
+            "Boosting $clamped% (+${"%.1f".format(gainDb)} dB)" +
+                if (aiClarity) " • AI Clarity Ultra Pro" else ""
         }
         return mapOf(
-            "ok" to ok,
+            "ok" to true,
             "enabled" to true,
             "boost_percent" to clamped,
             "max_boost_percent" to 500,
             "ai_clarity" to aiClarity,
             "gain_db" to gainDb,
-            "active" to ok,
+            "active" to true,
             "attached_sessions" to enhancers.size,
             "message" to msg
         )
@@ -231,26 +241,31 @@ object VolumeBoosterEngine {
     private fun attachToSession(sessionId: Int, percent: Int, aiClarity: Boolean): Boolean {
         val targetMb = percentToMillibels(percent)
         var enhancerReady = false
-        try {
-            val le = enhancers[sessionId] ?: LoudnessEnhancer(sessionId).also {
-                enhancers[sessionId] = it
-            }
-            le.setTargetGain(targetMb)
-            le.enabled = true
-            enhancerReady = le.enabled && le.hasControl()
-            if (!enhancerReady) {
-                Log.w(TAG, "LoudnessEnhancer lacks control on session=$sessionId (enabled=${le.enabled})")
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "LoudnessEnhancer failed on session=$sessionId: ${e.message}")
-            enhancers.remove(sessionId)?.let { old ->
-                try { old.release() } catch (_: Exception) {}
+        for (attempt in 0..1) {
+            try {
+                val le = enhancers[sessionId] ?: LoudnessEnhancer(sessionId).also {
+                    enhancers[sessionId] = it
+                }
+                le.setTargetGain(targetMb)
+                le.enabled = (percent > 100)
+                enhancerReady = (percent <= 100) || (le.enabled && le.hasControl())
+                if (percent > 100 && !enhancerReady) {
+                    Log.w(TAG, "LoudnessEnhancer lacks control on session=$sessionId; retrying recreate")
+                    enhancers.remove(sessionId)?.let { old -> try { old.release() } catch (_: Exception) {} }
+                    continue
+                }
+                break
+            } catch (e: Exception) {
+                Log.w(TAG, "LoudnessEnhancer failed on session=$sessionId: ${e.message}")
+                enhancers.remove(sessionId)?.let { old ->
+                    try { old.release() } catch (_: Exception) {}
+                }
             }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
-                if (!aiClarity) {
+                if (!aiClarity && percent <= 100) {
                     dynamics.remove(sessionId)?.let { dp ->
                         try {
                             dp.enabled = false
@@ -264,7 +279,18 @@ object VolumeBoosterEngine {
                     dynamics[sessionId] = it
                 }
                 if (dp != null) {
-                    applyClarityProfile(dp, percent)
+                    if (aiClarity) {
+                        applyClarityProfile(dp, percent)
+                    } else {
+                        // Raw boost > 100% without AI Clarity: keep ONLY brickwall limiter active
+                        dp.setInputGainAllChannelsTo(0.0f)
+                        dp.setPreEqAllChannelsTo(DynamicsProcessing.Eq(true, false, 10))
+                        dp.setMbcAllChannelsTo(DynamicsProcessing.Mbc(true, false, 4))
+                        dp.setPostEqAllChannelsTo(DynamicsProcessing.Eq(true, false, 4))
+                        dp.setLimiterAllChannelsTo(
+                            DynamicsProcessing.Limiter(true, true, 0, 1.0f, 55.0f, 10.0f, -0.35f, 0.0f)
+                        )
+                    }
                     dp.enabled = true
                 }
             } catch (e: Exception) {
@@ -382,19 +408,10 @@ object VolumeBoosterEngine {
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val cb = object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-                if (!currentEnabled || currentBoostPercent <= 100) return
                 dspExecutor.execute {
                     synchronized(lock) {
-                        configs?.forEach { cfg ->
-                            if (!isBoostableUsage(cfg)) return@forEach
-                            try {
-                                val sessionId = cfg.javaClass.getMethod("getAudioSessionId").invoke(cfg) as? Int
-                                if (sessionId != null && sessionId > 0) {
-                                    attachToSession(sessionId, currentBoostPercent, currentAiClarity)
-                                }
-                            } catch (_: Exception) {
-                            }
-                        }
+                        if (!currentEnabled || (currentBoostPercent <= 100 && !currentAiClarity)) return@synchronized
+                        attachToSession(0, currentBoostPercent, currentAiClarity)
                     }
                 }
             }
@@ -405,23 +422,8 @@ object VolumeBoosterEngine {
     }
 
     private fun boostActivePlaybackSessions(appCtx: Context, percent: Int, aiClarity: Boolean): Int {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return 0
-        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 0
-        var count = 0
-        try {
-            am.activePlaybackConfigurations.forEach { cfg ->
-                if (!isBoostableUsage(cfg)) return@forEach
-                try {
-                    val sessionId = cfg.javaClass.getMethod("getAudioSessionId").invoke(cfg) as? Int
-                    if (sessionId != null && sessionId > 0 && attachToSession(sessionId, percent, aiClarity)) {
-                        count++
-                    }
-                } catch (_: Exception) {
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return count
+        // Session 0 + ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION handle media sessions cleanly without @SystemApi reflection
+        return if (enhancers.containsKey(0) || dynamics.containsKey(0)) 1 else 0
     }
 
     private fun releaseAll(appCtx: Context) {

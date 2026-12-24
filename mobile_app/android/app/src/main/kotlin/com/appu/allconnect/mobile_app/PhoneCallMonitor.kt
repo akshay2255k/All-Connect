@@ -189,9 +189,19 @@ object PhoneCallMonitor {
         legacyPhoneListener = listener
     }
 
+    private var laptopDialRequestedAtMs = 0L
+
     fun markLaptopDialRequested() {
         synchronized(lock) {
             laptopAnswerRequested = true
+            laptopDialRequestedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    fun clearLaptopDialRequested() {
+        synchronized(lock) {
+            laptopAnswerRequested = false
+            laptopDialRequestedAtMs = 0L
         }
     }
 
@@ -248,9 +258,26 @@ object PhoneCallMonitor {
                 audioOnPc = toPc
                 if (!toPc) {
                     laptopAnswerRequested = false
+                    laptopDialRequestedAtMs = 0L
                 }
             }
             emitState()
+            if (toPc) {
+                mainHandler.postDelayed({
+                    val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
+                    if (stillPc) {
+                        PhoneCompanionController.setCallAudioRoute(appCtx, true)
+                        emitState()
+                    }
+                }, 350L)
+                mainHandler.postDelayed({
+                    val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
+                    if (stillPc) {
+                        PhoneCompanionController.setCallAudioRoute(appCtx, true)
+                        emitState()
+                    }
+                }, 900L)
+            }
         }
         return res
     }
@@ -289,7 +316,6 @@ object PhoneCallMonitor {
                         stateTs = System.currentTimeMillis() / 1000L
                         audioOnPc = false
                         muted = false
-                        laptopAnswerRequested = false
                         changed = true
                     }
                     if (cleanNum.isNotEmpty() && cleanNum != currentNumber) {
@@ -309,11 +335,16 @@ object PhoneCallMonitor {
                         currentState = "active"
                         stateTs = System.currentTimeMillis() / 1000L
                         changed = true
-                        if (laptopAnswerRequested) {
+                        val dialFresh = laptopDialRequestedAtMs == 0L ||
+                            (System.currentTimeMillis() - laptopDialRequestedAtMs) <= 15000L
+                        if (laptopAnswerRequested && dialFresh) {
                             laptopAnswerRequested = false
+                            laptopDialRequestedAtMs = 0L
                             audioOnPc = true
                             routeToPcNow = true
                         } else {
+                            laptopAnswerRequested = false
+                            laptopDialRequestedAtMs = 0L
                             // CRITICAL: Call answered normally on phone (or dialed on phone) -> DO NOT hijack audio!
                             audioOnPc = false
                         }

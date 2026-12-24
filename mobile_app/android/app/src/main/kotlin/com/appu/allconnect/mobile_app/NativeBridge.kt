@@ -328,7 +328,6 @@ object NativeBridge {
             "has_rotation_vector" to hasRotVec,
             "battery_unrestricted" to batteryUnrestricted,
             "oem_guidance" to oemGuidance,
-            "app_audio_capture_supported" to (sdk >= Build.VERSION_CODES.Q),
             "notification_listener_enabled" to PhoneNotificationListenerService.isAccessGranted(appCtx),
             "accessibility_remote_enabled" to remoteEnabled,
             "accessibility_remote_bound" to remoteBound,

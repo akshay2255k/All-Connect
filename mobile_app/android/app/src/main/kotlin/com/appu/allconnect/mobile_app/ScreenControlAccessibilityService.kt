@@ -481,17 +481,30 @@ class ScreenControlAccessibilityService : AccessibilityService() {
                 return true
             }
 
- // (WhatsApp/Instagram) 
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("AllConnectInput", text))
-            val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-            if (pasted) return true
-
+            // Try ACTION_SET_TEXT directly when field is empty or supports it, avoiding clipboard overwrite
             val current = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focused.isShowingHintText) {
                 ""
             } else {
                 focused.text?.toString() ?: ""
             }
+            if (current.isEmpty()) {
+                val args = Bundle().apply {
+                    putCharSequence(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        text
+                    )
+                }
+                if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    return true
+                }
+            }
+
+            KeepAliveService.markWrittenFromPc()
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AllConnectInput", text))
+            val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            if (pasted) return true
+
             val args = Bundle().apply {
                 putCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
@@ -620,6 +633,8 @@ class ScreenControlAccessibilityService : AccessibilityService() {
         }
     }
 
+    private val qsExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
     fun performQsTileToggle(kind: String): Boolean {
         val mfgLow = (Build.MANUFACTURER ?: "").lowercase()
         val brandLow = (Build.BRAND ?: "").lowercase()
@@ -636,19 +651,51 @@ class ScreenControlAccessibilityService : AccessibilityService() {
             }
             else -> return false
         }
-        return try {
-            performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-            Thread.sleep(480)
-            val root = rootInActiveWindow ?: return false
-            val target = findQsNode(root, keywords)
-            val clicked = if (target != null) {
-                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            } else {
+        val fut = qsExecutor.submit<Boolean> {
+            try {
+                val opened = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+                if (!opened) return@submit false
+                Thread.sleep(480)
+                val sysRoots = mutableListOf<AccessibilityNodeInfo>()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    windows?.forEach { win ->
+                        val r = win?.root ?: return@forEach
+                        val pkg = r.packageName?.toString() ?: ""
+                        if (pkg == "com.android.systemui") {
+                            sysRoots.add(r)
+                        }
+                    }
+                }
+                if (sysRoots.isEmpty()) {
+                    rootInActiveWindow?.let { r ->
+                        if (r.packageName?.toString() == "com.android.systemui") {
+                            sysRoots.add(r)
+                        }
+                    }
+                }
+                var target: AccessibilityNodeInfo? = null
+                for (r in sysRoots) {
+                    target = findQsNode(r, keywords)
+                    if (target != null) break
+                }
+                val clicked = if (target != null) {
+                    target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } else {
+                    false
+                }
+                Thread.sleep(160)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+                } else {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+                clicked
+            } catch (_: Exception) {
                 false
             }
-            Thread.sleep(160)
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            clicked
+        }
+        return try {
+            fut.get(2500L, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
             false
         }

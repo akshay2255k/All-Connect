@@ -40,6 +40,7 @@ from security import effective_client_ip, verify_hmac_signature
 
 
 UNLOCK_VAULT_DIR = Path(r"C:\ProgramData\AllConnect\unlock")
+PROGRAMDATA_DIR = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "AllConnect"
 UNLOCK_PORT = 8769
 PIPE_NAME = r"\\.\pipe\AllConnectUnlockPipe"
 PIPE_MAGIC = 0x4143554C  # 'ACUL'
@@ -942,15 +943,29 @@ class UnlockTcpServer:
                 except Exception:
                     body_json = {}
                 act = str((body_json or {}).get("action", "")).strip().lower()
-                if act not in ("enable", "disable"):
+                if act not in ("enable", "disable", "upgrade", "uninstall"):
                     await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid action"})
                     return
                 apo_dir = PROGRAMDATA_DIR / "audio_apo"
-                script = apo_dir / ("register_audio_apo.ps1" if act == "enable" else "unregister_audio_apo.ps1")
+                apo_dir.mkdir(parents=True, exist_ok=True)
+                if act == "upgrade":
+                    import shutil
+                    dll_src = Path(str((body_json or {}).get("dll_source", "")).strip())
+                    scripts_src = Path(str((body_json or {}).get("scripts_dir", "")).strip())
+                    if dll_src.is_file():
+                        shutil.copy2(dll_src, apo_dir / "AllConnectAudioAPO.dll")
+                    if scripts_src.is_dir():
+                        for sname in ("register_audio_apo.ps1", "unregister_audio_apo.ps1"):
+                            sp = scripts_src / sname
+                            if sp.is_file():
+                                shutil.copy2(sp, apo_dir / sname)
+                script_name = "register_audio_apo.ps1" if act in ("enable", "upgrade") else "unregister_audio_apo.ps1"
+                script = apo_dir / script_name
                 if not script.is_file():
                     await self._send_http_json(writer, 404, {"ok": False, "error": "Audio engine script not staged"})
                     return
                 backup = apo_dir / "oem_audio_original_backup.json"
+                log_file = apo_dir / "apo_setup.log"
                 args = [
                     "powershell.exe",
                     "-NoProfile",
@@ -958,14 +973,20 @@ class UnlockTcpServer:
                     "Bypass",
                     "-File",
                     str(script),
+                ]
+                if act in ("enable", "upgrade"):
+                    args += ["-DllSource", str(apo_dir / "AllConnectAudioAPO.dll")]
+                args += [
                     "-BackupPath",
                     str(backup),
+                    "-LogFile",
+                    str(log_file),
                     "-Silent",
                 ]
                 if act == "disable":
                     args.append("-DetachOnly")
                 try:
-                    kw: dict = {"capture_output": True, "text": True, "timeout": 25}
+                    kw: dict = {"capture_output": True, "text": True, "timeout": 35}
                     if sys.platform == "win32":
                         kw["creationflags"] = subprocess.CREATE_NO_WINDOW
                     proc = await asyncio.to_thread(subprocess.run, args, **kw)
@@ -973,7 +994,12 @@ class UnlockTcpServer:
                     await self._send_http_json(
                         writer,
                         200 if ok_toggle else 500,
-                        {"ok": ok_toggle, "action": act, "rc": proc.returncode},
+                        {
+                            "ok": ok_toggle,
+                            "action": act,
+                            "rc": proc.returncode,
+                            "error": (proc.stderr or proc.stdout or "").strip()[:300] if not ok_toggle else "",
+                        },
                     )
                 except Exception as exc:
                     await self._send_http_json(writer, 500, {"ok": False, "error": str(exc)})

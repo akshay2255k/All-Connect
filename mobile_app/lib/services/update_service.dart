@@ -46,7 +46,7 @@ class UpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.2.8';
+  static const String currentVersion = '1.2.9';
   static const int _minApkBytes = 5 * 1024 * 1024;
   static final Set<UpdateService> _instances = <UpdateService>{};
 

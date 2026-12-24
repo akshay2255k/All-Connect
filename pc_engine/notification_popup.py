@@ -10,6 +10,19 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
+
+def _safe_truncate(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    cut = max_len - 3
+    while cut > 0 and (
+        unicodedata.combining(text[cut])
+        or text[cut] in ("\u200d", "\u200c", "\ufe0f", "\u0d4d")
+        or (cut > 0 and text[cut - 1] in ("\u200d", "\u0d4d"))
+    ):
+        cut -= 1
+    return text[:max(1, cut)] + "..."
 
 from app_paths import get_data_dir, get_engine_dir, is_frozen
 
@@ -256,6 +269,7 @@ class NotificationPopupManager:
 
     def __init__(self, max_history: int = 50, ipc_port: int = DEFAULT_IPC_PORT) -> None:
         self._history: deque[dict] = deque(maxlen=max_history)
+        self._seq_id: int = 0
         self._ipc_port = ipc_port
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
@@ -351,21 +365,21 @@ class NotificationPopupManager:
         icon_path = resolve_notification_icon(
             clean_app, clean_pkg, bool(otp.strip())
         )
-        item = {
-            "id": f"n-{int(time.time() * 1000)}",
-            "app_name": clean_app,
-            "package_name": clean_pkg,
-            "notif_key": notif_key.strip(),
-            "can_reply": bool(can_reply and notif_key.strip()),
-            "title": title.strip(),
-            "text": text.strip(),
-            "otp": otp.strip(),
-            "otp_copied": bool(otp_copied),
-            "icon_path": str(icon_path) if icon_path else "",
-            "ts": int(ts or time.time()),
-        }
-
         with self._lock:
+            self._seq_id += 1
+            item = {
+                "id": f"n-{int(time.time() * 1000)}-{self._seq_id}",
+                "app_name": clean_app,
+                "package_name": clean_pkg,
+                "notif_key": notif_key.strip(),
+                "can_reply": bool(can_reply and notif_key.strip()),
+                "title": title.strip(),
+                "text": text.strip(),
+                "otp": otp.strip(),
+                "otp_copied": bool(otp_copied),
+                "icon_path": str(icon_path) if icon_path else "",
+                "ts": int(ts or time.time()),
+            }
             self._history.appendleft(item)
             for attempt in range(2):
                 proc = self._ensure_worker_locked()
@@ -404,18 +418,16 @@ class NotificationPopupManager:
                 self._history.clear()
                 self._history.extend(kept)
             proc = self._proc
-        if clean_key and proc is not None and proc.poll() is None and proc.stdin is not None:
-            try:
-                proc.stdin.write(
-                    json.dumps(
-                        {"event": "notification_dismiss_key", "notif_key": clean_key},
-                        ensure_ascii=False,
+            if clean_key and proc is not None and proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(
+                        encode_pipe_payload(
+                            {"event": "notification_dismiss_key", "notif_key": clean_key}
+                        )
                     )
-                    + "\n"
-                )
-                proc.stdin.flush()
-            except Exception:
-                pass
+                    proc.stdin.flush()
+                except Exception:
+                    pass
         return removed
 
     def _send_worker_cmd(self, payload: dict) -> None:
@@ -425,7 +437,7 @@ class NotificationPopupManager:
                 if proc is None or proc.stdin is None:
                     break
                 try:
-                    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    proc.stdin.write(encode_pipe_payload(payload))
                     proc.stdin.flush()
                     break
                 except Exception as exc:
@@ -451,13 +463,13 @@ class NotificationPopupManager:
     def dismiss_incoming_call(self) -> None:
         with self._lock:
             proc = self._proc
-        if proc is None or proc.poll() is not None or proc.stdin is None:
-            return
-        try:
-            proc.stdin.write(json.dumps({"event": "incoming_call_hide"}) + "\n")
-            proc.stdin.flush()
-        except Exception:
-            pass
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                return
+            try:
+                proc.stdin.write(encode_pipe_payload({"event": "incoming_call_hide"}))
+                proc.stdin.flush()
+            except Exception:
+                pass
 
     def show_proximity_lock_warning(self, seconds: int = 5, reason: str = "") -> None:
         self._send_worker_cmd(
@@ -471,13 +483,13 @@ class NotificationPopupManager:
     def dismiss_proximity_lock_warning(self) -> None:
         with self._lock:
             proc = self._proc
-        if proc is None or proc.poll() is not None or proc.stdin is None:
-            return
-        try:
-            proc.stdin.write(json.dumps({"event": "proximity_lock_warn_hide"}) + "\n")
-            proc.stdin.flush()
-        except Exception:
-            pass
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                return
+            try:
+                proc.stdin.write(encode_pipe_payload({"event": "proximity_lock_warn_hide"}))
+                proc.stdin.flush()
+            except Exception:
+                pass
 
     def stop(self) -> None:
         with self._lock:
@@ -485,19 +497,20 @@ class NotificationPopupManager:
             self._proc = None
             err_fh = self._err_fh
             self._err_fh = None
-
-        if proc is not None:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.write(json.dumps({"event": "shutdown"}) + "\n")
+            if proc is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(encode_pipe_payload({"event": "shutdown"}))
                     proc.stdin.flush()
                     proc.stdin.close()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.terminate()
                 except Exception:
                     pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
 
         if err_fh is not None:
             try:
@@ -549,18 +562,33 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
     def stdin_reader() -> None:
         try:
-            for line in sys.stdin:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    data = decode_pipe_line(line)
-                    if data is not None:
-                        msg_queue.put(data)
-                        if data.get("event") == "shutdown":
-                            return
-                except Exception:
-                    continue
+            buf_in = getattr(sys.stdin, "buffer", None)
+            if buf_in is not None:
+                for raw_line in buf_in:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        data = decode_pipe_line(line)
+                        if data is not None:
+                            msg_queue.put(data)
+                            if data.get("event") == "shutdown":
+                                return
+                    except Exception:
+                        continue
+            else:
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        data = decode_pipe_line(line)
+                        if data is not None:
+                            msg_queue.put(data)
+                            if data.get("event") == "shutdown":
+                                return
+                    except Exception:
+                        continue
         except Exception:
             pass
         msg_queue.put({"event": "shutdown"})
@@ -593,7 +621,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.focusChanged.emit(False)
 
     class PremiumNotificationToast(QWidget):
-        replyFinished = pyqtSignal(bool, str)
+        replyFinished = pyqtSignal(str, bool, str)
 
         def __init__(self) -> None:
             super().__init__()
@@ -620,6 +648,10 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self._hide_timer = QTimer(self)
             self._hide_timer.setSingleShot(True)
             self._hide_timer.timeout.connect(self._on_auto_hide_timeout)
+
+            self._reply_dismiss_timer = QTimer(self)
+            self._reply_dismiss_timer.setSingleShot(True)
+            self._reply_dismiss_timer.timeout.connect(self.dismiss)
 
             self._slide_anim: QPropertyAnimation | None = None
             self._fade_anim: QPropertyAnimation | None = None
@@ -754,10 +786,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self._apply_accent("#00D2B8", "rgba(0, 210, 184, 0.16)")
 
         def _apply_accent(self, accent: str, badge_bg: str) -> None:
-            font_stack = (
-                "'Nirmala UI', 'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Symbol', "
-                "'Cambria Math', sans-serif"
-            )
             self.setStyleSheet(
                 f"""
                 QFrame#ToastCard {{
@@ -767,25 +795,21 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 }}
                 QLabel#AppLabel {{
                     color: {accent};
-                    font-family: {font_stack};
                     font-size: 12px;
                     font-weight: 700;
                 }}
                 QLabel#SubLabel {{
                     color: #64748B;
-                    font-family: {font_stack};
                     font-size: 10.5px;
                     font-weight: 600;
                 }}
                 QLabel#TitleLabel {{
                     color: #F8FAFC;
-                    font-family: {font_stack};
                     font-size: 13.5px;
                     font-weight: 700;
                 }}
                 QLabel#BodyLabel {{
                     color: #CBD5E1;
-                    font-family: {font_stack};
                     font-size: 12.5px;
                     font-weight: 400;
                 }}
@@ -819,7 +843,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     border: none;
                     border-radius: 9px;
                     padding: 5px 12px;
-                    font-family: {font_stack};
                     font-size: 11px;
                     font-weight: 700;
                 }}
@@ -835,7 +858,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     background: transparent;
                     border: none;
                     color: #F8FAFC;
-                    font-family: {font_stack};
                     font-size: 12px;
                     padding: 4px 2px;
                     selection-background-color: {accent};
@@ -846,7 +868,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     border: none;
                     border-radius: 9px;
                     padding: 6px 14px;
-                    font-family: {font_stack};
                     font-size: 11.5px;
                     font-weight: 700;
                 }}
@@ -865,7 +886,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 color: {accent};
                 border: 1px solid {accent};
                 border-radius: 11px;
-                font-family: {font_stack};
                 font-size: 11px;
                 font-weight: 800;
                 """
@@ -932,11 +952,13 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             def worker() -> None:
                 ok, msg = _send_reply_ipc(key_copy, reply_text, ipc_port=ipc_port)
-                self.replyFinished.emit(ok, msg)
+                self.replyFinished.emit(key_copy, ok, msg)
 
             threading.Thread(target=worker, daemon=True).start()
 
-        def _on_reply_finished(self, ok: bool, msg: str) -> None:
+        def _on_reply_finished(self, target_key: str, ok: bool, msg: str) -> None:
+            if target_key != self._active_notif_key:
+                return
             self._sending_reply = False
             if ok:
                 self.reply_input.clear()
@@ -945,7 +967,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     "background-color: #22C55E; color: #061311; border: none; "
                     "border-radius: 9px; padding: 6px 14px; font-size: 11.5px; font-weight: 700;"
                 )
-                QTimer.singleShot(1100, self.dismiss)
+                self._reply_dismiss_timer.start(1100)
             else:
                 self.reply_input.setEnabled(True)
                 self.send_btn.setEnabled(True)
@@ -954,7 +976,10 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
         def show_item(self, item: dict) -> None:
             self._hide_timer.stop()
+            self._reply_dismiss_timer.stop()
             self._sending_reply = False
+            self.copy_btn.setStyleSheet("")
+            self.send_btn.setStyleSheet("")
 
             app_name = str(item.get("app_name", "Phone")).strip() or "Phone"
             pkg = str(item.get("package_name", "")).strip()
@@ -966,10 +991,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             can_reply = bool(item.get("can_reply", False) and notif_key)
             ts = int(item.get("ts") or time.time())
 
-            if len(title) > 90:
-                title = title[:87] + "..."
-            if len(text) > 220:
-                text = text[:217] + "..."
+            title = _safe_truncate(title, 90)
+            text = _safe_truncate(text, 220)
 
             self._current_otp = otp
             self._current_notif_key = notif_key if can_reply else ""
@@ -1135,11 +1158,25 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             icon_lbl = QLabel("CALL", self.card)
             icon_lbl.setFixedSize(38, 38)
             icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            icon_lbl.setStyleSheet(
-                f"background-color: rgba(0, 210, 184, 0.16); color: #00D2B8; "
-                f"border: 1px solid #00D2B8; border-radius: 12px; "
-                f"font-family: {font_stack}; font-size: 10px; font-weight: 800;"
-            )
+            call_logo = get_notif_icons_dir() / "call-logo.png"
+            call_pm = QPixmap(str(call_logo)) if call_logo.is_file() else QPixmap()
+            if not call_pm.isNull():
+                icon_lbl.setText("")
+                icon_lbl.setPixmap(
+                    call_pm.scaled(
+                        36,
+                        36,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+                icon_lbl.setStyleSheet("background: transparent; border: none;")
+            else:
+                icon_lbl.setStyleSheet(
+                    "background-color: rgba(0, 210, 184, 0.16); color: #00D2B8; "
+                    "border: 1px solid #00D2B8; border-radius: 12px; "
+                    "font-size: 10px; font-weight: 800;"
+                )
             header.addWidget(icon_lbl)
 
             col = QVBoxLayout()
@@ -1148,8 +1185,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             badge_lbl = QLabel("INCOMING CALL  •  ALL CONNECT", self.card)
             badge_lbl.setStyleSheet(
-                f"color: #00D2B8; font-family: {font_stack}; "
-                "font-size: 10.5px; font-weight: 800; letter-spacing: 0.6px;"
+                "color: #00D2B8; font-size: 10.5px; font-weight: 800; letter-spacing: 0.6px;"
             )
             col.addWidget(badge_lbl)
 
@@ -1157,16 +1193,14 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.caller_lbl.setWordWrap(True)
             self.caller_lbl.setTextFormat(Qt.TextFormat.PlainText)
             self.caller_lbl.setStyleSheet(
-                f"color: #F8FAFC; font-family: {font_stack}; "
-                "font-size: 15px; font-weight: 700;"
+                "color: #F8FAFC; font-size: 15px; font-weight: 700;"
             )
             col.addWidget(self.caller_lbl)
 
             self.number_lbl = QLabel("", self.card)
             self.number_lbl.setTextFormat(Qt.TextFormat.PlainText)
             self.number_lbl.setStyleSheet(
-                f"color: #94A3B8; font-family: {font_stack}; "
-                "font-size: 12px; font-weight: 600;"
+                "color: #94A3B8; font-size: 12px; font-weight: 600;"
             )
             col.addWidget(self.number_lbl)
 
@@ -1179,9 +1213,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.answer_btn = QPushButton("Answer", self.card)
             self.answer_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self.answer_btn.setStyleSheet(
-                f"QPushButton {{ background-color: #16A34A; color: #FFFFFF; border: none; "
-                f"border-radius: 10px; padding: 9px 14px; font-family: {font_stack}; "
-                "font-size: 12.5px; font-weight: 700; }}"
+                "QPushButton { background-color: #16A34A; color: #FFFFFF; border: none; "
+                "border-radius: 10px; padding: 9px 14px; font-size: 12.5px; font-weight: 700; }"
                 "QPushButton:hover { background-color: #22C55E; }"
             )
             self.answer_btn.clicked.connect(lambda: self._trigger("answer_on_pc"))
@@ -1190,9 +1223,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.decline_btn = QPushButton("Decline", self.card)
             self.decline_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self.decline_btn.setStyleSheet(
-                f"QPushButton {{ background-color: #DC2626; color: #FFFFFF; border: none; "
-                f"border-radius: 10px; padding: 9px 14px; font-family: {font_stack}; "
-                "font-size: 12.5px; font-weight: 700; }}"
+                "QPushButton { background-color: #DC2626; color: #FFFFFF; border: none; "
+                "border-radius: 10px; padding: 9px 14px; font-size: 12.5px; font-weight: 700; }"
                 "QPushButton:hover { background-color: #EF4444; }"
             )
             self.decline_btn.clicked.connect(lambda: self._trigger("decline"))
@@ -1201,10 +1233,9 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.ignore_btn = QPushButton("Ignore", self.card)
             self.ignore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self.ignore_btn.setStyleSheet(
-                f"QPushButton {{ background-color: #1E293B; color: #CBD5E1; "
-                f"border: 1px solid rgba(148, 163, 184, 0.3); "
-                f"border-radius: 10px; padding: 9px 12px; font-family: {font_stack}; "
-                "font-size: 12px; font-weight: 600; }}"
+                "QPushButton { background-color: #1E293B; color: #CBD5E1; "
+                "border: 1px solid rgba(148, 163, 184, 0.3); "
+                "border-radius: 10px; padding: 9px 12px; font-size: 12px; font-weight: 600; }"
                 "QPushButton:hover { background-color: #334155; color: #FFFFFF; }"
             )
             self.ignore_btn.clicked.connect(lambda: self._trigger("ignore"))
@@ -1314,13 +1345,15 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             col = QVBoxLayout()
             col.setSpacing(2)
             self.title_lbl = QLabel("Phone moving away — Locking in 5s", card)
+            self.title_lbl.setTextFormat(Qt.TextFormat.PlainText)
             self.title_lbl.setStyleSheet(
-                f"color: #F8FAFC; font-family: {font_stack}; font-size: 13px; font-weight: 700;"
+                "color: #F8FAFC; font-size: 13px; font-weight: 700;"
             )
             col.addWidget(self.title_lbl)
             self.sub_lbl = QLabel("All Connect • Phone as Key", card)
+            self.sub_lbl.setTextFormat(Qt.TextFormat.PlainText)
             self.sub_lbl.setStyleSheet(
-                f"color: #F59E0B; font-family: {font_stack}; font-size: 11px; font-weight: 600;"
+                "color: #F59E0B; font-size: 11px; font-weight: 600;"
             )
             col.addWidget(self.sub_lbl)
             row.addLayout(col, 1)
@@ -1328,9 +1361,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             cancel_btn = QPushButton("Cancel", card)
             cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             cancel_btn.setStyleSheet(
-                f"QPushButton {{ background-color: #F59E0B; color: #090D16; border: none; "
-                f"border-radius: 9px; padding: 7px 14px; font-family: {font_stack}; "
-                "font-size: 12px; font-weight: 700; }}"
+                "QPushButton { background-color: #F59E0B; color: #090D16; border: none; "
+                "border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 700; }"
                 "QPushButton:hover { background-color: #FBBF24; }"
             )
             cancel_btn.clicked.connect(self._on_cancel)
@@ -1444,8 +1476,8 @@ def run_cli_main() -> None:
         mgr.show_notification(
             app_name="WhatsApp",
             package_name="com.whatsapp",
-            title="𝓐𝓴𝓼𝓱𝓪𝔂 🔥 ",
-            text=" ? - & ? 😄🚀",
+            title="അപ്പുകുട്ടാ • Akshay 🔥",
+            text="അപ്പുകുട്ടാ, മലയാളം കൂട്ടക്ഷരങ്ങൾ & ചില്ലക്ഷരങ്ങൾ! हिन्दी + English *100%* ✅",
             notif_key="test-key-1",
             can_reply=True,
         )

@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -203,6 +204,8 @@ class AllConnectServer:
         self.last_qr_path: Path = QR_IMAGE_PATH
         self._last_clipboard_text: str = ""
         self._last_clipboard_img_hash: str = ""
+        self._last_incoming_img_digest: str = ""
+        self._clipboard_img_suppress_until: float = 0.0
         self._last_published_ip: str = ""
         self._last_published_global: str = ""
         self._clipboard_task: asyncio.Task | None = None
@@ -226,6 +229,10 @@ class AllConnectServer:
         self._phone_low_battery_alerted: bool = False
         self._laser_logged_active: bool = False
         self._vcam_phone_streaming: bool = False
+        self._call_end_cooldown_until: float = 0.0
+        self._call_disconnect_stop_task: asyncio.Task | None = None
+        self._active_webcam_ws: websockets.ServerConnection | None = None
+        self._active_phone_screen_ws: websockets.ServerConnection | None = None
         self._vcam_busy: bool = False
         self._vcam_rejected_until_close: bool = False
         self._vcam_last_seq: int = -1
@@ -1102,9 +1109,10 @@ class AllConnectServer:
             for ev in pending:
                 cmd = ev.get("cmd")
                 if cmd == "shortcut_companion_panel":
+                    from companion_panel import is_foreground_fullscreen
                     if (
                         self._is_feature_enabled("companion_side_panel")
-                        and not self.vlc_cinema.status_summary().get("active", False)
+                        and not is_foreground_fullscreen()
                     ):
                         self.companion_panel.toggle()
                     continue
@@ -1492,7 +1500,7 @@ class AllConnectServer:
                     if cur_seq != self._vcam_last_seq:
                         self._vcam_last_seq = cur_seq
                         self._vcam_last_start_ts = now
-                    elif (now - self._vcam_last_start_ts) >= 6.0:
+                    elif (now - self._vcam_last_start_ts) >= 30.0:
                         self._vcam_last_start_ts = now
                         print(f"[VCAM] -> Re-syncing approval request to phone (seq={cur_seq})")
                         await self._forward_to_phone(
@@ -1611,6 +1619,14 @@ class AllConnectServer:
                     "notifications": self.notifications.get_history(),
                 }
             elif action == "clear_notifications":
+                hist = self.notifications.get_history()
+                if self.connected_clients:
+                    for entry in hist:
+                        nk = str(entry.get("notif_key") or "").strip()
+                        if nk:
+                            await self._forward_to_phone(
+                                {"action": "notification_dismiss", "notif_key": nk}
+                            )
                 self.notifications.clear_history()
                 resp = {"ok": True}
             elif action == "dismiss_notification":
@@ -1635,8 +1651,49 @@ class AllConnectServer:
                 if not self._is_feature_enabled("companion_side_panel"):
                     resp = {"ok": False, "message": "Companion Side Panel is OFF in Settings"}
                 else:
-                    self.companion_panel.toggle()
-                    resp = {"ok": True, "companion_panel_open": self.companion_panel.is_open()}
+                    opened_now = self.companion_panel.toggle()
+                    resp = {"ok": True, "companion_panel_open": bool(opened_now)}
+            elif action == "send_clipboard_to_phone":
+                if not self.connected_clients:
+                    resp = {"ok": False, "message": "Phone is offline"}
+                elif not self._is_feature_enabled("clipboard_sync"):
+                    resp = {"ok": False, "message": "Clipboard Sync is OFF in Settings"}
+                else:
+                    cb_ok, cb_text = await asyncio.to_thread(get_clipboard_text)
+                    if cb_ok and cb_text:
+                        self._last_clipboard_text = cb_text
+                        sent = await self._forward_to_phone(
+                            {"action": "clipboard_sync_update", "text": cb_text}
+                        )
+                        resp = {
+                            "ok": sent,
+                            "message": "Clipboard text sent to phone" if sent else "Could not reach phone",
+                        }
+                    else:
+                        img_ok, img_hash, img_b64 = await asyncio.to_thread(get_clipboard_image_b64)
+                        if img_ok and img_b64:
+                            self._last_clipboard_img_hash = img_hash
+                            sent = await self._forward_to_phone(
+                                {"action": "clipboard_image_update", "image_b64": img_b64, "digest": img_hash}
+                            )
+                            resp = {
+                                "ok": sent,
+                                "message": "Clipboard image sent to phone" if sent else "Could not reach phone",
+                            }
+                        else:
+                            resp = {"ok": False, "message": "PC clipboard is empty"}
+            elif action == "phone_screen_input":
+                if not self._is_feature_enabled("remote_phone_on_pc"):
+                    resp = {"ok": False, "message": "Phone Screen on PC is OFF in Settings"}
+                elif not self.connected_clients:
+                    resp = {"ok": False, "message": "Phone is offline"}
+                else:
+                    fwd_payload: dict[str, Any] = {"action": "remote_screen_input"}
+                    for k in ("cmd", "x", "y", "x1", "y1", "x2", "y2", "ms", "key", "text"):
+                        if k in req:
+                            fwd_payload[k] = req[k]
+                    sent = await self._forward_to_phone(fwd_payload)
+                    resp = {"ok": sent}
             elif action == "multi_app_status":
                 resp = {"ok": True, **(await asyncio.to_thread(self.multi_app.get_adb_status))}
             elif action == "multi_app_adb_pair":
@@ -1648,6 +1705,10 @@ class AllConnectServer:
                 )
             elif action == "cleanup_multi_app":
                 await asyncio.to_thread(self.multi_app.cleanup_virtual_display)
+                if not self.screen_viewers and self.screen_cast_active and self.connected_clients:
+                    await self._forward_to_phone(
+                        {"action": "phone_control", "command": "stop_screen_cast"}
+                    )
                 resp = {"ok": True}
             elif action == "open_app_in_window":
                 pkg = str(req.get("package", "")).strip()
@@ -1659,7 +1720,6 @@ class AllConnectServer:
                         self.multi_app.try_launch_virtual_display, pkg
                     )
                     caps = self.phone_state.get("capabilities") or {}
-                    audio_ok = bool(caps.get("app_audio_capture_supported", False))
                     if vd_ok:
                         await self._forward_to_phone(
                             {"action": "phone_control", "command": "start_screen_cast"}
@@ -1668,7 +1728,6 @@ class AllConnectServer:
                             app_name=app_name,
                             package=pkg,
                             mode_label=f"Virtual Display #{disp_id}",
-                            audio_supported=audio_ok,
                         )
                         resp = {
                             "ok": True,
@@ -1687,7 +1746,6 @@ class AllConnectServer:
                             app_name=app_name,
                             package=pkg,
                             mode_label="Pop-Out Mirror",
-                            audio_supported=audio_ok,
                         )
                         resp = {
                             "ok": bool(launch_resp.get("ok", True)),
@@ -1739,6 +1797,8 @@ class AllConnectServer:
                     }
             elif action == "get_status":
                 state_copy = dict(self.phone_state)
+                if req.get("omit_wallpaper"):
+                    state_copy.pop("wallpaper_b64", None)
                 state_copy["audio_on_pc"] = (
                     self.bt_audio.is_active
                     or bool(self.phone_state.get("call_audio_on_pc", False))
@@ -1823,6 +1883,7 @@ class AllConnectServer:
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "answer_on_pc"}
                     )
+                    await asyncio.sleep(0.45)
                     phone_name = self._combined_phone_bt_label()
                     await self.bt_audio.try_winrt_bt_reconnect(
                         mac=str(self.phone_state.get("phone_bt_mac", "")),
@@ -1866,6 +1927,7 @@ class AllConnectServer:
                             "active_call": dict(self.active_call),
                         }
                 elif cmd in ("decline", "end_call"):
+                    self._call_end_cooldown_until = time.monotonic() + 2.5
                     self.notifications.dismiss_incoming_call()
                     await asyncio.to_thread(self.call_audio.stop)
                     self.active_call = self._default_active_call()
@@ -1937,6 +1999,7 @@ class AllConnectServer:
                 elif cmd == "toggle_mute":
                     next_muted = not bool(self.active_call.get("muted", False))
                     self.active_call["muted"] = next_muted
+                    self.call_audio.set_muted(next_muted)
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "set_mute", "muted": next_muted}
                     )
@@ -1953,33 +2016,17 @@ class AllConnectServer:
                     to_pc = bool(req.get("to_pc", False))
                     ok_media, msg_media = await self.bt_audio.set_audio_to_pc(
                         to_pc,
-                        preferred_name=str(self.phone_state.get("phone_name", "")),
+                        preferred_name=self._combined_phone_bt_label(),
                     )
-                    self.phone_state["call_audio_on_pc"] = to_pc
-                    self.phone_state["audio_on_pc"] = self.bt_audio.is_active or to_pc
-                    sent_phone = await self._forward_to_phone(
-                        {
-                            "action": "phone_control",
-                            "command": "transfer_audio",
-                            "to_pc": to_pc,
-                        }
-                    )
-                    hfp_ready = bool(self.phone_state.get("bt_call_audio_ready", False))
-                    if to_pc:
-                        if hfp_ready:
-                            final_msg = "Call audio, mic & media routed to This PC"
-                        elif ok_media:
-                            final_msg = (
-                                "Media routed to PC. For voice call mic, enable 'Phone calls' in Phone Bluetooth settings."
-                            )
-                        else:
-                            final_msg = msg_media
-                    else:
-                        final_msg = "Audio & call mic returned to Phone"
+                    self.phone_state["media_audio_on_pc"] = bool(self.bt_audio.is_active)
+                    self.phone_state["audio_on_pc"] = bool(self.bt_audio.is_active)
+                    final_msg = msg_media
+                    if not to_pc:
+                        final_msg = "Media audio returned to Phone"
                     resp = {
-                        "ok": ok_media or sent_phone,
+                        "ok": ok_media,
                         "message": final_msg,
-                        "audio_on_pc": to_pc and (ok_media or hfp_ready),
+                        "audio_on_pc": bool(self.bt_audio.is_active),
                     }
                 elif cmd == "ring_phone" and bool(req.get("ring", False)) and not self._is_feature_enabled("find_my_phone"):
                     resp = {
@@ -2100,37 +2147,7 @@ class AllConnectServer:
                 ok = self.settings.set_feature(feature, enabled)
                 toggles_dict = asdict(self.settings.toggles)
                 if ok:
-                    if feature == "clipboard_sync" and enabled:
-                        cb_ok, current_text = await asyncio.to_thread(get_clipboard_text)
-                        if cb_ok and current_text:
-                            self._last_clipboard_text = current_text
-                    if feature == "remote_pc_on_phone" and not enabled:
-                        for active_id in list(self._pc_screen_tasks.keys()):
-                            await self._stop_pc_screen_stream(
-                                active_id, notify=True, reason="PC Screen on Phone turned OFF"
-                            )
-                    if feature == "remote_phone_on_pc" and not enabled and self.screen_cast_active:
-                        await self._forward_to_phone(
-                            {"action": "phone_control", "command": "stop_screen_cast"}
-                        )
-                    if feature == "find_my_phone" and not enabled and self.phone_state.get("is_ringing"):
-                        self.phone_state["is_ringing"] = False
-                        await self._forward_to_phone(
-                            {"action": "phone_control", "command": "ring_phone", "ring": False}
-                        )
-                    if feature == "phone_camera" and not enabled:
-                        self._vcam_phone_streaming = False
-                        self.phone_state["vcam_active"] = False
-                        self.vcam.set_phone_online(False)
-                        await self._forward_to_phone({"action": "vcam_control", "cmd": "stop"})
-                    if feature == "vlc_cinema_mode" and not enabled:
-                        await asyncio.to_thread(self.vlc_cinema.detach_phone)
-                        self._last_vlc_cinema_sig = (False, "stopped", "", "", (), 0, False, False)
-                        await self._push_vlc_cinema_to_phones(
-                            {"action": "vlc_cinema_state", "active": False, "state": "stopped"}
-                        )
-                    if feature == "remote_pc_unlock":
-                        await asyncio.to_thread(self._sync_unlock_config_to_programdata, enabled)
+                    await self._apply_toggle_side_effects(feature, enabled)
                     await self._forward_to_phone(
                         {"action": "settings_state", "ok": True, "toggles": toggles_dict}
                     )
@@ -2145,65 +2162,7 @@ class AllConnectServer:
                     "port": session.get("port", self.port),
                 }
             elif action == "unpair_phone":
-                try:
-                    # 1. Best-effort notify connected phones before closing sockets
-                    await self._forward_to_phone({"action": "unpaired"})
-                    await asyncio.sleep(0.08)
-                except Exception:
-                    pass
-                for dev_id, ws in list(self.connected_clients.items()):
-                    try:
-                        await ws.close(code=4000, reason="Unpaired by PC")
-                    except Exception:
-                        pass
-                self.connected_clients.clear()
-                self.client_modes.clear()
-                self.last_seen.clear()
-                self.security.paired_devices.clear()
-                self.security._active_pairing_tokens.clear()
-                self.security.active_pairing = None
-                self.security._save_paired_devices()
-                self._last_qr_session = None
-                self._last_qr_png_b64 = ""
-                self._last_qr_expires_at = 0.0
-                self.phone_state["phone_name"] = "Android Phone"
-                self.phone_state["bluetooth_connected"] = False
-                self.phone_state["bt_call_audio_ready"] = False
-                self.phone_state["bt_pc_in_range"] = False
-                self.phone_state["phone_bt_mac"] = ""
-                self.phone_state["phone_bt_name"] = ""
-                self._bt_onboarding_verified = False
-                self.active_call = {
-                    "state": "idle",
-                    "name": "",
-                    "number": "",
-                    "audio_on_pc": False,
-                    "muted": False,
-                    "output_device": "",
-                    "input_device": "",
-                    "started_ts": 0,
-                    "ignored": False,
-                }
-                try:
-                    self.bt_audio.set_paired_phone_bt(mac="", name="")
-                    self.call_audio.stop()
-                except Exception:
-                    pass
-                self.phone_media_state["has_session"] = False
-                self.phone_media_state["is_playing"] = False
-                self.phone_media_state["title"] = ""
-                self.phone_media_state["artist"] = ""
-                for p in (
-                    BASE_DIR / "unlock_enrollment_staging.json",
-                    Path(r"C:\ProgramData\AllConnect\unlock\unlock_devices.json"),
-                    self._bt_state_path,
-                ):
-                    try:
-                        if p.is_file():
-                            p.unlink()
-                    except Exception:
-                        pass
-                print("[UNPAIR] Phone unpaired and pairing data cleared.")
+                await self._perform_unpair_cleanup(notify_phone=True)
                 resp = {"ok": True, "message": "Phone unpaired and pairing data cleared."}
             elif action == "trigger_bt_connect":
                 sent = await self._forward_to_phone(
@@ -2672,16 +2631,21 @@ class AllConnectServer:
                 def _pick_img() -> dict:
                     try:
                         import mimetypes
-                        import tkinter as tk
-                        from tkinter import filedialog
-                        root = tk.Tk()
-                        root.withdraw()
-                        root.attributes("-topmost", True)
-                        path = filedialog.askopenfilename(
-                            title="Select Image or GIF for MMS",
-                            filetypes=[("Images & GIFs", "*.png;*.jpg;*.jpeg;*.gif;*.webp")],
+                        ps_script = (
+                            "Add-Type -AssemblyName System.Windows.Forms; "
+                            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+                            "$d.Title = 'Select Image or GIF for MMS'; "
+                            "$d.Filter = 'Images & GIFs|*.png;*.jpg;*.jpeg;*.gif;*.webp'; "
+                            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
                         )
-                        root.destroy()
+                        proc = subprocess.run(
+                            ["powershell.exe", "-NoProfile", "-STA", "-Command", ps_script],
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        path = (proc.stdout or "").strip()
                         if not path:
                             return {"ok": False, "cancelled": True}
                         p = Path(path)
@@ -2888,17 +2852,18 @@ class AllConnectServer:
                     )
                 continue
 
-            img_ok, img_hash, img_b64 = await asyncio.to_thread(get_clipboard_image_b64)
-            if img_ok and img_hash and img_b64 and img_hash != self._last_clipboard_img_hash:
-                self._last_clipboard_img_hash = img_hash
-                print(f"[CLIPBOARD IMAGE AUTO] PC -> Phone ({len(img_b64) // 1024} KB)")
-                await self._forward_to_phone(
-                    {
-                        "action": "clipboard_image_update",
-                        "image_b64": img_b64,
-                        "digest": img_hash,
-                    }
-                )
+            if time.monotonic() >= self._clipboard_img_suppress_until:
+                img_ok, img_hash, img_b64 = await asyncio.to_thread(get_clipboard_image_b64)
+                if img_ok and img_hash and img_b64 and img_hash != self._last_clipboard_img_hash:
+                    self._last_clipboard_img_hash = img_hash
+                    print(f"[CLIPBOARD IMAGE AUTO] PC -> Phone ({len(img_b64) // 1024} KB)")
+                    await self._forward_to_phone(
+                        {
+                            "action": "clipboard_image_update",
+                            "image_b64": img_b64,
+                            "digest": img_hash,
+                        }
+                    )
 
     async def _handle_encrypted_action(
         self,
@@ -3018,6 +2983,7 @@ class AllConnectServer:
                 "is_charging",
                 "wifi_connected",
                 "bluetooth_connected",
+                "hotspot_enabled",
                 "bt_call_audio_ready",
                 "bt_pc_in_range",
                 "call_audio_on_pc",
@@ -3115,6 +3081,8 @@ class AllConnectServer:
             resolved_name = self._resolve_caller_name(raw_name, raw_number)
 
             if state == "ringing":
+                if time.monotonic() < self._call_end_cooldown_until:
+                    return
                 prev_state = self.active_call.get("state")
                 same_ring = (
                     prev_state == "ringing"
@@ -3157,10 +3125,19 @@ class AllConnectServer:
                 self.phone_state["call_audio_on_pc"] = audio_on_pc
                 if audio_on_pc:
                     phone_name = self._combined_phone_bt_label()
-                    if not self.call_audio.is_active:
-                        await asyncio.to_thread(self.call_audio.start, phone_name)
-                    out_dev = self.call_audio.output_device or "Laptop Speakers"
-                    in_dev = self.call_audio.input_device or "Laptop Mic"
+                    ok_bridge = self.call_audio.is_active
+                    if not ok_bridge:
+                        ok_bridge, _ = await asyncio.to_thread(self.call_audio.start, phone_name)
+                    if not ok_bridge:
+                        await asyncio.to_thread(self.call_audio.stop)
+                        await self._forward_to_phone({"action": "call_control", "cmd": "transfer_to_phone"})
+                        audio_on_pc = False
+                        self.phone_state["call_audio_on_pc"] = False
+                        out_dev = "Phone Earpiece"
+                        in_dev = "Phone Mic"
+                    else:
+                        out_dev = self.call_audio.output_device or "Laptop Speakers"
+                        in_dev = self.call_audio.input_device or "Laptop Mic"
                 else:
                     # STRICT ON-DEMAND: Stay on Phone earpiece & stop bridge if running
                     if self.call_audio.is_active:
@@ -3211,41 +3188,17 @@ class AllConnectServer:
             )
             return
 
+        if action == "phone_unpaired":
+            await self._perform_unpair_cleanup(notify_phone=False)
+            return
+
         if action == "set_toggle":
             feature = str(payload.get("feature", ""))
             enabled = bool(payload.get("enabled", False))
             ok = self.settings.set_feature(feature, enabled)
 
-            if ok and feature == "clipboard_sync" and enabled:
-                cb_ok, current_text = await asyncio.to_thread(get_clipboard_text)
-                if cb_ok and current_text:
-                    self._last_clipboard_text = current_text
-            if ok and feature == "remote_pc_on_phone" and not enabled:
-                for active_id in list(self._pc_screen_tasks.keys()):
-                    await self._stop_pc_screen_stream(
-                        active_id, notify=True, reason="PC Screen on Phone turned OFF"
-                    )
-            if ok and feature == "universal_input" and not enabled:
-                self.universal_input.set_active(False)
-            if ok and feature == "proximity_auto_lock" and not enabled:
-                self._cancel_proximity_lock()
-            if ok and feature == "phone_camera" and not enabled:
-                self._vcam_phone_streaming = False
-                self.phone_state["vcam_active"] = False
-                self.vcam.set_phone_online(False)
-                await self._send_encrypted(
-                    websocket, device_id, {"action": "vcam_control", "cmd": "stop"}
-                )
-            if ok and feature == "vlc_cinema_mode" and not enabled:
-                await asyncio.to_thread(self.vlc_cinema.detach_phone)
-                self._last_vlc_cinema_sig = (False, "stopped", "", (), 0, False)
-                await self._send_encrypted(
-                    websocket,
-                    device_id,
-                    {"action": "vlc_cinema_state", "active": False, "state": "stopped"},
-                )
-            if ok and feature == "remote_pc_unlock":
-                await asyncio.to_thread(self._sync_unlock_config_to_programdata, enabled)
+            if ok:
+                await self._apply_toggle_side_effects(feature, enabled)
 
             await self._send_encrypted(
                 websocket,
@@ -3276,8 +3229,9 @@ class AllConnectServer:
 
             otp_copied = False
             if otp and auto_copy_otp:
-                self._last_clipboard_text = otp
                 cb_ok, _ = await asyncio.to_thread(set_clipboard_text, otp)
+                if cb_ok:
+                    self._last_clipboard_text = otp
                 otp_copied = bool(cb_ok)
 
             self.notifications.show_notification(
@@ -3408,8 +3362,9 @@ class AllConnectServer:
                     )
                 return
 
-            self._last_clipboard_text = text
             ok, msg = await asyncio.to_thread(set_clipboard_text, text)
+            if ok:
+                self._last_clipboard_text = text
             await self._send_encrypted(
                 websocket,
                 device_id,
@@ -3468,10 +3423,12 @@ class AllConnectServer:
             if not img_b64:
                 return
             digest = hashlib.blake2b(img_b64.encode("ascii", errors="ignore"), digest_size=16).hexdigest()
-            if digest == self._last_clipboard_img_hash:
+            if digest == self._last_incoming_img_digest or digest == self._last_clipboard_img_hash:
                 return
+            self._clipboard_img_suppress_until = time.monotonic() + 1.5
             ok, msg = await asyncio.to_thread(set_clipboard_image_b64, img_b64)
             if ok:
+                self._last_incoming_img_digest = digest
                 _, new_hash, _ = await asyncio.to_thread(get_clipboard_image_b64)
                 self._last_clipboard_img_hash = new_hash or digest
                 print(f"[CLIPBOARD IMAGE AUTO] Phone -> PC ({len(img_b64) // 1024} KB)")
@@ -3517,6 +3474,16 @@ class AllConnectServer:
         if action == "pc_fs_list":
             req_id = str(payload.get("req_id", ""))
             raw_path = str(payload.get("path", ""))
+            if raw_path:
+                safe_ok, resolved_p, path_err = is_safe_pc_path(raw_path)
+                if not safe_ok or resolved_p is None:
+                    await self._send_encrypted(
+                        websocket,
+                        device_id,
+                        {"action": "pc_fs_list_data", "req_id": req_id, "ok": False, "error": path_err},
+                    )
+                    return
+                raw_path = str(resolved_p)
             listing = await asyncio.to_thread(self._list_pc_directory, raw_path)
             listing["action"] = "pc_fs_list_data"
             listing["req_id"] = req_id
@@ -3526,10 +3493,18 @@ class AllConnectServer:
         if action == "pc_fs_thumb":
             req_id = str(payload.get("req_id", ""))
             raw_path = str(payload.get("path", ""))
+            safe_ok, resolved_p, path_err = is_safe_pc_path(raw_path)
+            if not safe_ok or resolved_p is None:
+                await self._send_encrypted(
+                    websocket,
+                    device_id,
+                    {"action": "pc_fs_thumb_data", "req_id": req_id, "ok": False, "path": raw_path, "image_b64": "", "message": path_err},
+                )
+                return
             max_px = int(payload.get("max_px", 220) or 220)
             try:
                 img_b64 = await asyncio.to_thread(
-                    self._make_pc_thumb_b64, raw_path, max_px
+                    self._make_pc_thumb_b64, str(resolved_p), max_px
                 )
                 await self._send_encrypted(
                     websocket,
@@ -3572,8 +3547,19 @@ class AllConnectServer:
             paths = payload.get("paths", [])
             if not isinstance(paths, list) or not paths:
                 return
+            safe_paths: list[str] = []
+            for p in paths:
+                safe_ok, resolved_p, path_err = is_safe_pc_path(str(p))
+                if not safe_ok or resolved_p is None:
+                    await self._send_encrypted(
+                        websocket,
+                        device_id,
+                        {"action": "control_ack", "ok": False, "message": path_err},
+                    )
+                    return
+                safe_paths.append(str(resolved_p))
             try:
-                batch = self.transfer_server.register_outgoing_batch([str(p) for p in paths])
+                batch = self.transfer_server.register_outgoing_batch(safe_paths)
                 await self._send_encrypted(
                     websocket,
                     device_id,
@@ -3895,6 +3881,7 @@ class AllConnectServer:
                 )
                 return
 
+            self.transfer_server.save_dir.mkdir(parents=True, exist_ok=True)
             dest = self.transfer_server.save_dir / safe_name
             if dest.exists():
                 stem, suf = dest.stem, dest.suffix
@@ -4055,9 +4042,9 @@ class AllConnectServer:
                     {"action": "control_ack", "ok": False, "message": "No OCR text received"},
                 )
                 return
-            self._last_clipboard_text = text
             ok, msg = await asyncio.to_thread(set_clipboard_text, text)
             if ok:
+                self._last_clipboard_text = text
                 preview = text if len(text) <= 100 else text[:97] + "..."
                 self.notifications.show_notification(
                     app_name="Instant Photo OCR",
@@ -4732,6 +4719,7 @@ class AllConnectServer:
             sensor_orient = int((wc_query.get("orient") or ["0"])[0] or 0)
         except Exception:
             sensor_orient = 0
+        self._active_webcam_ws = websocket
         self._vcam_phone_streaming = True
         self.phone_state["vcam_active"] = True
         try:
@@ -4761,8 +4749,10 @@ class AllConnectServer:
         except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
             pass
         finally:
-            self._vcam_phone_streaming = False
-            self.phone_state["vcam_active"] = False
+            if self._active_webcam_ws is websocket:
+                self._active_webcam_ws = None
+                self._vcam_phone_streaming = False
+                self.phone_state["vcam_active"] = False
 
     async def _handle_binary_phone_screen_ws(
         self, websocket: websockets.ServerConnection, req_path: str
@@ -4783,6 +4773,7 @@ class AllConnectServer:
         except Exception:
             cur_w, cur_h = 0, 0
 
+        self._active_phone_screen_ws = websocket
         try:
             async for msg in websocket:
                 if isinstance(msg, str):
@@ -4827,15 +4818,117 @@ class AllConnectServer:
         except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
             pass
         finally:
-            if self.screen_cast_active:
-                self.screen_cast_active = False
-                self.phone_state["screen_cast_active"] = False
+            if self._active_phone_screen_ws is websocket:
+                self._active_phone_screen_ws = None
+                if self.screen_cast_active or self.phone_state.get("screen_cast_active"):
+                    self.screen_cast_active = False
+                    self.phone_state["screen_cast_active"] = False
+                    try:
+                        await self._broadcast_screen_data(
+                            json.dumps({"type": "screen_state", "active": False})
+                        )
+                    except Exception:
+                        pass
+
+    async def _apply_toggle_side_effects(self, feature: str, enabled: bool) -> None:
+        if feature == "clipboard_sync" and enabled:
+            cb_ok, current_text = await asyncio.to_thread(get_clipboard_text)
+            if cb_ok and current_text:
+                self._last_clipboard_text = current_text
+        if feature == "companion_side_panel" and not enabled:
+            self.companion_panel.hide()
+        if feature == "remote_pc_on_phone" and not enabled:
+            for active_id in list(self._pc_screen_tasks.keys()):
+                await self._stop_pc_screen_stream(
+                    active_id, notify=True, reason="PC Screen on Phone turned OFF"
+                )
+        if feature == "remote_phone_on_pc" and not enabled and self.screen_cast_active:
+            await self._forward_to_phone(
+                {"action": "phone_control", "command": "stop_screen_cast"}
+            )
+        if feature == "universal_input" and not enabled:
+            self.universal_input.set_active(False)
+        if feature == "proximity_auto_lock" and not enabled:
+            self._cancel_proximity_lock()
+        if feature == "find_my_phone" and not enabled and self.phone_state.get("is_ringing"):
+            self.phone_state["is_ringing"] = False
+            await self._forward_to_phone(
+                {"action": "phone_control", "command": "ring_phone", "ring": False}
+            )
+        if feature == "phone_camera" and not enabled:
+            self._vcam_phone_streaming = False
+            self.phone_state["vcam_active"] = False
+            self.vcam.set_phone_online(False)
+            await self._forward_to_phone({"action": "vcam_control", "cmd": "stop"})
+        if feature == "vlc_cinema_mode" and not enabled:
+            await asyncio.to_thread(self.vlc_cinema.detach_phone)
+            self._last_vlc_cinema_sig = (False, "stopped", "", "", (), 0, False, False)
+            await self._push_vlc_cinema_to_phones(
+                {"action": "vlc_cinema_state", "active": False, "state": "stopped"}
+            )
+        if feature == "remote_pc_unlock":
+            await asyncio.to_thread(self._sync_unlock_config_to_programdata, enabled)
+
+    async def _perform_unpair_cleanup(self, notify_phone: bool = True) -> None:
+        if notify_phone:
+            try:
+                await self._forward_to_phone({"action": "unpaired"})
+                await asyncio.sleep(0.08)
+            except Exception:
+                pass
+        for dev_id in list(self.connected_clients.keys()):
+            ws = self.connected_clients.get(dev_id)
+            if ws is not None:
                 try:
-                    await self._broadcast_screen_data(
-                        json.dumps({"type": "screen_state", "active": False})
-                    )
+                    await ws.close(code=4000, reason="Unpaired")
                 except Exception:
                     pass
+            self.transfer_keys.remove_device(dev_id)
+        for dev_id in list(self.security.paired_devices.keys()):
+            self.transfer_keys.remove_device(dev_id)
+        self.connected_clients.clear()
+        self.client_modes.clear()
+        self.last_seen.clear()
+        self.security.paired_devices.clear()
+        self.security._active_pairing_tokens.clear()
+        self.security.active_pairing = None
+        self.security._save_paired_devices()
+        self._last_qr_session = None
+        self._last_qr_png_b64 = ""
+        self._last_qr_expires_at = 0.0
+        self.phone_contacts = []
+        self.phone_call_log = []
+        self.notifications.clear_history()
+        self.phone_state["phone_name"] = "Android Phone"
+        self.phone_state["bluetooth_connected"] = False
+        self.phone_state["bt_call_audio_ready"] = False
+        self.phone_state["bt_pc_in_range"] = False
+        self.phone_state["phone_bt_mac"] = ""
+        self.phone_state["phone_bt_name"] = ""
+        self.phone_state["wallpaper_b64"] = None
+        self.phone_state["capabilities"] = {}
+        self._bt_onboarding_verified = False
+        self.active_call = self._default_active_call()
+        try:
+            self.bt_audio.set_paired_phone_bt(mac="", name="")
+            self.call_audio.stop()
+        except Exception:
+            pass
+        self.phone_media_state["has_session"] = False
+        self.phone_media_state["is_playing"] = False
+        self.phone_media_state["title"] = ""
+        self.phone_media_state["artist"] = ""
+        for p in (
+            BASE_DIR / "unlock_enrollment_staging.json",
+            Path(r"C:\ProgramData\AllConnect\unlock\unlock_devices.json"),
+            self._bt_state_path,
+        ):
+            try:
+                if p.is_file():
+                    p.unlink()
+            except Exception as exc:
+                print(f"[UNPAIR] Could not remove {p}: {exc}")
+        print("[UNPAIR] Phone unpaired and pairing data cleared.")
 
     async def _connection_handler(self, websocket: websockets.ServerConnection) -> None:
         if getattr(websocket, "_gw_mode", None) == "http":
@@ -5110,9 +5203,16 @@ class AllConnectServer:
                         )
                         continue
 
-                    await self._handle_encrypted_action(
-                        websocket, authed_device_id, payload, conn_mode
-                    )
+                    try:
+                        await self._handle_encrypted_action(
+                            websocket, authed_device_id, payload, conn_mode
+                        )
+                    except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
+                        raise
+                    except Exception as act_exc:
+                        act_name = payload.get("action") if isinstance(payload, dict) else "?"
+                        print(f"[WS ACTION ERROR] action={act_name}: {act_exc!r}")
+                        traceback.print_exc()
                     continue
 
                 await websocket.send(json.dumps({"type": "error", "message": "Invalid request type"}))
@@ -5139,9 +5239,19 @@ class AllConnectServer:
                     self.phone_state["vcam_active"] = False
                     self.vcam.set_phone_online(False)
                     self.notifications.dismiss_incoming_call()
-                    await asyncio.to_thread(self.call_audio.stop)
-                    self.phone_state["call_audio_on_pc"] = False
-                    self.active_call = self._default_active_call()
+                    if self.call_audio.is_active:
+                        async def _delayed_call_stop() -> None:
+                            await asyncio.sleep(10.0)
+                            if not self.connected_clients and self.call_audio.is_active:
+                                await asyncio.to_thread(self.call_audio.stop)
+                                self.phone_state["call_audio_on_pc"] = False
+                                self.active_call = self._default_active_call()
+                        if self._call_disconnect_stop_task:
+                            self._call_disconnect_stop_task.cancel()
+                        self._call_disconnect_stop_task = asyncio.create_task(_delayed_call_stop())
+                    else:
+                        self.phone_state["call_audio_on_pc"] = False
+                        self.active_call = self._default_active_call()
                     self.phone_media_state["has_session"] = False
                     self.phone_media_state["is_playing"] = False
                 if not self.connected_clients:
@@ -5161,6 +5271,7 @@ class AllConnectServer:
             self._handle_ipc_client,
             host="127.0.0.1",
             port=self.ipc_port,
+            limit=8 * 1024 * 1024,
         )
 
         self.laser_overlay.warmup()
@@ -5373,7 +5484,7 @@ class AllConnectServer:
                 self._connection_handler,
                 self.host,
                 self.port,
-                max_size=4 * 1024 * 1024,
+                max_size=12 * 1024 * 1024,
                 compression=None,
                 ping_interval=20,
                 ping_timeout=25,
@@ -5439,9 +5550,11 @@ class AllConnectServer:
 
 
 async def run_self_test() -> None:
+    import tempfile
     test_port = 8775
     test_transfer_port = 8776
     test_ipc_port = 8777
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ac_selftest_"))
     server = AllConnectServer(
         host="127.0.0.1",
         port=test_port,
@@ -5450,52 +5563,98 @@ async def run_self_test() -> None:
         enable_discovery=False,
         enable_global_tunnel=False,
     )
-    qr_session = server.generate_pairing_qr(host_ip="127.0.0.1")
-    print(f"1. QR code saved: {server.last_qr_path}")
-
+    server.adaptive_ai.profile_path = tmp_dir / "adaptive_profile.json"
     test_phone_id = "phone-self-test-01"
-    phone_priv = X25519PrivateKey.generate()
-    phone_pub_b64 = b64e(
-        phone_priv.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
+    try:
+        qr_session = server.generate_pairing_qr(host_ip="127.0.0.1")
+        print(f"1. QR code saved: {server.last_qr_path}")
+
+        phone_priv = X25519PrivateKey.generate()
+        phone_pub_b64 = b64e(
+            phone_priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
         )
-    )
-    phone_aes_key = derive_shared_key(
-        phone_priv,
-        b64d(qr_session["pc_public_key"]),
-        b64d(qr_session["token"]),
-    )
+        phone_aes_key = derive_shared_key(
+            phone_priv,
+            b64d(qr_session["pc_public_key"]),
+            b64d(qr_session["token"]),
+        )
 
-    async with websockets.serve(
-        server._connection_handler,
-        "127.0.0.1",
-        test_port,
-        compression=None,
-    ):
-        uri = f"ws://127.0.0.1:{test_port}"
+        async with websockets.serve(
+            server._connection_handler,
+            "127.0.0.1",
+            test_port,
+            compression=None,
+        ):
+            uri = f"ws://127.0.0.1:{test_port}"
 
-        async with websockets.connect(uri) as ws:
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "pair_request",
-                        "device_id": test_phone_id,
-                        "device_name": "Appu Test Phone",
-                        "public_key": phone_pub_b64,
-                        "token": qr_session["token"],
-                    }
+            async with websockets.connect(uri, proxy=None) as ws:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "pair_request",
+                            "device_id": test_phone_id,
+                            "device_name": "Appu Test Phone",
+                            "public_key": phone_pub_b64,
+                            "token": qr_session["token"],
+                        }
+                    )
                 )
-            )
-            pair_reply = json.loads(await ws.recv())
-            assert pair_reply["ok"] is True, f"Pairing failed: {pair_reply}"
-            welcome = decrypt_payload(
-                phone_aes_key, pair_reply["packet"], aad_text=test_phone_id
-            )
-            print(f"2. Pairing OK! Transfer port: {welcome['transfer_port']}")
+                pair_reply = json.loads(await ws.recv())
+                assert pair_reply["ok"] is True, f"Pairing failed: {pair_reply}"
+                welcome = decrypt_payload(
+                    phone_aes_key, pair_reply["packet"], aad_text=test_phone_id
+                )
+                print(f"2. Pairing OK! Transfer port: {welcome['transfer_port']}")
 
-    server.security.unpair_device(test_phone_id)
-    server.transfer_keys.remove_device(test_phone_id)
+                telem_pkt = encrypt_payload(
+                    phone_aes_key,
+                    {
+                        "action": "phone_telemetry",
+                        "phone_name": "Appu Test Phone",
+                        "battery_percent": 88,
+                        "is_charging": True,
+                        "wifi_connected": True,
+                        "bluetooth_connected": True,
+                        "hotspot_enabled": True,
+                        "capabilities": {
+                            "sdk_int": 35,
+                            "bluetooth_supported": True,
+                            "mms_supported": True,
+                            "has_gyroscope": True,
+                        },
+                    },
+                    aad_text=test_phone_id,
+                )
+                await ws.send(json.dumps({"type": "encrypted", "packet": telem_pkt}))
+
+                hb_pkt = encrypt_payload(
+                    phone_aes_key,
+                    {"action": "heartbeat"},
+                    aad_text=test_phone_id,
+                )
+                await ws.send(json.dumps({"type": "encrypted", "packet": hb_pkt}))
+
+                hb_ack = None
+                for _ in range(5):
+                    raw_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    if raw_msg.get("type") == "encrypted":
+                        dec = decrypt_payload(
+                            phone_aes_key, raw_msg["packet"], aad_text=test_phone_id
+                        )
+                        if dec.get("action") == "heartbeat_ack":
+                            hb_ack = dec
+                            break
+                assert hb_ack is not None and hb_ack.get("status") == "online", f"Bad hb_ack: {hb_ack}"
+                assert server.phone_state.get("hotspot_enabled") is True, "hotspot_enabled not updated!"
+                print("3. Telemetry + Hotspot + Heartbeat ACK OK!")
+    finally:
+        server.security.unpair_device(test_phone_id)
+        server.transfer_keys.remove_device(test_phone_id)
+        import shutil
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     print("Secure server self-test 100% PASSED!")
 
 

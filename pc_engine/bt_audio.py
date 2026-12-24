@@ -89,7 +89,8 @@ class BluetoothAudioBridge:
         self._paired_phone_bt_name = (name or "").strip()
 
     async def try_winrt_bt_reconnect(self, mac: str = "", name: str = "", force: bool = False) -> bool:
-        """Non-blocking WinRT Bluetooth device / audio profile wake for bonded phone."""
+        """Non-blocking WinRT Bluetooth audio profile wake for bonded phone."""
+        import re
         import sys
         import time
 
@@ -99,38 +100,42 @@ class BluetoothAudioBridge:
         if not force and (now - self._last_wake_ts) < 30.0:
             return False
         self._last_wake_ts = now
-        target_mac = (mac or self._paired_phone_bt_mac or "").strip().replace(":", "").replace("-", "")
-        if not target_mac:
+
+        target_mac = (mac or self._paired_phone_bt_mac or "").strip().replace(":", "").replace("-", "").upper()
+        if target_mac and not re.fullmatch(r"[0-9A-F]{12}", target_mac):
+            target_mac = ""
+        target_name = (name or self._paired_phone_bt_name or "").strip().lower()
+        if not target_mac and not target_name:
             return False
 
-        def _wake() -> bool:
-            import subprocess
-
-            ps_cmd = (
-                f"$addr = [Convert]::ToUInt64('{target_mac}', 16); "
-                "$null = [Windows.Devices.Bluetooth.BluetoothDevice, Windows.Devices.Bluetooth, ContentType=WindowsRuntime]; "
-                "$op = [Windows.Devices.Bluetooth.BluetoothDevice]::FromBluetoothAddressAsync($addr); "
-                "$task = [System.WindowsRuntimeSystemExtensions]::AsTask($op); "
-                "$task.Wait(2500) | Out-Null; "
-                "if ($task.IsCompletedSuccessfully -and $task.Result) { "
-                "  $dev = $task.Result; "
-                "  if ($dev.ConnectionStatus -eq 'Connected') { exit 0 }; "
-                "  $rf = $dev.GetRfcommServicesAsync(); "
-                "  $rt = [System.WindowsRuntimeSystemExtensions]::AsTask($rf); "
-                "  $rt.Wait(2500) | Out-Null; "
-                "  exit 0 "
-                "}; exit 1"
-            )
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
-                capture_output=True,
-                timeout=6,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            return res.returncode == 0
-
         try:
-            return await asyncio.to_thread(_wake)
+            from winrt.windows.devices.enumeration import DeviceInformation
+            from winrt.windows.media.audio import (
+                AudioPlaybackConnection,
+                AudioPlaybackConnectionOpenResultStatus,
+            )
+            selector = AudioPlaybackConnection.get_device_selector()
+            devices = await DeviceInformation.find_all_async_aqs_filter(selector)
+            if not devices:
+                return False
+            for dev in devices:
+                d_name = (dev.name or "").lower()
+                d_id = (dev.id or "").upper()
+                if (target_name and (target_name in d_name or d_name in target_name)) or (
+                    target_mac and target_mac in d_id
+                ):
+                    conn = AudioPlaybackConnection.try_create_from_id(dev.id)
+                    if conn is not None:
+                        await conn.start_async()
+                        res = await conn.open_async()
+                        ok = res.status == AudioPlaybackConnectionOpenResultStatus.SUCCESS
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        if ok:
+                            return True
+            return False
         except Exception:
             return False
 
@@ -212,6 +217,17 @@ class BluetoothAudioBridge:
                     await conn.start_async()
                     result = await conn.open_async()
                     if result.status == AudioPlaybackConnectionOpenResultStatus.SUCCESS:
+                        try:
+                            from winrt.windows.media.audio import AudioPlaybackConnectionState
+                            def _on_state_changed(sender, _args):
+                                try:
+                                    if sender.state != AudioPlaybackConnectionState.OPENED:
+                                        self._active = False
+                                except Exception:
+                                    pass
+                            conn.add_state_changed(_on_state_changed)
+                        except Exception:
+                            pass
                         self._connections.append(conn)
                         opened_names.append(dev.name)
                         break
@@ -244,8 +260,11 @@ class BluetoothAudioBridge:
                 devs = await DeviceInformation.find_all_async(cls)
                 for dev in devs:
                     name = (dev.name or "").lower()
-                    if "hands-free" in name or "hfp" in name:
-                        if not pref or pref in name or "bluetooth" in name:
+                    if "hands-free" in name or "hfp" in name or "bluetooth" in name:
+                        if not pref:
+                            return True
+                        tokens = [t for t in pref.split() if len(t) >= 3]
+                        if any(t in name for t in tokens):
                             return True
             return False
         except Exception:

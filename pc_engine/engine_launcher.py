@@ -66,10 +66,11 @@ def main() -> int:
         except SystemExit:
             raise
         except Exception as exc:
+            import json
             system_setup._log_setup(
                 f"[FATAL] system-setup unhandled error:\n{traceback.format_exc()}"
             )
-            print(f'{{"ok": false, "message": "{exc}"}}')
+            print(json.dumps({"ok": False, "message": str(exc)}))
             return 1
         return 0
     if args.mode == "unlock-setup":

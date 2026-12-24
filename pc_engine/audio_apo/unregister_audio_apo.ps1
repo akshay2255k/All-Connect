@@ -1,16 +1,30 @@
 # All Connect - Universal OEM Audio Restoration & Unregistrar (Admin)
 param(
     [string]$BackupPath = "",
+    [string]$LogFile = "",
     [switch]$Silent,
     [switch]$DetachOnly
 )
 $ErrorActionPreference = 'Continue'
 
+# Elevation guard: must run as Administrator or LocalSystem
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($id)
+if (-not ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $id.IsSystem)) {
+    Write-Error 'Administrator or SYSTEM privileges required.'
+    exit 1
+}
+
 $Clsid = '{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}'
-$LogDir = Join-Path $env:LOCALAPPDATA 'AllConnect\additional_packs\volume_booster'
-$LogFile = Join-Path $LogDir 'apo_setup.log'
 $InstallDir = Join-Path $env:ProgramData 'AllConnect\audio_apo'
 $DllDest = Join-Path $InstallDir 'AllConnectAudioAPO.dll'
+if (-not $LogFile) {
+    $LogDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'AllConnect\additional_packs\volume_booster' } else { $InstallDir }
+    $LogFile = Join-Path $LogDir 'apo_setup.log'
+} else {
+    $LogDir = Split-Path -Parent $LogFile
+    if ($LogDir) { New-Item -ItemType Directory -Force -Path $LogDir | Out-Null }
+}
 if (-not $BackupPath) {
     $BackupPath = Join-Path $InstallDir 'oem_audio_original_backup.json'
 }
@@ -145,31 +159,37 @@ if (Test-Path $BackupPath) {
 
                 # Restore every original FxProperties key with exact RegistryValueKind
                 foreach ($p in $saved.PSObject.Properties) {
-                    $k = $p.Name
-                    $kind = [string]$p.Value.kind
-                    $val = $p.Value.value
-                    switch ($kind) {
-                        'MultiString' {
-                            $arr = @()
-                            if ($null -ne $val) { $arr = [string[]]@($val) }
-                            New-ItemProperty -Path $fxPath -Name $k -PropertyType MultiString -Value $arr -Force | Out-Null
+                    try {
+                        $k = $p.Name
+                        $kind = [string]$p.Value.kind
+                        $val = $p.Value.value
+                        switch ($kind) {
+                            'MultiString' {
+                                $arr = @()
+                                if ($null -ne $val) { $arr = [string[]]@($val) }
+                                New-ItemProperty -Path $fxPath -Name $k -PropertyType MultiString -Value $arr -Force | Out-Null
+                            }
+                            'DWord' {
+                                $dwVal = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$val), 0)
+                                New-ItemProperty -Path $fxPath -Name $k -PropertyType DWord -Value $dwVal -Force | Out-Null
+                            }
+                            'QWord' {
+                                $qwVal = [BitConverter]::ToInt64([BitConverter]::GetBytes([uint64]$val), 0)
+                                New-ItemProperty -Path $fxPath -Name $k -PropertyType QWord -Value $qwVal -Force | Out-Null
+                            }
+                            'Binary' {
+                                $bytes = [Convert]::FromBase64String([string]$val)
+                                New-ItemProperty -Path $fxPath -Name $k -PropertyType Binary -Value $bytes -Force | Out-Null
+                            }
+                            'ExpandString' {
+                                New-ItemProperty -Path $fxPath -Name $k -PropertyType ExpandString -Value ([string]$val) -Force | Out-Null
+                            }
+                            default {
+                                New-ItemProperty -Path $fxPath -Name $k -PropertyType String -Value ([string]$val) -Force | Out-Null
+                            }
                         }
-                        'DWord' {
-                            New-ItemProperty -Path $fxPath -Name $k -PropertyType DWord -Value ([int]$val) -Force | Out-Null
-                        }
-                        'QWord' {
-                            New-ItemProperty -Path $fxPath -Name $k -PropertyType QWord -Value ([long]$val) -Force | Out-Null
-                        }
-                        'Binary' {
-                            $bytes = [Convert]::FromBase64String([string]$val)
-                            New-ItemProperty -Path $fxPath -Name $k -PropertyType Binary -Value $bytes -Force | Out-Null
-                        }
-                        'ExpandString' {
-                            New-ItemProperty -Path $fxPath -Name $k -PropertyType ExpandString -Value ([string]$val) -Force | Out-Null
-                        }
-                        default {
-                            New-ItemProperty -Path $fxPath -Name $k -PropertyType String -Value ([string]$val) -Force | Out-Null
-                        }
+                    } catch {
+                        Write-Log "Property restore note ($k): $($_.Exception.Message)"
                     }
                 }
             }
@@ -178,7 +198,9 @@ if (Test-Path $BackupPath) {
     } catch {
         Write-Log "Snapshot restore note: $($_.Exception.Message)"
     }
-    Remove-Item -Path $BackupPath -Force -ErrorAction SilentlyContinue
+    if (-not $DetachOnly) {
+        Remove-Item -Path $BackupPath -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # 2. Safety sweep: unconditionally strip only our CLSID from all render endpoints
@@ -230,14 +252,18 @@ if ($audioWasRunning) {
     Restart-Service -Name AudioEndpointBuilder -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 600
     Start-Service -Name audiosrv -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
+    for ($w = 0; $w -lt 16; $w++) {
+        $asvc = Get-Service -Name audiosrv -ErrorAction SilentlyContinue
+        if ($asvc -and $asvc.Status -eq 'Running') { break }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 # 4. Restart / ensure all installed OEM Audio APO services are Running (TrueHarmony, DTS, Dolby, Nahimic, Waves, Realtek)
 try {
     $oemSvcs = Get-Service -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -match '^(RtkAudioUniversalService|DtsApo4Service|DolbyDAXAPI|NahimicService|WavesSysSvc|AcerARTAIMMXService)$' -or
-        ($_.StartType -eq 'Automatic' -and $_.Name -match '(RtkAudio|DtsApo|Dolby|Nahimic|Waves|Realtek)')
+        ($_.StartType -eq 'Automatic' -and $_.Name -match '(RtkAudio|DtsApo|Dolby|Nahimic|Waves|Realtek|TrueHarmony|SonicStudio)')
     }
     foreach ($osvc in $oemSvcs) {
         try {

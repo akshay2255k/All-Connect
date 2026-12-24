@@ -21,6 +21,7 @@ from typing import Any
 
 from adaptive_ai import find_adb_exe
 from app_paths import get_data_dir, is_frozen
+from notification_popup import encode_pipe_payload, decode_pipe_line
 
 DEFAULT_IPC_PORT = 8767
 MULTI_APP_LOG = get_data_dir() / "multi_app.log"
@@ -50,12 +51,15 @@ def _ipc_call(payload: dict[str, Any], ipc_port: int = DEFAULT_IPC_PORT, timeout
 
 
 class MultiAppManager:
-    def __init__(self, ipc_port: int = DEFAULT_IPC_PORT) -> None:
+    def __init__(self, ipc_port: int = DEFAULT_IPC_PORT, ws_port: int = 8765) -> None:
         self._ipc_port = ipc_port
+        self._ws_port = ws_port
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._err_fh = None
         self._created_overlay_vd = False
+        self._vd_serial = ""
+        self._orig_overlay_val: str | None = None
 
     def get_adb_status(self) -> dict[str, Any]:
         adb = find_adb_exe()
@@ -135,6 +139,17 @@ class MultiAppManager:
             return False, 0
         cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
+            orig_p = subprocess.run(
+                [adb, "-s", serial, "shell", "settings", "get", "global", "overlay_display_devices"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=cflags,
+            )
+            orig_val = (orig_p.stdout or "").strip()
+            self._vd_serial = serial
+            self._orig_overlay_val = None if (not orig_val or orig_val.lower() == "null") else orig_val
+
             subprocess.run(
                 [adb, "-s", serial, "shell", "settings", "put", "global", "overlay_display_devices", "540x1140/240"],
                 capture_output=True,
@@ -151,9 +166,15 @@ class MultiAppManager:
                 timeout=4,
                 creationflags=cflags,
             )
-            ids = re.findall(r"mDisplayId=(\d+)", dp.stdout or "")
-            sec_ids = [int(x) for x in ids if int(x) > 0]
+            dp_text = dp.stdout or ""
+            sec_ids: list[int] = []
+            for m in re.finditer(r"mDisplayId=(\d+)(.*?)(?=mDisplayId=\d+|\Z)", dp_text, re.S):
+                did = int(m.group(1))
+                block = m.group(2)
+                if did > 0 and "ScreenCastService" not in block and "com.appu.allconnect" not in block:
+                    sec_ids.append(did)
             if not sec_ids:
+                self.cleanup_virtual_display()
                 return False, 0
             disp_id = sec_ids[-1]
             res_p = subprocess.run(
@@ -163,18 +184,25 @@ class MultiAppManager:
                 timeout=4,
                 creationflags=cflags,
             )
-            comp_lines = [ln.strip() for ln in (res_p.stdout or "").splitlines() if "/" in ln]
+            comp_pat = re.compile(rf"^{re.escape(package)}/[A-Za-z0-9_.$]+$")
+            comp_lines = [ln.strip() for ln in (res_p.stdout or "").splitlines() if comp_pat.match(ln.strip())]
             if not comp_lines:
+                self.cleanup_virtual_display()
                 return False, 0
-            subprocess.run(
+            am_p = subprocess.run(
                 [adb, "-s", serial, "shell", "am", "start", "--display", str(disp_id), "-n", comp_lines[-1]],
                 capture_output=True,
                 text=True,
                 timeout=5,
                 creationflags=cflags,
             )
+            am_out = f"{am_p.stdout} {am_p.stderr}"
+            if am_p.returncode != 0 or any(e in am_out for e in ("Error:", "SecurityException", "Exception")):
+                self.cleanup_virtual_display()
+                return False, 0
             return True, disp_id
         except Exception:
+            self.cleanup_virtual_display()
             return False, 0
 
     def cleanup_virtual_display(self) -> None:
@@ -184,9 +212,14 @@ class MultiAppManager:
         adb = find_adb_exe()
         if not adb:
             return
+        cmd_prefix = [adb, "-s", self._vd_serial] if self._vd_serial else [adb]
         try:
+            if self._orig_overlay_val:
+                args = cmd_prefix + ["shell", "settings", "put", "global", "overlay_display_devices", self._orig_overlay_val]
+            else:
+                args = cmd_prefix + ["shell", "settings", "delete", "global", "overlay_display_devices"]
             subprocess.run(
-                [adb, "shell", "settings", "put", "global", "overlay_display_devices", "null"],
+                args,
                 capture_output=True,
                 text=True,
                 timeout=4,
@@ -248,13 +281,13 @@ class MultiAppManager:
             self._proc = None
             return None
 
-    def show_window(self, app_name: str, package: str, mode_label: str, audio_supported: bool = False) -> None:
+    def show_window(self, app_name: str, package: str, mode_label: str) -> None:
         payload = {
             "event": "show_app",
             "app_name": app_name,
             "package": package,
             "mode_label": mode_label,
-            "audio_supported": bool(audio_supported),
+            "ws_port": int(self._ws_port),
         }
         with self._lock:
             for _ in range(2):
@@ -262,7 +295,7 @@ class MultiAppManager:
                 if proc is None or proc.stdin is None:
                     break
                 try:
-                    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    proc.stdin.write(encode_pipe_payload(payload))
                     proc.stdin.flush()
                     break
                 except Exception:
@@ -282,7 +315,7 @@ class MultiAppManager:
         if proc is not None:
             try:
                 if proc.stdin is not None:
-                    proc.stdin.write(json.dumps({"event": "shutdown"}) + "\n")
+                    proc.stdin.write(encode_pipe_payload({"event": "shutdown"}))
                     proc.stdin.flush()
                     proc.stdin.close()
                 proc.wait(timeout=2)
@@ -315,18 +348,33 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
     def stdin_reader() -> None:
         try:
-            for line in sys.stdin:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        msg_queue.put(obj)
-                        if obj.get("event") == "shutdown":
-                            return
-                except Exception:
-                    continue
+            buf_in = getattr(sys.stdin, "buffer", None)
+            if buf_in is not None:
+                for raw_line in buf_in:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = decode_pipe_line(line)
+                        if isinstance(obj, dict):
+                            msg_queue.put(obj)
+                            if obj.get("event") == "shutdown":
+                                return
+                    except Exception:
+                        continue
+            else:
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = decode_pipe_line(line)
+                        if isinstance(obj, dict):
+                            msg_queue.put(obj)
+                            if obj.get("event") == "shutdown":
+                                return
+                    except Exception:
+                        continue
         except Exception:
             pass
         msg_queue.put({"event": "shutdown"})
@@ -350,11 +398,15 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self._muted = False
             self._down_pos = None
             self._ws_running = False
+            self._ws_port = 8765
+            self._ws_loop = None
+            self._ws_conn = None
             self._ws_thread: threading.Thread | None = None
             self.frameReceived.connect(self._on_frame)
             self._build_ui()
 
         def _build_ui(self) -> None:
+            from PyQt6.QtWidgets import QSizePolicy
             self.setStyleSheet("background-color: #0B101B; color: #F8FAFC;")
             root = QVBoxLayout(self)
             root.setContentsMargins(10, 8, 10, 8)
@@ -362,6 +414,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             hdr = QHBoxLayout()
             self.title_lbl = QLabel("Phone App", self)
+            self.title_lbl.setTextFormat(Qt.TextFormat.PlainText)
             self.title_lbl.setStyleSheet("font-size: 13.5px; font-weight: 800; color: #F8FAFC;")
             hdr.addWidget(self.title_lbl, 1)
 
@@ -379,8 +432,9 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             self.screen_lbl = QLabel("Connecting to app stream...", self)
             self.screen_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.screen_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
             self.screen_lbl.setStyleSheet("background-color: #050811; border: 1px solid #1E293B; border-radius: 14px; color: #94A3B8;")
-            self.screen_lbl.setMinimumSize(320, 560)
+            self.screen_lbl.setMinimumSize(240, 420)
             root.addWidget(self.screen_lbl, 1)
 
             nav = QHBoxLayout()
@@ -404,21 +458,33 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 daemon=True,
             ).start()
 
+        def _rendered_pixmap_rect(self):
+            geo = self.screen_lbl.geometry()
+            pm = self.screen_lbl.pixmap()
+            if pm is None or pm.isNull():
+                return geo
+            pw, ph = pm.width(), pm.height()
+            rx = geo.left() + (geo.width() - pw) / 2.0
+            ry = geo.top() + (geo.height() - ph) / 2.0
+            from PyQt6.QtCore import QRectF
+            return QRectF(rx, ry, float(max(1, pw)), float(max(1, ph)))
+
         def mousePressEvent(self, event) -> None:
-            self._down_pos = event.position()
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._down_pos = event.position()
             super().mousePressEvent(event)
 
         def mouseReleaseEvent(self, event) -> None:
-            if self._down_pos is not None:
+            if event.button() == Qt.MouseButton.LeftButton and self._down_pos is not None:
                 p0 = self._down_pos
                 p1 = event.position()
                 self._down_pos = None
-                geo = self.screen_lbl.geometry()
-                if geo.contains(int(p1.x()), int(p1.y())):
-                    nx1 = max(0.0, min(1.0, (p0.x() - geo.left()) / max(1, geo.width())))
-                    ny1 = max(0.0, min(1.0, (p0.y() - geo.top()) / max(1, geo.height())))
-                    nx2 = max(0.0, min(1.0, (p1.x() - geo.left()) / max(1, geo.width())))
-                    ny2 = max(0.0, min(1.0, (p1.y() - geo.top()) / max(1, geo.height())))
+                r = self._rendered_pixmap_rect()
+                if r.contains(p1):
+                    nx1 = max(0.0, min(1.0, (p0.x() - r.left()) / max(1.0, r.width())))
+                    ny1 = max(0.0, min(1.0, (p0.y() - r.top()) / max(1.0, r.height())))
+                    nx2 = max(0.0, min(1.0, (p1.x() - r.left()) / max(1.0, r.width())))
+                    ny2 = max(0.0, min(1.0, (p1.y() - r.top()) / max(1.0, r.height())))
                     dist = ((p1.x() - p0.x()) ** 2 + (p1.y() - p0.y()) ** 2) ** 0.5
                     payload = (
                         {"action": "phone_screen_input", "cmd": "tap", "x": nx2, "y": ny2}
@@ -427,6 +493,23 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     )
                     threading.Thread(target=_ipc_call, args=(payload, ipc_port), daemon=True).start()
             super().mouseReleaseEvent(event)
+
+        def keyPressEvent(self, event) -> None:
+            k = event.key()
+            if k == Qt.Key.Key_Escape:
+                self._send_nav("back")
+                return
+            if k == Qt.Key.Key_Backspace:
+                threading.Thread(target=_ipc_call, args=({"action": "phone_screen_input", "cmd": "text", "text": "__BACKSPACE__"}, ipc_port), daemon=True).start()
+                return
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                threading.Thread(target=_ipc_call, args=({"action": "phone_screen_input", "cmd": "text", "text": "\n"}, ipc_port), daemon=True).start()
+                return
+            txt = event.text()
+            if txt and txt.isprintable():
+                threading.Thread(target=_ipc_call, args=({"action": "phone_screen_input", "cmd": "text", "text": txt}, ipc_port), daemon=True).start()
+                return
+            super().keyPressEvent(event)
 
         def _on_frame(self, jpg_bytes: bytes) -> None:
             img = QImage.fromData(jpg_bytes, "JPG")
@@ -439,6 +522,16 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             )
             self.screen_lbl.setPixmap(pm)
 
+        def _stop_ws(self) -> None:
+            self._ws_running = False
+            loop = self._ws_loop
+            ws = self._ws_conn
+            if loop is not None and ws is not None:
+                try:
+                    loop.call_soon_threadsafe(lambda: loop.create_task(ws.close()))
+                except Exception:
+                    pass
+
         def _start_ws(self) -> None:
             if self._ws_running:
                 return
@@ -448,10 +541,12 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 import asyncio
                 import websockets
 
-                async def loop() -> None:
+                async def loop_fn() -> None:
+                    self._ws_loop = asyncio.get_running_loop()
                     while self._ws_running:
                         try:
-                            async with websockets.connect("ws://127.0.0.1:8765/screen_viewer") as ws:
+                            async with websockets.connect(f"ws://127.0.0.1:{self._ws_port}/screen_viewer", proxy=None) as ws:
+                                self._ws_conn = ws
                                 async for msg in ws:
                                     if not self._ws_running:
                                         break
@@ -459,14 +554,17 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                                         self.frameReceived.emit(msg)
                         except Exception:
                             await asyncio.sleep(1.0)
+                        finally:
+                            self._ws_conn = None
 
-                asyncio.run(loop())
+                asyncio.run(loop_fn())
 
             t = threading.Thread(target=runner, daemon=True)
             self._ws_thread = t
             t.start()
 
-        def open_for_app(self, app_name: str, mode_label: str, audio_supported: bool) -> None:
+        def open_for_app(self, app_name: str, mode_label: str, ws_port: int = 8765) -> None:
+            self._ws_port = int(ws_port or 8765)
             self.setWindowTitle(f"{app_name} — All Connect")
             self.title_lbl.setText(app_name)
             self.mode_lbl.setText(mode_label)
@@ -476,7 +574,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.activateWindow()
 
         def closeEvent(self, event) -> None:
-            self._ws_running = False
+            self._stop_ws()
             threading.Thread(
                 target=_ipc_call,
                 args=({"action": "cleanup_multi_app"}, ipc_port),
@@ -501,7 +599,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     win.open_for_app(
                         str(msg.get("app_name") or "Phone App"),
                         str(msg.get("mode_label") or "Pop-Out Mirror"),
-                        bool(msg.get("audio_supported", False)),
+                        int(msg.get("ws_port") or 8765),
                     )
         except queue.Empty:
             pass

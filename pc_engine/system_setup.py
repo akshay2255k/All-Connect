@@ -762,6 +762,11 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
         if not running:
             return False, "AllConnectUnlockService installed but failed to reach RUNNING state"
         notes.append("UnlockService RUNNING")
+        # Ensure Realtek/Acer OEM audio service is not left stopped if installed & Automatic
+        try:
+            _run_cmd(["sc", "start", "RtkAudioUniversalService"])
+        except Exception:
+            pass
 
         # Sync PC ID, Firebase URL, cloudflared path, and paired HMAC keys into SYSTEM vault
         try:

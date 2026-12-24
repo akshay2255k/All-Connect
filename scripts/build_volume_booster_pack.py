@@ -18,7 +18,7 @@ DLL_PATH = APO_DIR / "AllConnectAudioAPO.dll"
 REG_PS1 = APO_DIR / "register_audio_apo.ps1"
 UNREG_PS1 = APO_DIR / "unregister_audio_apo.ps1"
 
-PACK_VERSION = "4.0.0"
+PACK_VERSION = "4.1.0"
 PACK_OUT = ROOT / "packs" / "volume_booster" / f"v{PACK_VERSION}"
 ZIP_PATH = PACK_OUT / "volume_booster_pack.zip"
 MANIFEST_PATH = PACK_OUT / "manifest.json"

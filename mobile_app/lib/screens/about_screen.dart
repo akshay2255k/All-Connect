@@ -269,7 +269,7 @@ class _AboutScreenState extends State<AboutScreen> {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        'Version 1.2.8',
+                        'Version 1.2.9',
                         style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                       ),
                     ],

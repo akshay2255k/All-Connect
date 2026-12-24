@@ -2,17 +2,30 @@
 param(
     [string]$DllSource = "",
     [string]$BackupPath = "",
+    [string]$LogFile = "",
     [switch]$Silent
 )
 $ErrorActionPreference = 'Stop'
 
-$Clsid = '{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}'
-$LogDir = Join-Path $env:LOCALAPPDATA 'AllConnect\additional_packs\volume_booster'
-New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-$LogFile = Join-Path $LogDir 'apo_setup.log'
+# Elevation guard: must run as Administrator or LocalSystem
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($id)
+if (-not ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $id.IsSystem)) {
+    Write-Error 'Administrator or SYSTEM privileges required.'
+    exit 1
+}
 
+$Clsid = '{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}'
 $InstallDir = Join-Path $env:ProgramData 'AllConnect\audio_apo'
 $DllDest = Join-Path $InstallDir 'AllConnectAudioAPO.dll'
+if (-not $LogFile) {
+    $LogDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'AllConnect\additional_packs\volume_booster' } else { $InstallDir }
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+    $LogFile = Join-Path $LogDir 'apo_setup.log'
+} else {
+    $lp = Split-Path -Parent $LogFile
+    if ($lp) { New-Item -ItemType Directory -Force -Path $lp | Out-Null }
+}
 if (-not $BackupPath) {
     $BackupPath = Join-Path $InstallDir 'oem_audio_original_backup.json'
 }
@@ -21,12 +34,26 @@ if (-not $DllSource) {
     $candidates = @(
         (Join-Path $ScriptRoot '..\AllConnectAudioAPO.dll'),
         (Join-Path $ScriptRoot 'AllConnectAudioAPO.dll'),
-        $DllDest,
-        (Join-Path $LogDir 'AllConnectAudioAPO.dll')
+        $DllDest
     )
     foreach ($c in $candidates) {
         if (Test-Path $c) { $DllSource = (Resolve-Path $c).Path; break }
     }
+}
+
+function Test-IsBluetoothCallEndpoint($epKey) {
+    try {
+        $propsPath = Join-Path $epKey.PSPath 'Properties'
+        if (-not (Test-Path $propsPath)) { return $false }
+        $p = Get-ItemProperty -Path $propsPath -ErrorAction SilentlyContinue
+        $friendly = [string]$p.'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
+        $iface = [string]$p.'{b3f8fa53-0004-438e-9003-51a46e139b9c},6'
+        $combined = "$friendly $iface".ToLowerInvariant()
+        if ($combined -match '(hands-free|\bhfp\b|\bag audio\b|bluetooth render|bthhf|headset \(.*bluetooth)') {
+            return $true
+        }
+    } catch {}
+    return $false
 }
 
 function Write-Log([string]$msg) {
@@ -243,6 +270,10 @@ try {
     Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue | ForEach-Object {
         $devState = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DeviceState
         if ($devState -ne 1) { return }
+        if (Test-IsBluetoothCallEndpoint $_) {
+            Write-Log "Skipping Bluetooth HFP/call endpoint $($_.PSChildName) in snapshot."
+            return
+        }
         $epId = $_.PSChildName
         # Overwrite protection guard: NEVER overwrite an existing pristine endpoint snapshot,
         # and NEVER capture an endpoint that already contains our CLSID!
@@ -281,6 +312,10 @@ try {
     Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue | ForEach-Object {
         $devState = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DeviceState
         if ($devState -ne 1) { return }
+        if (Test-IsBluetoothCallEndpoint $_) {
+            Write-Log "Skipping Bluetooth HFP/call endpoint $($_.PSChildName) during attach."
+            return
+        }
         $epId = $_.PSChildName
         $fxRelPath = "$renderRelRoot\$epId\FxProperties"
         $fxPath = Join-Path $_.PSPath 'FxProperties'
@@ -322,8 +357,25 @@ try {
         Restart-Service -Name AudioEndpointBuilder -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 600
         Start-Service -Name audiosrv -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 2
+        for ($w = 0; $w -lt 16; $w++) {
+            $asvc = Get-Service -Name audiosrv -ErrorAction SilentlyContinue
+            if ($asvc -and $asvc.Status -eq 'Running') { break }
+            Start-Sleep -Milliseconds 500
+        }
     }
+    try {
+        $oemSvcs = Get-Service -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -match '^(RtkAudioUniversalService|DtsApo4Service|DolbyDAXAPI|NahimicService|WavesSysSvc|AcerARTAIMMXService)$' -or
+            ($_.StartType -eq 'Automatic' -and $_.Name -match '(RtkAudio|DtsApo|Dolby|Nahimic|Waves|Realtek|TrueHarmony|SonicStudio)')
+        }
+        foreach ($osvc in $oemSvcs) {
+            try {
+                if ($osvc.Status -ne 'Running') {
+                    Start-Service -Name $osvc.Name -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+    } catch {}
 }
 
 Write-Log 'AllConnectAudioAPO registration complete!'

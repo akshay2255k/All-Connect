@@ -259,7 +259,7 @@ def _write_shm_control(enabled: bool, boost_percent: int, ai_clarity: bool) -> b
                 SHM_MAGIC,
                 SHM_VERSION,
                 next_seq,
-                1 if (enabled and clamped > 100) else 0,
+                1 if (enabled and (clamped > 100 or ai_clarity)) else 0,
                 clamped,
                 1 if ai_clarity else 0,
             ),
@@ -322,10 +322,13 @@ def _save_persisted_state(
         )
 
 
-def _call_unlock_audio_toggle(action: str) -> tuple[bool, str]:
-    """Ask Session-0 LocalSystem AllConnectUnlockService to attach/detach APO with ZERO UAC."""
+def _call_unlock_audio_toggle(action: str, extra: dict[str, Any] | None = None) -> tuple[bool, str]:
+    """Ask Session-0 LocalSystem AllConnectUnlockService to attach/detach/upgrade/uninstall APO with ZERO UAC."""
     url = "http://127.0.0.1:8769/internal/audio-toggle"
-    body = json.dumps({"action": action}).encode("utf-8")
+    payload = {"action": action}
+    if extra:
+        payload.update(extra)
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=body,
@@ -333,13 +336,61 @@ def _call_unlock_audio_toggle(action: str) -> tuple[bool, str]:
         headers={"Content-Type": "application/json"},
     )
     try:
-        # Bypass any system HTTP proxy on loopback
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=28) as resp:
+        with opener.open(req, timeout=38) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("ok"):
                 return True, "ok"
             return False, str(data.get("error") or f"rc={data.get('rc')}")
+    except Exception as exc:
+        return False, str(exc)
+
+
+def sync_installed_engine() -> tuple[bool, str]:
+    """Stage newly downloaded DLL/scripts into ProgramData when engine is already registered."""
+    if sys.platform != "win32" or not is_engine_registered() or not is_pack_installed():
+        return True, "not_registered"
+    return _call_unlock_audio_toggle(
+        "upgrade",
+        extra={
+            "dll_source": str(_pack_dll_path()),
+            "scripts_dir": str(_pack_dir() / "scripts"),
+        },
+    )
+
+
+def _is_protected_dg_set() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Audio", 0, winreg.KEY_READ) as k:
+            val, _ = winreg.QueryValueEx(k, "DisableProtectedAudioDG")
+            return int(val) == 1
+    except OSError:
+        return False
+
+
+def _run_elevated_ps1_wait(script_path: Path, args: str) -> tuple[bool, str]:
+    import subprocess
+    if not script_path.is_file():
+        return False, f"Script missing: {script_path}"
+    ps_cmd = (
+        f"$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru "
+        f"-ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{script_path}\" {args}'; "
+        f"exit $p.ExitCode"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            return True, "ok"
+        return False, (proc.stderr or proc.stdout or f"Elevation failed (rc={proc.returncode})").strip()
     except Exception as exc:
         return False, str(exc)
 
@@ -361,7 +412,7 @@ def get_state() -> dict[str, Any]:
         "active_instances": 0,
     }
     attached = is_apo_attached_to_endpoints() if (engine_ok and enabled) else False
-    active = bool(engine_ready and installed and enabled and pct > 100)
+    active = bool(engine_ready and installed and enabled and (pct > 100 or clarity))
 
     if not installed:
         status_label = "Not installed"
@@ -369,6 +420,8 @@ def get_state() -> dict[str, Any]:
         status_label = "Boost OFF • OEM Audio active"
     elif not engine_ok:
         status_label = "Native Audio Engine setup needed (Admin)"
+    elif pct <= 100 and clarity:
+        status_label = "AI Clarity Ultra Pro (100%)"
     elif pct <= 100:
         status_label = "Standby (100% standard)"
     elif active:
@@ -417,51 +470,54 @@ def set_boost(
     engine_ok = is_engine_registered()
 
     # Handle Mini ON/OFF toggle transition cleanly (Acer TrueHarmony restoration!)
-    if enabled is not None and next_enabled != cur_enabled and engine_ok:
-        if not next_enabled:
-            _write_shm_control(False, next_pct, next_clarity)
-            ok_t, msg_t = _call_unlock_audio_toggle("disable")
-            if not ok_t and sys.platform == "win32":
-                unreg = _pack_dir() / "scripts" / "unregister_audio_apo.ps1"
-                if unreg.is_file():
-                    ctypes.windll.shell32.ShellExecuteW(
-                        None,
-                        "runas",
-                        "powershell.exe",
-                        f'-NoProfile -ExecutionPolicy Bypass -File "{unreg}" -DetachOnly -Silent',
-                        None,
-                        0,
-                    )
-                    ok_t = True
-            _save_persisted_state(False, next_pct, next_clarity, engine_setup_done=done)
+    needs_detach = (enabled is not None and not next_enabled) and (
+        next_enabled != cur_enabled or is_apo_attached_to_endpoints() or _is_protected_dg_set()
+    )
+    if engine_ok and needs_detach:
+        _write_shm_control(False, next_pct, next_clarity)
+        ok_t, msg_t = _call_unlock_audio_toggle("disable")
+        if not ok_t and sys.platform == "win32":
+            unreg = _pack_dir() / "scripts" / "unregister_audio_apo.ps1"
+            backup = _installed_apo_dir() / "oem_audio_original_backup.json"
+            ok_t, msg_t = _run_elevated_ps1_wait(unreg, f'-BackupPath "{backup}" -DetachOnly -Silent')
+        if not ok_t or is_apo_attached_to_endpoints():
             return {
-                "ok": True,
+                "ok": False,
                 "applied_system_wide": False,
-                "message": "Boost OFF • OEM Audio restored.",
+                "message": f"Could not restore OEM audio: {msg_t}",
                 **get_state(),
             }
-        else:
-            if not is_apo_attached_to_endpoints():
-                ok_t, _ = _call_unlock_audio_toggle("enable")
-                if not ok_t and sys.platform == "win32":
-                    reg = _pack_dir() / "scripts" / "register_audio_apo.ps1"
-                    if reg.is_file():
-                        ctypes.windll.shell32.ShellExecuteW(
-                            None,
-                            "runas",
-                            "powershell.exe",
-                            f'-NoProfile -ExecutionPolicy Bypass -File "{reg}" -Silent',
-                            None,
-                            0,
-                        )
-            shm_written = _write_shm_control(next_pct > 100, next_pct, next_clarity)
-            _save_persisted_state(True, next_pct, next_clarity, engine_setup_done=done)
-            return {
-                "ok": True,
-                "applied_system_wide": bool(shm_written),
-                "message": f"Boost ON ({next_pct}%)",
-                **get_state(),
-            }
+        _save_persisted_state(False, next_pct, next_clarity, engine_setup_done=done)
+        return {
+            "ok": True,
+            "applied_system_wide": False,
+            "message": "Boost OFF • OEM Audio restored.",
+            **get_state(),
+        }
+
+    if enabled is not None and next_enabled and (next_enabled != cur_enabled or not is_apo_attached_to_endpoints()) and engine_ok:
+        if not is_apo_attached_to_endpoints():
+            ok_t, msg_t = _call_unlock_audio_toggle("enable")
+            if not ok_t and sys.platform == "win32":
+                reg = _pack_dir() / "scripts" / "register_audio_apo.ps1"
+                backup = _installed_apo_dir() / "oem_audio_original_backup.json"
+                dll = _pack_dll_path()
+                ok_t, msg_t = _run_elevated_ps1_wait(reg, f'-DllSource "{dll}" -BackupPath "{backup}" -Silent')
+            if not ok_t:
+                return {
+                    "ok": False,
+                    "applied_system_wide": False,
+                    "message": f"Could not enable Audio Engine: {msg_t}",
+                    **get_state(),
+                }
+        shm_written = _write_shm_control(True, next_pct, next_clarity)
+        _save_persisted_state(True, next_pct, next_clarity, engine_setup_done=done)
+        return {
+            "ok": True,
+            "applied_system_wide": bool(shm_written),
+            "message": f"Boost ON ({next_pct}%)",
+            **get_state(),
+        }
 
     if not next_enabled:
         _write_shm_control(False, next_pct, next_clarity)
@@ -473,7 +529,7 @@ def set_boost(
             **get_state(),
         }
 
-    shm_written = _write_shm_control(next_pct > 100, next_pct, next_clarity)
+    shm_written = _write_shm_control(next_pct > 100 or next_clarity, next_pct, next_clarity)
     if next_pct > 100 and not (engine_ok and shm_written):
         _save_persisted_state(next_enabled, next_pct, next_clarity, engine_setup_done=done)
         msg = (
@@ -502,7 +558,7 @@ def set_boost(
     }
 
 
-def reset_and_cleanup() -> None:
+def reset_and_cleanup() -> tuple[bool, str]:
     """Reset self-boost to 100% and cleanly unregister AllConnectAudioAPO.dll."""
     _MEMORY_STATE["enabled"] = False
     _MEMORY_STATE["boost_percent"] = 100
@@ -510,14 +566,22 @@ def reset_and_cleanup() -> None:
     _MEMORY_STATE["engine_setup_done"] = False
     _write_shm_control(False, 100, True)
 
-    if sys.platform == "win32" and is_engine_registered():
-        unreg = _pack_dir() / "scripts" / "unregister_audio_apo.ps1"
-        if unreg.is_file():
-            try:
-                params = f'-NoProfile -ExecutionPolicy Bypass -File "{unreg}" -Silent'
-                ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, None, 0)
-            except Exception:
-                pass
+    if sys.platform == "win32" and (is_engine_registered() or is_apo_attached_to_endpoints() or _is_protected_dg_set()):
+        ok_u, msg_u = _call_unlock_audio_toggle("uninstall")
+        if not ok_u:
+            import shutil, tempfile
+            unreg = _pack_dir() / "scripts" / "unregister_audio_apo.ps1"
+            if unreg.is_file():
+                tmp_ps1 = Path(tempfile.gettempdir()) / "allconnect_unreg_apo.ps1"
+                try:
+                    shutil.copy2(unreg, tmp_ps1)
+                    backup = _installed_apo_dir() / "oem_audio_original_backup.json"
+                    ok_u, msg_u = _run_elevated_ps1_wait(tmp_ps1, f'-BackupPath "{backup}" -Silent')
+                finally:
+                    tmp_ps1.unlink(missing_ok=True)
+        if not ok_u:
+            return False, f"Could not unregister system audio engine: {msg_u}"
+    return True, "ok"
 
 
 def trigger_apo_setup() -> tuple[bool, str]:
@@ -527,7 +591,7 @@ def trigger_apo_setup() -> tuple[bool, str]:
     helper = _pack_dir() / "scripts" / "register_audio_apo.ps1"
     dll = _pack_dll_path()
     if not helper.is_file() or not dll.is_file():
-        return False, "Native audio engine files missing. Re-download Volume Booster v3.0.0."
+        return False, "Native audio engine files missing. Re-download Volume Booster v4.1.0."
     try:
         _ensure_shm()
         backup = _installed_apo_dir() / "oem_audio_original_backup.json"

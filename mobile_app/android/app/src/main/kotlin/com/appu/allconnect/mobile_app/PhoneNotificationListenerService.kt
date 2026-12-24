@@ -325,54 +325,70 @@ class PhoneNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onListenerConnected() {
-        super.onListenerConnected()
-        if (!AppPowerState.isEnabled(applicationContext)) {
-            isListenerBound = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                try {
-                    requestUnbind()
-                } catch (_: Exception) {
+        try {
+            super.onListenerConnected()
+            if (!AppPowerState.isEnabled(applicationContext)) {
+                isListenerBound = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    try {
+                        requestUnbind()
+                    } catch (_: Exception) {
+                    }
                 }
+                return
             }
-            return
+            activeInstance = this
+            isListenerBound = true
+            seedExistingNotifications()
+            PhoneMediaController.attachSessionListener(applicationContext)
+        } catch (_: Exception) {
         }
-        activeInstance = this
-        isListenerBound = true
-        seedExistingNotifications()
-        PhoneMediaController.attachSessionListener(applicationContext)
     }
 
     override fun onListenerDisconnected() {
-        super.onListenerDisconnected()
-        PhoneMediaController.detachSessionListener()
-        if (activeInstance === this) {
-            activeInstance = null
-        }
-        isListenerBound = false
-        if (AppPowerState.isEnabled(applicationContext)) {
-            requestRebindNow(applicationContext)
+        try {
+            super.onListenerDisconnected()
+            PhoneMediaController.detachSessionListener()
+            if (activeInstance === this) {
+                activeInstance = null
+            }
+            isListenerBound = false
+            if (AppPowerState.isEnabled(applicationContext)) {
+                requestRebindNow(applicationContext)
+            }
+        } catch (_: Exception) {
         }
     }
 
     override fun onDestroy() {
-        PhoneMediaController.detachSessionListener()
-        if (activeInstance === this) {
-            activeInstance = null
+        try {
+            PhoneMediaController.detachSessionListener()
+            if (activeInstance === this) {
+                activeInstance = null
+            }
+            isListenerBound = false
+        } catch (_: Exception) {
         }
-        isListenerBound = false
         super.onDestroy()
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        val key = sbn?.key ?: return
-        synchronized(dedupLock) {
-            activeKeyLastTime.remove(key)
-            activeKeyLastContent.remove(key)
-            activeKeyLastSentAt.remove(key)
-            replyActionsCache.remove(key)
-        }
-        mainHandler.post {
-            onNotificationRemovedCallback?.invoke(key)
+        try {
+            val key = sbn?.key ?: return
+            val wasSynced: Boolean
+            synchronized(dedupLock) {
+                wasSynced = activeKeyLastContent.containsKey(key)
+                activeKeyLastTime.remove(key)
+                activeKeyLastContent.remove(key)
+                activeKeyLastSentAt.remove(key)
+                replyActionsCache.remove(key)
+            }
+            if (wasSynced && AppPowerState.isEnabled(applicationContext)) {
+                mainHandler.post {
+                    onNotificationRemovedCallback?.invoke(key)
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -617,14 +633,17 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             if (sentIconPackages.contains(cleanPkg)) return ""
         }
         return try {
-            val drawable = packageManager.getApplicationIcon(cleanPkg)
+            val drawable = packageManager.getApplicationIcon(cleanPkg).mutate()
             val size = 96
             val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
-            if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
-                val scaled = Bitmap.createScaledBitmap(drawable.bitmap, size, size, true)
+            val srcBmp = if (drawable is BitmapDrawable) drawable.bitmap else null
+            if (srcBmp != null && !srcBmp.isRecycled &&
+                (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || srcBmp.config != Bitmap.Config.HARDWARE)
+            ) {
+                val scaled = Bitmap.createScaledBitmap(srcBmp, size, size, true)
                 canvas.drawBitmap(scaled, 0f, 0f, null)
-                if (scaled !== drawable.bitmap) scaled.recycle()
+                if (scaled !== srcBmp) scaled.recycle()
             } else {
                 drawable.setBounds(0, 0, size, size)
                 drawable.draw(canvas)
@@ -634,9 +653,11 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             bmp.recycle()
             val bytes = baos.toByteArray()
             if (bytes.isEmpty() || bytes.size > 128 * 1024) return ""
-            synchronized(dedupLock) {
-                if (sentIconPackages.size > 200) sentIconPackages.clear()
-                sentIconPackages.add(cleanPkg)
+            if (onNotificationPosted != null) {
+                synchronized(dedupLock) {
+                    if (sentIconPackages.size > 200) sentIconPackages.clear()
+                    sentIconPackages.add(cleanPkg)
+                }
             }
             Base64.encodeToString(bytes, Base64.NO_WRAP)
         } catch (_: Exception) {

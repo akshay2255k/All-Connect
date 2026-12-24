@@ -24,14 +24,14 @@ from app_paths import get_data_dir
 ADAPTIVE_PROFILE_FILE = get_data_dir() / "adaptive_profile.json"
 
 _OEM_AUDIO_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Acer TrueHarmony", ("trueharmony", "acer")),
-    ("Dolby Atmos", ("dolby", "dax3", "dolbyatmos")),
+    ("Acer TrueHarmony", ("trueharmony", "acerartaimmx")),
+    ("Dolby Atmos", ("dolby", "dax3", "dolbyatmos", "dolbydax")),
     ("DTS:X Ultra", ("dts", "dtsx", "dtsapo")),
-    ("Realtek Audio Console", ("realtek", "rtkaud", "ravbg64")),
+    ("Realtek Audio Console", ("realtek", "rtkaudio", "rtkaud", "ravbg64")),
     ("Dell Waves MaxxAudio", ("waves", "maxxaudio")),
     ("Nahimic", ("nahimic", "a-volute")),
     ("HP Bang & Olufsen", ("bang & olufsen", "b&o", "hpaudio")),
-    ("ASUS Sonic Studio", ("sonic studio", "sonicstudio", "asus")),
+    ("ASUS Sonic Studio", ("sonic studio", "sonicstudio")),
     ("Harman Kardon", ("harman", "kardon")),
 )
 
@@ -74,11 +74,11 @@ def _read_reg_str(root: Any, subkey: str, value_name: str) -> str:
         return ""
 
 
-def _detect_oem_audio_stacks(manufacturer: str) -> list[str]:
+def _detect_oem_audio_stacks(manufacturer: str = "") -> list[str]:
     if sys.platform != "win32":
         return []
     found: list[str] = []
-    haystacks: list[str] = [manufacturer.lower()]
+    haystacks: list[str] = []
     try:
         import winreg
 
@@ -268,7 +268,28 @@ class AdaptiveAiProfiler:
         self._pc_profile: dict[str, Any] = {}
         self._phone_caps: dict[str, Any] = {}
         self._combined: dict[str, Any] = {}
+        self._bg_scanning = False
         self._load_cached()
+        if not self._pc_profile:
+            self._start_bg_scan()
+
+    def _start_bg_scan(self) -> None:
+        if self._bg_scanning:
+            return
+        self._bg_scanning = True
+
+        def _worker() -> None:
+            try:
+                pc = scan_pc_profile()
+                with self._lock:
+                    self._pc_profile = pc
+                    self._rebuild_locked()
+            except Exception:
+                pass
+            finally:
+                self._bg_scanning = False
+
+        threading.Thread(target=_worker, daemon=True, name="AdaptiveAiScan").start()
 
     def _load_cached(self) -> None:
         try:
@@ -296,15 +317,15 @@ class AdaptiveAiProfiler:
         with self._lock:
             self._phone_caps = dict(caps)
             if not self._pc_profile:
-                self._pc_profile = scan_pc_profile()
+                self._start_bg_scan()
+                return dict(self._combined)
             self._rebuild_locked()
             return dict(self._combined)
 
     def get_profile(self) -> dict[str, Any]:
         with self._lock:
             if not self._pc_profile:
-                self._pc_profile = scan_pc_profile()
-                self._rebuild_locked()
+                self._start_bg_scan()
             return dict(self._combined)
 
     def _rebuild_locked(self) -> None:
@@ -335,9 +356,7 @@ class AdaptiveAiProfiler:
         if not is_win11:
             fallbacks.append("Windows 10 detected: using classic Send-to-Phone menu")
         if not has_pc_bt:
-            fallbacks.append("No PC Bluetooth radio: BT Call Audio & Offline Hotspot hidden")
-        if phone and not app_audio_ok:
-            fallbacks.append("Android < 10: Screen Mirror runs video-only")
+            fallbacks.append("No PC Bluetooth radio: BT Call Audio hidden")
         if phone and not has_gyro:
             fallbacks.append("No Gyroscope sensor: Air-Laser defaults to Touch Pointer")
         if ram_tier == "low":
@@ -345,8 +364,19 @@ class AdaptiveAiProfiler:
         if not availability["virtual_display_multi_app"]:
             fallbacks.append("Multi-App uses zero-setup Pop-Out App Window")
 
+        def _semantic_strip(obj: dict[str, Any]) -> dict[str, Any]:
+            if not isinstance(obj, dict):
+                return {}
+            out = dict(obj)
+            out.pop("updated_at", None)
+            if isinstance(out.get("pc"), dict):
+                pc_copy = dict(out["pc"])
+                pc_copy.pop("scanned_at", None)
+                out["pc"] = pc_copy
+            return out
+
         auto_enabled = sum(1 for v in availability.values() if v)
-        self._combined = {
+        new_combined = {
             "pc": pc,
             "phone": phone,
             "availability": availability,
@@ -354,10 +384,13 @@ class AdaptiveAiProfiler:
             "fallbacks": fallbacks,
             "updated_at": int(time.time()),
         }
-        try:
-            self.profile_path.write_text(
-                json.dumps(self._combined, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
+        changed = _semantic_strip(new_combined) != _semantic_strip(self._combined)
+        self._combined = new_combined
+        if changed or not self.profile_path.is_file():
+            try:
+                self.profile_path.write_text(
+                    json.dumps(self._combined, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass

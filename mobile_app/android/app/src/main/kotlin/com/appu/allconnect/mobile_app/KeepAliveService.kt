@@ -124,6 +124,11 @@ class KeepAliveService : Service() {
         @Volatile
         private var lastReaderLaunchMs: Long = 0L
 
+        @JvmStatic
+        fun markWrittenFromPc() {
+            lastPcWriteMs = System.currentTimeMillis()
+        }
+
         fun isRecentlyWrittenFromPc(): Boolean {
             return System.currentTimeMillis() - lastPcWriteMs < 2500L
         }

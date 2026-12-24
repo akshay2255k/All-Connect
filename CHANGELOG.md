@@ -6,6 +6,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), fol
 
 > **Future Release Policy:** Every future feature addition or change MUST update both the English and Malayalam sections in `windows_app/lib/about_view.dart` and `mobile_app/lib/screens/about_screen.dart` before pushing.
 
+## [1.2.9] - 2026-12-24
+
+### Fixed & Upgraded
+- **Rock-Solid 24/7 Connection & Sleep/Resume Recovery:** Fixed WebSocket socket-generation races (`connection_service.dart`, `server.py`), added `KeepAliveService` wake/screen-on reconnect recovery, and eliminated false LAN/Cloud disconnect loops.
+- **Volume Booster `v4.1.0` & Universal OEM Audio Restoration:** Added `oem_audio_original_backup.json` pristine snapshot + atomic restore (`register_audio_apo.ps1` / `unregister_audio_apo.ps1`), restarted `RtkAudioUniversalService` cleanly on uninstall/off, and kept `packs/` 100% cloud-only (zero bundling).
+- **Laptop/Earphone Call Audio & Audio Route:** Prevented Bluetooth earbuds from being mistaken for phone HFP (`call_audio.py`), added clean HFP/earphone routing and fallback rollback (`server.py`), and fixed Android SCO/earpiece restoration.
+- **Companion Side Panel & Multi-App Polish:** Fixed IPC actions (`send_clipboard_to_phone`, `send_files`, `ring_phone`, `set_dnd`, `phone_screen_input`, `cleanup_multi_app`), added `B64:` UTF-8 pipe framing, fullscreen foreground detection, ADB virtual display restoration, and letterbox-accurate touch mapping.
+- **Security, 2-Way Unpair & Bilingual UI Polish:** Enforced `is_safe_pc_path()` across PC file browser handlers, added full 2-way unpair cleanup, unified `set_toggle` / `clear_notifications` sync, and polished Malayalam/Hindi/Emoji notification popups and About pages.
+
 ## [1.2.8] - 2026-12-24
 
 ### Fixed & Upgraded

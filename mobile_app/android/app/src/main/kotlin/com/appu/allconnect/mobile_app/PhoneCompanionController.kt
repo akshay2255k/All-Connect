@@ -113,12 +113,27 @@ object PhoneCompanionController {
     }
 
     fun isHotspotEnabled(context: Context): Boolean {
-        return try {
+        val wmEnabled = try {
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                ?: return false
-            val m = (wm as Any).javaClass.getDeclaredMethod("isWifiApEnabled")
-            m.isAccessible = true
-            (m.invoke(wm) as? Boolean) == true
+            if (wm != null) {
+                val m = (wm as Any).javaClass.getDeclaredMethod("isWifiApEnabled")
+                m.isAccessible = true
+                (m.invoke(wm) as? Boolean) == true
+            } else false
+        } catch (_: Exception) {
+            false
+        }
+        if (wmEnabled) return true
+        return try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                val n = (nif.name ?: "").lowercase()
+                if (nif.isUp && !nif.isLoopback && (n.startsWith("ap") || n.startsWith("swlan") || n == "wlan1" || n.startsWith("rndis"))) {
+                    return true
+                }
+            }
+            false
         } catch (_: Exception) {
             false
         }
@@ -607,9 +622,23 @@ object PhoneCompanionController {
             val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
             val adapter = bm?.adapter ?: return true
             if (!adapter.isEnabled) return true
-            val computers = adapter.bondedDevices?.filter { dev ->
-                dev.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.COMPUTER
-            } ?: emptyList()
+            val (savedMac, savedName) = getSavedPcBluetoothInfo(context)
+            val targetMac = savedMac.trim().uppercase()
+            val targetName = savedName.trim().lowercase()
+            val bonded = adapter.bondedDevices ?: emptySet()
+            val pairedMatches = bonded.filter { dev ->
+                val addr = try { dev.address?.trim()?.uppercase() ?: "" } catch (_: Exception) { "" }
+                val nm = try { dev.name?.trim()?.lowercase() ?: "" } catch (_: Exception) { "" }
+                (targetMac.isNotEmpty() && addr == targetMac) ||
+                    (targetName.isNotEmpty() && nm.isNotEmpty() && (nm.contains(targetName) || targetName.contains(nm)))
+            }
+            val computers = if (pairedMatches.isNotEmpty()) {
+                pairedMatches
+            } else {
+                bonded.filter { dev ->
+                    dev.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.COMPUTER
+                }
+            }
             if (computers.isEmpty()) return true
             computers.any { dev ->
                 try {
@@ -689,8 +718,7 @@ object PhoneCompanionController {
     private fun isPhoneMuted(context: Context): Boolean {
         return try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            am.ringerMode != AudioManager.RINGER_MODE_NORMAL || musicVol == 0
+            am.ringerMode != AudioManager.RINGER_MODE_NORMAL
         } catch (_: Exception) {
             false
         }
@@ -702,7 +730,8 @@ object PhoneCompanionController {
             val wm = WallpaperManager.getInstance(context)
             var srcBitmap: Bitmap? = null
 
- // 1. Android 13/14/15 (Realme UI ) getWallpaperFile 
+            var ownedSrcBitmap = false
+            // 1. Android 13/14/15 (Realme UI ) getWallpaperFile 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 for (flag in intArrayOf(WallpaperManager.FLAG_SYSTEM, WallpaperManager.FLAG_LOCK)) {
                     try {
@@ -713,6 +742,7 @@ object PhoneCompanionController {
                             val decoded = BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, opts)
                             if (decoded != null && decoded.width > 1 && decoded.height > 1) {
                                 srcBitmap = decoded
+                                ownedSrcBitmap = true
                             }
                         }
                     } catch (_: Exception) {
@@ -721,7 +751,7 @@ object PhoneCompanionController {
                 }
             }
 
- // 2. Drawable fallback
+            // 2. Drawable fallback
             if (srcBitmap == null) {
                 val drawable = try {
                     wm.drawable
@@ -746,6 +776,7 @@ object PhoneCompanionController {
                         val canvas = Canvas(bmp)
                         drawable.setBounds(0, 0, canvas.width, canvas.height)
                         drawable.draw(canvas)
+                        ownedSrcBitmap = true
                         bmp
                     }
                 }
@@ -770,6 +801,12 @@ object PhoneCompanionController {
 
             val baos = ByteArrayOutputStream()
             resized.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+            if (resized !== finalSource) {
+                try { resized.recycle() } catch (_: Exception) {}
+            }
+            if (ownedSrcBitmap) {
+                try { finalSource.recycle() } catch (_: Exception) {}
+            }
             Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
         } catch (_: Exception) {
             null
@@ -792,7 +829,18 @@ object PhoneCompanionController {
             "end_call" -> endCall(context)
             "answer_on_pc" -> PhoneCallMonitor.onAnswerOnPcTriggered(context)
             "decline_call" -> endCall(context)
-            "transfer_audio" -> transferCallAudio(context, args["to_pc"] == true)
+            "transfer_audio" -> {
+                val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                val inCall = try {
+                    @Suppress("DEPRECATION")
+                    tm != null && tm.callState != TelephonyManager.CALL_STATE_IDLE
+                } catch (_: Exception) { false }
+                if (inCall) {
+                    PhoneCallMonitor.setAudioOnPc(context, args["to_pc"] == true)
+                } else {
+                    mapOf("ok" to true, "message" to "Media audio route updated")
+                }
+            }
             "set_call_audio_route" -> PhoneCallMonitor.setAudioOnPc(context, args["to_pc"] == true)
             "set_call_mute" -> PhoneCallMonitor.setCallMute(context, args["muted"] == true)
             else -> mapOf("ok" to false, "message" to "Unknown control command: $command")
@@ -898,28 +946,16 @@ object PhoneCompanionController {
                     val dAddr = try { dev.address.trim().uppercase() } catch (_: Exception) { "" }
                     val pName = (dev.productName?.toString() ?: "").lowercase()
                     (targetMac.isNotEmpty() && dAddr == targetMac) ||
-                        pcNames.any { pc -> pName.contains(pc) || pc.contains(pName) }
+                        pcNames.any { pc -> pc.isNotEmpty() && (pName.contains(pc) || pc.contains(pName)) }
                 }
-                val btDev = pcDev ?: candidates.firstOrNull()
-                if (btDev != null) {
+                if (pcDev != null) {
                     val cur = am.communicationDevice
-                    if (cur != null && cur.id == btDev.id) {
+                    if (cur != null && cur.id == pcDev.id) {
                         return true
                     }
-                    val ok = am.setCommunicationDevice(btDev)
+                    val ok = am.setCommunicationDevice(pcDev)
                     if (ok) {
                         return true
-                    }
-                }
-                @Suppress("DEPRECATION")
-                if (isBluetoothHfpConnected(context)) {
-                    try {
-                        if (!am.isBluetoothScoOn) {
-                            am.startBluetoothSco()
-                            am.isBluetoothScoOn = true
-                        }
-                        return true
-                    } catch (_: Exception) {
                     }
                 }
                 false
@@ -1198,20 +1234,22 @@ object PhoneCompanionController {
                 try {
                     val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
                     tm.placeCall(uri, Bundle())
-                    mainHandler.postDelayed({ routeCallToBluetoothIfAvailable(context) }, 1200L)
                     return mapOf("ok" to true, "message" to "Calling $clean...")
                 } catch (_: Exception) {
                 }
             }
 
+            if (!hasCallPerm) {
+                PhoneCallMonitor.clearLaptopDialRequested()
+            }
             val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
             val intent = Intent(action, uri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
-            mainHandler.postDelayed({ routeCallToBluetoothIfAvailable(context) }, 1200L)
             mapOf("ok" to true, "message" to "Calling $clean...")
         } catch (e: Exception) {
+            PhoneCallMonitor.clearLaptopDialRequested()
             mapOf("ok" to false, "message" to "Call failed: ${e.message}")
         }
     }

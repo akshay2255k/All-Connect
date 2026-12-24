@@ -1121,11 +1121,15 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   }
 
   Future<void> _toggleAudioRoute() async {
+    if (_callState == 'active') {
+      await _sendCallAction(_callAudioOnPc ? 'transfer_to_phone' : 'switch_to_pc');
+      return;
+    }
     final next = !_audioOnLaptop;
     _showBanner(
       next
           ? 'Routing media audio to This PC...'
-          : 'Returning audio to Phone...',
+          : 'Returning media audio to Phone...',
     );
     final resp = await _sendPhoneControl(
       'transfer_audio',
@@ -1136,7 +1140,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     final activeNow = resp is Map && resp['audio_on_pc'] == true;
     setState(() => _audioOnLaptop = activeNow);
     final msg = (resp is Map ? resp['message'] : null) ??
-        (activeNow ? 'Audio active on This PC' : 'Audio back on Phone');
+        (activeNow ? 'Media audio active on This PC' : 'Media audio back on Phone');
     _showBanner(msg.toString());
   }
 
@@ -1339,13 +1343,23 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     });
   }
 
+  DateTime? _lastStatusToggleAt;
+
+  void _sendDebouncedPhoneToggle(String cmd) {
+    if (!_phoneConnected) return;
+    final now = DateTime.now();
+    if (_lastStatusToggleAt != null &&
+        now.difference(_lastStatusToggleAt!).inMilliseconds < 1500) {
+      return;
+    }
+    _lastStatusToggleAt = now;
+    unawaited(_sendPhoneControl(cmd));
+  }
+
   Future<void> _selectCallAudioDevice(String choice) async {
     if (choice == '__phone__') {
       await _sendCallAction('transfer_to_phone');
       return;
-    }
-    if (!_callAudioOnPc) {
-      await _sendCallAction('switch_to_pc');
     }
     final resp = await _sendIpc(
       {
@@ -1356,7 +1370,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
       timeout: const Duration(seconds: 5),
     );
     if (!mounted) return;
-    if (resp is Map && resp['ok'] == true) {
+    if (!_callAudioOnPc) {
+      await _sendCallAction('switch_to_pc');
+    } else if (resp is Map && resp['ok'] == true) {
       setState(() {
         _selectedCallAudioOut = choice;
         final outDev = (resp['output_device'] ?? '').toString();
@@ -3053,9 +3069,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                             {'action': 'toggle_companion_panel'},
                           );
                           if (!mounted) return;
-                          if (resp is Map && resp['open'] is bool) {
+                          if (resp is Map && resp['companion_panel_open'] is bool) {
                             setState(
-                              () => _companionPanelOpen = resp['open'] == true,
+                              () => _companionPanelOpen = resp['companion_panel_open'] == true,
                             );
                           }
                         },
@@ -3142,32 +3158,40 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               children: [
                 InkWell(
                   borderRadius: BorderRadius.circular(10),
-                  onTap: () => _sendPhoneControl('toggle_bluetooth'),
+                  onTap: _phoneConnected
+                      ? () => _sendDebouncedPhoneToggle('toggle_bluetooth')
+                      : null,
                   child: _buildTelemetryIcon(
                     icon: _bluetoothConnected
                         ? Icons.bluetooth_connected_rounded
                         : Icons.bluetooth_disabled_rounded,
                     active: _bluetoothConnected,
                     activeColor: const Color(0xFF3B82F6),
-                    tooltip: _bluetoothConnected
-                        ? 'Bluetooth ON (Click to toggle)'
-                        : 'Bluetooth OFF (Click to toggle)',
+                    tooltip: !_phoneConnected
+                        ? 'Connect phone to toggle Bluetooth'
+                        : (_bluetoothConnected
+                            ? 'Bluetooth ON (Click to toggle)'
+                            : 'Bluetooth OFF (Click to toggle)'),
                     cs: cs,
                   ),
                 ),
                 const SizedBox(width: 8),
                 InkWell(
                   borderRadius: BorderRadius.circular(10),
-                  onTap: () => _sendPhoneControl('toggle_wifi'),
+                  onTap: _phoneConnected
+                      ? () => _sendDebouncedPhoneToggle('toggle_wifi')
+                      : null,
                   child: _buildTelemetryIcon(
                     icon: _wifiConnected
                         ? Icons.wifi_rounded
                         : Icons.wifi_off_rounded,
                     active: _wifiConnected,
                     activeColor: cs.primary,
-                    tooltip: _wifiConnected
-                        ? 'Wi-Fi Connected (Click to toggle)'
-                        : 'Wi-Fi Off (Click to toggle)',
+                    tooltip: !_phoneConnected
+                        ? 'Connect phone to toggle Wi-Fi'
+                        : (_wifiConnected
+                            ? 'Wi-Fi Connected (Click to toggle)'
+                            : 'Wi-Fi Off (Click to toggle)'),
                     cs: cs,
                   ),
                 ),
@@ -4577,7 +4601,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                       width: 38,
                                       height: 38,
                                       fit: BoxFit.cover,
-                                      errorBuilder: (_, __, ___) => Icon(
+                                      errorBuilder: (_, _, _) => Icon(
                                         _appBadgeIcon(item.appName, hasOtp),
                                         size: 18,
                                         color: badgeColor,
@@ -7373,7 +7397,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                                         width: 220,
                                                         fit: BoxFit.cover,
                                                         errorBuilder:
-                                                            (_, __, ___) =>
+                                                            (_, _, _) =>
                                                                 const Icon(
                                                           Icons
                                                               .broken_image_outlined,

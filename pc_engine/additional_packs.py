@@ -22,14 +22,14 @@ PACK_CATALOG: list[dict[str, Any]] = [
     {
         "id": "volume_booster",
         "name": "Volume Booster",
-        "version": "4.0.0",
+        "version": "4.1.0",
         "icon": "volume_up",
-        "catalog_size_bytes": 112351,
+        "catalog_size_bytes": 113519,
         "archive_name": "volume_booster_pack.zip",
-        "sha256": "731fd66cd3c4192fd5a448fa994b336dc154d934179fbc8cab7782a26efd60d8",
+        "sha256": "f21c41a6908c71b4d131375ce159b86687ae698fd719ca8d609b6390c0aa761b",
         "download_url": (
             "https://raw.githubusercontent.com/akshay2255k/All-Connect/"
-            "main/packs/volume_booster/v4.0.0/volume_booster_pack.zip"
+            "main/packs/volume_booster/v4.1.0/volume_booster_pack.zip"
         ),
         "description": (
             "Built-in native Windows Audio Engine (zero third-party apps) + Android AI Clarity Ultra! "
@@ -163,6 +163,14 @@ def install_pack(pack_id: str) -> tuple[bool, str, dict[str, Any]]:
         PACKS_ROOT.mkdir(parents=True, exist_ok=True)
         tmp_zip = PACKS_ROOT / f".{pack_id}.tmp.zip"
         pack_dir = PACKS_ROOT / pack_id
+        prev_booster_state = None
+        if pack_id == "volume_booster":
+            st_file = pack_dir / "booster_state.json"
+            if st_file.is_file():
+                try:
+                    prev_booster_state = json.loads(st_file.read_text(encoding="utf-8"))
+                except Exception:
+                    prev_booster_state = None
         try:
             tmp_zip.write_bytes(archive_bytes)
             if pack_dir.exists():
@@ -196,7 +204,15 @@ def install_pack(pack_id: str) -> tuple[bool, str, dict[str, Any]]:
             try:
                 import volume_booster
 
-                volume_booster.set_boost(100, ai_clarity=True)
+                if isinstance(prev_booster_state, dict):
+                    volume_booster.set_boost(
+                        int(prev_booster_state.get("boost_percent", 100)),
+                        ai_clarity=bool(prev_booster_state.get("ai_clarity", True)),
+                        enabled=bool(prev_booster_state.get("enabled", True)),
+                    )
+                else:
+                    volume_booster.set_boost(100, ai_clarity=True)
+                volume_booster.sync_installed_engine()
             except Exception:
                 pass
 
@@ -224,9 +240,11 @@ def uninstall_pack(pack_id: str) -> tuple[bool, str, dict[str, Any]]:
             try:
                 import volume_booster
 
-                volume_booster.reset_and_cleanup()
-            except Exception:
-                pass
+                ok_clean, clean_msg = volume_booster.reset_and_cleanup()
+                if not ok_clean:
+                    return False, clean_msg, {"packs": list_packs()}
+            except Exception as exc:
+                return False, f"Uninstall aborted: {exc}", {"packs": list_packs()}
 
         pack_dir = PACKS_ROOT / pack_id
         freed_bytes = _dir_size_bytes(pack_dir)
