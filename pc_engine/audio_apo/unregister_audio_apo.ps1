@@ -99,15 +99,17 @@ if (Test-Path $BackupPath) {
         $snapshot = Get-Content -Raw -Path $BackupPath -Encoding UTF8 | ConvertFrom-Json
         $audioGlobalKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
 
-        # Restore DisableProtectedAudioDG to exact pre-install state (DELETE if existed == false!)
+        # Restore DisableProtectedAudioDG to exact pre-install state (DELETE if existed == false or value == 1!)
         if ($null -ne $snapshot.disable_protected_audio_dg) {
-            if ($snapshot.disable_protected_audio_dg.existed -eq $true) {
+            if ($snapshot.disable_protected_audio_dg.existed -eq $true -and [int]$snapshot.disable_protected_audio_dg.value -ne 1) {
                 New-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -PropertyType DWord -Value ([int]$snapshot.disable_protected_audio_dg.value) -Force | Out-Null
                 Write-Log "Restored DisableProtectedAudioDG=$($snapshot.disable_protected_audio_dg.value)."
             } else {
                 Remove-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -ErrorAction SilentlyContinue
-                Write-Log 'Deleted DisableProtectedAudioDG (did not exist before AllConnectAudioAPO).'
+                Write-Log 'Deleted DisableProtectedAudioDG (restored Protected AudioDG PPL).'
             }
+        } else {
+            Remove-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -ErrorAction SilentlyContinue
         }
 
         if ($null -ne $snapshot.endpoints) {
@@ -202,6 +204,15 @@ Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue | ForEach-Object {
             Remove-ItemProperty -Path $fxPath -Name $valName -ErrorAction SilentlyContinue
         }
     }
+    # Guarantee Audio Enhancements (SysFx) are enabled for OEM APOs
+    $sysFxVal = $item.GetValue('{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5', $null)
+    if ($null -ne $sysFxVal -and [int]$sysFxVal -ne 0) {
+        New-ItemProperty -Path $fxPath -Name '{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5' -PropertyType DWord -Value 0 -Force | Out-Null
+    }
+}
+# Ensure DisableProtectedAudioDG is unconditionally removed if not backed up
+if (-not (Test-Path $BackupPath)) {
+    Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio' -Name 'DisableProtectedAudioDG' -ErrorAction SilentlyContinue
 }
 
 # 3. Full uninstall only if -DetachOnly is NOT set (preserves DLL & scripts for zero-UAC re-enable)
@@ -221,6 +232,24 @@ if ($audioWasRunning) {
     Start-Service -Name audiosrv -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
 }
+
+# 4. Restart / ensure all installed OEM Audio APO services are Running (TrueHarmony, DTS, Dolby, Nahimic, Waves, Realtek)
+try {
+    $oemSvcs = Get-Service -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -match '^(RtkAudioUniversalService|DtsApo4Service|DolbyDAXAPI|NahimicService|WavesSysSvc|AcerARTAIMMXService)$' -or
+        ($_.StartType -eq 'Automatic' -and $_.Name -match '(RtkAudio|DtsApo|Dolby|Nahimic|Waves|Realtek)')
+    }
+    foreach ($osvc in $oemSvcs) {
+        try {
+            if ($osvc.Status -eq 'Running') {
+                Restart-Service -Name $osvc.Name -Force -ErrorAction SilentlyContinue
+            } else {
+                Start-Service -Name $osvc.Name -ErrorAction SilentlyContinue
+            }
+            Write-Log "Ensured OEM audio service running: $($osvc.Name)"
+        } catch {}
+    }
+} catch {}
 
 Write-Log 'Universal OEM audio restoration complete.'
 exit 0

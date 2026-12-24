@@ -17,11 +17,28 @@ BASE_DIR = get_data_dir()
 POPUP_LOG_PATH = BASE_DIR / "notification_popup.log"
 DEFAULT_IPC_PORT = 8767
 _NOTIF_FONT_FAMILIES = [
-    "Segoe UI",
     "Nirmala UI",
+    "Segoe UI",
     "Segoe UI Emoji",
     "Segoe UI Symbol",
 ]
+
+
+def encode_pipe_payload(payload: dict) -> str:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return "B64:" + base64.b64encode(raw).decode("ascii") + "\n"
+
+
+def decode_pipe_line(line: str) -> dict | None:
+    s = (line or "").strip()
+    if not s:
+        return None
+    if s.startswith("B64:"):
+        raw_bytes = base64.b64decode(s[4:].encode("ascii"))
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    else:
+        obj = json.loads(s)
+    return obj if isinstance(obj, dict) else None
 
 
 def get_notif_icons_dir() -> Path:
@@ -355,7 +372,7 @@ class NotificationPopupManager:
                 if proc is None or proc.stdin is None:
                     break
                 try:
-                    proc.stdin.write(json.dumps(item, ensure_ascii=False) + "\n")
+                    proc.stdin.write(encode_pipe_payload(item))
                     proc.stdin.flush()
                     break
                 except Exception as exc:
@@ -537,8 +554,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 if not line:
                     continue
                 try:
-                    data = json.loads(line)
-                    if isinstance(data, dict):
+                    data = decode_pipe_line(line)
+                    if data is not None:
                         msg_queue.put(data)
                         if data.get("event") == "shutdown":
                             return
@@ -647,10 +664,12 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             self.app_lbl = QLabel("WhatsApp", self.card)
             self.app_lbl.setObjectName("AppLabel")
+            self.app_lbl.setTextFormat(Qt.TextFormat.PlainText)
             meta_col.addWidget(self.app_lbl)
 
             self.sub_lbl = QLabel("All Connect • Just now", self.card)
             self.sub_lbl.setObjectName("SubLabel")
+            self.sub_lbl.setTextFormat(Qt.TextFormat.PlainText)
             meta_col.addWidget(self.sub_lbl)
 
             header_row.addLayout(meta_col, 1)
@@ -736,7 +755,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
         def _apply_accent(self, accent: str, badge_bg: str) -> None:
             font_stack = (
-                "'Segoe UI', 'Nirmala UI', 'Segoe UI Emoji', 'Segoe UI Symbol', "
+                "'Nirmala UI', 'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Symbol', "
                 "'Cambria Math', sans-serif"
             )
             self.setStyleSheet(

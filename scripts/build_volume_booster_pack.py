@@ -18,7 +18,7 @@ DLL_PATH = APO_DIR / "AllConnectAudioAPO.dll"
 REG_PS1 = APO_DIR / "register_audio_apo.ps1"
 UNREG_PS1 = APO_DIR / "unregister_audio_apo.ps1"
 
-PACK_VERSION = "3.0.0"
+PACK_VERSION = "4.0.0"
 PACK_OUT = ROOT / "packs" / "volume_booster" / f"v{PACK_VERSION}"
 ZIP_PATH = PACK_OUT / "volume_booster_pack.zip"
 MANIFEST_PATH = PACK_OUT / "manifest.json"
@@ -32,7 +32,7 @@ def main() -> None:
     PACK_OUT.mkdir(parents=True, exist_ok=True)
 
     ai_clarity_ultra = {
-        "profile": "all_connect_ai_clarity_ultra_v3",
+        "profile": "all_connect_ai_clarity_ultra_pro_v4",
         "engine": "AllConnectAudioAPO.dll",
         "clsid": "{8F3E6C1D-4B2A-4D7E-9A15-7C8B9E0F1A2B}",
         "shm_name": "Global\\AllConnectAudioBoostMem",
@@ -41,8 +41,11 @@ def main() -> None:
             "speaker_protection_hpf_hz_range": [75, 115],
             "virtual_bass_harmonic_exciter": True,
             "crossover_hz": [180, 700, 3500],
-            "vocal_clarity_hz": 2100,
-            "de_harsh_hz": [3800, 7800],
+            "vocal_clarity_hz": 2400,
+            "air_shelf_hz": 9600,
+            "stereo_widener_side_gain": [1.28, 1.42],
+            "upward_loudness_rider": True,
+            "de_harsh_hz": [6400, 9600],
             "lookahead_ms": 3.0,
             "brickwall_ceiling_db": -0.25,
             "scene_adaptive_rms_crest_zcr": True,
@@ -75,7 +78,7 @@ def main() -> None:
 
     with zipfile.ZipFile(ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("pack_manifest.json", json.dumps(pack_manifest, indent=2))
-        zf.writestr("dsp/ai_clarity_ultra.json", json.dumps(ai_clarity_ultra, indent=2))
+        zf.writestr("dsp/ai_clarity_ultra_pro.json", json.dumps(ai_clarity_ultra, indent=2))
         zf.write(DLL_PATH, arcname="AllConnectAudioAPO.dll")
         zf.write(REG_PS1, arcname="scripts/register_audio_apo.ps1")
         zf.write(UNREG_PS1, arcname="scripts/unregister_audio_apo.ps1")

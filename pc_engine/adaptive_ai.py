@@ -314,7 +314,6 @@ class AdaptiveAiProfiler:
         has_pc_bt = bool(pc.get("has_pc_bluetooth", True))
         has_vlc = bool(pc.get("has_vlc", False))
         is_win11 = bool(pc.get("is_windows_11", True))
-        app_audio_ok = bool(phone.get("app_audio_capture_supported", False))
         mms_ok = bool(phone.get("mms_supported", False))
         has_gyro = bool(phone.get("has_gyroscope", True)) or bool(
             phone.get("has_rotation_vector", True)
@@ -324,10 +323,8 @@ class AdaptiveAiProfiler:
         availability = {
             "win11_share_sheet": is_win11,
             "bt_call_audio": has_pc_bt and bool(phone.get("bluetooth_supported", True)),
-            "offline_bt_hotspot": has_pc_bt,
             "proximity_lock": has_pc_bt,
             "vlc_cinema": has_vlc,
-            "screen_mirror_audio": app_audio_ok,
             "mms_attach": mms_ok,
             "gyro_air_laser": has_gyro,
             "virtual_display_multi_app": bool(pc.get("has_adb", False))

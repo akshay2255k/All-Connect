@@ -578,7 +578,6 @@ class KeepAliveService : Service() {
         mainHandler.postDelayed(reconnectTickRunnable, 8_000L)
         mainHandler.postDelayed(btReconnectRunnable, 5_000L)
         startLogcatClipboardWatcher()
-        startBtHotspotRfcommServer()
     }
 
     private fun scheduleNetworkNotify() {
@@ -1322,73 +1321,6 @@ class KeepAliveService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
-    @Volatile
-    private var btHotspotServerRunning = false
-    private var btHotspotServerSocket: android.bluetooth.BluetoothServerSocket? = null
-    private var btHotspotServerThread: Thread? = null
-
-    private fun startBtHotspotRfcommServer() {
-        if (btHotspotServerRunning) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        val adapter = try {
-            (getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
-        } catch (_: Exception) {
-            null
-        } ?: return
-        if (!adapter.isEnabled) return
-
-        btHotspotServerRunning = true
-        val t = Thread({
-            val uuid = java.util.UUID.fromString("e8f1c720-7c4d-4d62-b1a9-7a12f4c89001")
-            while (btHotspotServerRunning && isRunning && AppPowerState.isEnabled(this)) {
-                try {
-                    val srv = adapter.listenUsingRfcommWithServiceRecord("AllConnectHotspot", uuid)
-                    btHotspotServerSocket = srv
-                    val sock = srv.accept()
-                    try { srv.close() } catch (_: Exception) {}
-                    btHotspotServerSocket = null
-                    try {
-                        val reader = sock.inputStream.bufferedReader()
-                        val line = reader.readLine()?.trim() ?: ""
-                        if (line == "ENABLE_HOTSPOT") {
-                            if (!PhoneCompanionController.isHotspotEnabled(this)) {
-                                PhoneCompanionController.toggleQuickSetting(this, "hotspot")
-                            }
-                            val ssid = PhoneCompanionController.getHotspotSsid(this)
-                            val safeSsid = ssid.replace("\"", "\\\"")
-                            val json = "{\"ok\":true,\"triggered\":true,\"ssid\":\"$safeSsid\"}\n"
-                            sock.outputStream.write(json.toByteArray(Charsets.UTF_8))
-                            sock.outputStream.flush()
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        try { sock.close() } catch (_: Exception) {}
-                    }
-                } catch (_: Exception) {
-                    if (!btHotspotServerRunning) break
-                    try { Thread.sleep(3000L) } catch (_: Exception) { break }
-                }
-            }
-        }, "AllConnectBtHotspot")
-        t.isDaemon = true
-        btHotspotServerThread = t
-        t.start()
-    }
-
-    private fun stopBtHotspotRfcommServer() {
-        btHotspotServerRunning = false
-        try {
-            btHotspotServerSocket?.close()
-        } catch (_: Exception) {
-        }
-        btHotspotServerSocket = null
-        btHotspotServerThread = null
-    }
-
     override fun onDestroy() {
         if (runningInstance === this) {
             runningInstance = null
@@ -1416,7 +1348,6 @@ class KeepAliveService : Service() {
         }
         screenshotObserver = null
         VolumeBoosterEngine.releaseHandlesOnly(this)
-        stopBtHotspotRfcommServer()
         bluetoothReceiver?.let { br ->
             try {
                 unregisterReceiver(br)

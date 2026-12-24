@@ -38,7 +38,6 @@ hiddenimports = [
     "global_tunnel",
     "laser_overlay",
     "pc_screen",
-    "screen_audio",
     "security",
     "send_to_phone",
     "system_info",

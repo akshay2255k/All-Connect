@@ -301,20 +301,20 @@ object VolumeBoosterEngine {
         dp.setInputGainAllChannelsTo(extraDb)
 
         // Studio-grade 10-band Dynamic Pre-EQ:
-        // Progressive speaker-protection low-end roll-off (80-140 Hz), anti-mud 250 Hz carve,
-        // intelligent 1.8-3.0 kHz vocal presence lift, high-boost sibilance control (7-10 kHz).
+        // Anti-rattle sub-bass cut (75 Hz), +3.5 dB punchy 110 Hz warmth, -3.5 dB 280 Hz anti-mud carve,
+        // +5.5 dB crystal vocal clarity (2.2-3.5 kHz), +4.5 dB air/sparkle (9-12 kHz).
         val preEq = DynamicsProcessing.Eq(true, true, 10)
         val preBands = arrayOf(
-            80f to (-2.8f - 1.6f * t),
-            140f to (-1.0f - 0.8f * t),
-            250f to (-1.2f - 1.0f * t),
-            500f to -0.4f,
-            1000f to 0.4f,
-            1800f to (1.6f + 1.4f * t),
-            3000f to (1.3f + 1.1f * t),
-            5000f to (-0.6f - 0.7f * t),
-            7500f to (-1.1f - 1.2f * t),
-            10500f to (-1.3f - 1.3f * t)
+            75f to (-3.2f - 1.6f * t),
+            110f to (2.6f + 0.9f * t),
+            280f to (-3.0f - 0.6f * t),
+            550f to -0.4f,
+            1100f to 0.8f,
+            2200f to (4.5f + 1.1f * t),
+            3500f to (4.0f + 1.2f * t),
+            6200f to (-1.2f - 1.0f * t),
+            9200f to (3.8f + 0.7f * t),
+            12000f to (3.4f + 0.8f * t)
         )
         for (i in preBands.indices) {
             val (freq, gainDb) = preBands[i]

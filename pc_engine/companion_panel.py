@@ -23,7 +23,8 @@ from app_paths import get_data_dir, is_frozen
 
 DEFAULT_IPC_PORT = 8767
 PANEL_LOG_PATH = get_data_dir() / "companion_panel.log"
-_FONT_FAMILIES = ["Segoe UI", "Nirmala UI", "Segoe UI Emoji", "Segoe UI Symbol"]
+PANEL_OPEN_FLAG = get_data_dir() / "companion_panel_open.flag"
+_FONT_FAMILIES = ["Nirmala UI", "Segoe UI", "Segoe UI Emoji", "Segoe UI Symbol"]
 
 
 def _ipc_call(payload: dict[str, Any], ipc_port: int = DEFAULT_IPC_PORT, timeout: float = 4.0) -> dict[str, Any]:
@@ -132,6 +133,11 @@ class CompanionPanelManager:
             print(f"[COMPANION PANEL] Worker start failed: {exc}")
             self._proc = None
             return None
+
+    def is_open(self) -> bool:
+        with self._lock:
+            alive = self._proc is not None and self._proc.poll() is None
+        return alive and PANEL_OPEN_FLAG.is_file()
 
     def toggle(self) -> None:
         if is_foreground_fullscreen():
@@ -276,7 +282,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self._build_ui()
 
         def _build_ui(self) -> None:
-            font_stack = "'Segoe UI', 'Nirmala UI', 'Segoe UI Emoji', 'Segoe UI Symbol', sans-serif"
+            font_stack = "'Nirmala UI', 'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Symbol', sans-serif"
             outer = QVBoxLayout(self)
             outer.setContentsMargins(self._margin, self._margin, self._margin, self._margin)
 
@@ -448,9 +454,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
         def _run_quick_cmd(self, cmd: str) -> None:
             def worker() -> None:
-                if cmd == "toggle_hotspot" and not self._phone_connected:
-                    res = _ipc_call({"action": "offline_bt_hotspot"}, ipc_port=ipc_port, timeout=12.0)
-                elif cmd == "ring":
+                if cmd == "ring":
                     res = _ipc_call({"action": "phone_control", "command": "ring", "ring": True}, ipc_port=ipc_port)
                 else:
                     res = _ipc_call({"action": "phone_control", "command": cmd}, ipc_port=ipc_port)
@@ -541,6 +545,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             top.addWidget(icon_lbl)
 
             app_lbl = QLabel(str(n.get("app_name") or "Phone"), frame)
+            app_lbl.setTextFormat(Qt.TextFormat.PlainText)
             app_lbl.setStyleSheet("color: #00D2B8; font-size: 11px; font-weight: 700;")
             top.addWidget(app_lbl, 1)
 
@@ -621,11 +626,19 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self._anim.setEndValue(end_pos)
             self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
             self._anim.start()
+            try:
+                PANEL_OPEN_FLAG.write_text("1", encoding="utf-8")
+            except OSError:
+                pass
             self._fetch_state_async()
             self._refresh_timer.start(2500)
 
         def hide_panel(self) -> None:
             self._refresh_timer.stop()
+            try:
+                PANEL_OPEN_FLAG.unlink(missing_ok=True)
+            except OSError:
+                pass
             self.hide()
 
         def keyPressEvent(self, event) -> None:

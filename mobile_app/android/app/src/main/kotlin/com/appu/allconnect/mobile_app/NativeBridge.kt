@@ -711,13 +711,6 @@ object NativeBridge {
                 )
             }
         }
-        ScreenCastService.onAudioBytes = { pcmBytes ->
-            if (AppPowerState.isEnabled(appCtx)) {
-                mainHandler.post {
-                    methodChannel?.invokeMethod("onScreenAudioChunk", pcmBytes)
-                }
-            }
-        }
 
         ScreenCastService.onFrameCaptured = { jpgB64, w, h ->
             if (AppPowerState.isEnabled(appCtx)) {

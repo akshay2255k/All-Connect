@@ -1,0 +1,17 @@
+{
+  "id": "volume_booster",
+  "name": "Volume Booster",
+  "version": "4.0.0",
+  "engine": "AllConnectAudioAPO.dll",
+  "default_boost_percent": 100,
+  "max_boost_pc_percent": 900,
+  "max_boost_mobile_percent": 500,
+  "where_to_access_pc": "Open the Media Controller from the bottom bar \u2192 Self Volume Boost",
+  "where_to_access_mobile": "Open Media & Volume \u2192 scroll to Self Boost at the bottom",
+  "archive_name": "volume_booster_pack.zip",
+  "size_bytes": 112351,
+  "sha256": "731fd66cd3c4192fd5a448fa994b336dc154d934179fbc8cab7782a26efd60d8",
+  "download_url": "https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v4.0.0/volume_booster_pack.zip",
+  "description": "Built-in native Windows Audio Engine (zero third-party apps) + Android AI Clarity Ultra! Boost laptop audio up to 900% and phone audio up to 500% with intelligent scene-adaptive loudness, virtual bass exciter, 4-band compression, vocal clarity, brickwall anti-clipping, and instant OEM restoration.",
+  "icon": "volume_up"
+}

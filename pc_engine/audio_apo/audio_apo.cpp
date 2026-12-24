@@ -263,11 +263,12 @@ public:
             m_xoverLow[c].Configure(m_fs, 180.0f);
             m_xoverMid[c].Configure(m_fs, 700.0f);
             m_xoverHigh[c].Configure(m_fs, 3500.0f);
-            m_eqMud[c].SetPeakingEQ(m_fs, 260.0f, -1.2f, 1.1f);
-            m_eqClarity[c].SetPeakingEQ(m_fs, 2100.0f, 2.2f, 1.0f);
-            m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 3800.0f, -1.6f, 1.9f);
-            m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 7800.0f, -1.5f, 1.6f);
+            m_eqMud[c].SetPeakingEQ(m_fs, 290.0f, -3.2f, 1.15f);
+            m_eqClarity[c].SetPeakingEQ(m_fs, 2400.0f, 3.8f, 0.95f);
+            m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 6400.0f, -1.6f, 1.8f);
+            m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 9600.0f, 3.2f, 0.85f);
         }
+        m_sideHpf.SetHighPass(m_fs, 200.0f, 0.70710678f);
         m_lastParamBoost = 100;
         Reset();
     }
@@ -289,6 +290,7 @@ public:
             m_compMid[c].Reset();
             m_compHigh[c].Reset();
         }
+        m_sideHpf.Reset();
         std::fill(m_delayBuf.begin(), m_delayBuf.end(), 0.0f);
         m_delayIdx = 0;
         m_rmsFastSq = 0.0f;
@@ -308,22 +310,22 @@ public:
         }
         boostPercent = std::min(900u, boostPercent);
 
-        // Update adaptive HPF cutoff (75 Hz -> 115 Hz) & clarity/de-harsher curves when slider moves
+        // Update adaptive HPF cutoff (75 Hz -> 115 Hz) & AI Clarity Ultra Pro curves when slider moves
         if (aiClarity && boostPercent != m_lastParamBoost) {
             m_lastParamBoost = boostPercent;
             float t = std::max(0.0f, std::min(1.0f, (static_cast<float>(boostPercent) - 100.0f) / 800.0f));
             float harshT = std::max(0.0f, std::min(1.0f, (static_cast<float>(boostPercent) - 350.0f) / 550.0f));
-            float hpfHz = 75.0f + 40.0f * t;         // 75 Hz -> 115 Hz anti-rattle
-            float mudDb = -0.8f - 1.6f * t;          // -0.8..-2.4 dB at 260 Hz
-            float clarityDb = 1.4f + 2.1f * t;       // +1.4..+3.5 dB at 2.1 kHz
-            float deHarsh3k8 = -0.7f - 2.6f * harshT; // -0.7..-3.3 dB at 3.8 kHz
-            float deHarsh7k8 = -0.6f - 2.4f * harshT; // -0.6..-3.0 dB at 7.8 kHz
+            float hpfHz = 75.0f + 40.0f * t;           // 75 Hz -> 115 Hz anti-rattle
+            float mudDb = -3.0f - 1.5f * t;            // -3.0..-4.5 dB anti-mud at 290 Hz
+            float clarityDb = 3.5f + 2.5f * t;         // +3.5..+6.0 dB vocal presence at 2.4 kHz
+            float deEss6k4 = -1.2f - 2.2f * harshT;    // -1.2..-3.4 dB dynamic de-esser at 6.4 kHz
+            float air9k6 = 3.0f + 1.8f * t;            // +3.0..+4.8 dB studio air shelf at 9.6 kHz
             for (uint32_t c = 0; c < m_channels; ++c) {
                 m_hpf[c].SetHighPass(m_fs, hpfHz, 0.70710678f);
-                m_eqMud[c].SetPeakingEQ(m_fs, 260.0f, mudDb, 1.1f);
-                m_eqClarity[c].SetPeakingEQ(m_fs, 2100.0f, clarityDb, 1.0f);
-                m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 3800.0f, deHarsh3k8, 1.9f);
-                m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 7800.0f, deHarsh7k8, 1.6f);
+                m_eqMud[c].SetPeakingEQ(m_fs, 290.0f, mudDb, 1.15f);
+                m_eqClarity[c].SetPeakingEQ(m_fs, 2400.0f, clarityDb, 0.95f);
+                m_eqDeHarsh1[c].SetPeakingEQ(m_fs, 6400.0f, deEss6k4, 1.8f);
+                m_eqDeHarsh2[c].SetPeakingEQ(m_fs, 9600.0f, air9k6, 0.85f);
             }
         }
 
@@ -366,11 +368,14 @@ public:
 
             float targetGain = linearTarget;
             if (aiClarity) {
-                // Scene classification:
-                // - Quiet dialogue / high crest + mid ZCR -> allow full 900% adaptive lift
-                // - Hot mastered music (high RMS > 0.32 & low crest < 2.5) -> protect speakers smoothly
+                // Scene classification + Upward Loudness Rider:
+                // - Quiet dialogue / whispers (rms < 0.08) -> upward detail lift up to 1.45x (capped at 9.0x ceiling)
+                // - Hot mastered music (high RMS > 0.30 & low crest < 2.4) -> protect speakers smoothly
                 float isSpeechOrQuiet = (rmsProgram < 0.14f || (crest > 3.2f && m_zcrEnv > 0.04f)) ? 1.0f : 0.0f;
-                if (rmsProgram > 0.28f && isSpeechOrQuiet < 0.5f) {
+                if (rmsProgram < 0.08f && rmsProgram > 1.0e-4f) {
+                    float quietLift = 1.0f + 0.45f * (1.0f - (rmsProgram / 0.08f));
+                    targetGain = std::min(9.0f, linearTarget * quietLift);
+                } else if (rmsProgram > 0.28f && isSpeechOrQuiet < 0.5f) {
                     float hotRatio = std::min(1.0f, (rmsProgram - 0.28f) / 0.50f);
                     float crestFactor = (crest < 2.4f) ? 0.48f : 0.32f;
                     float moderated = 1.0f + (linearTarget - 1.0f) * (1.0f - crestFactor * hotRatio);
@@ -410,7 +415,7 @@ public:
 
                     x = low + lowMid + vocalMid + high;
 
-                    // Adaptive Vocal Clarity Presence + Dynamic De-Harsher
+                    // Adaptive Vocal Clarity Presence + Dynamic De-Esser + Air Shelf
                     x = m_eqMud[c].Process(x);
                     x = m_eqClarity[c].Process(x);
                     x = m_eqDeHarsh1[c].Process(x);
@@ -419,6 +424,20 @@ public:
                 } else {
                     processed[c] = raw * m_currentGain;
                 }
+            }
+
+            // Intelligent Mid/Side Stereo Soundstage Widener (keeps bass < 200 Hz mono, widens ambience 1.35x)
+            if (aiClarity && ch >= 2) {
+                float mid = 0.5f * (processed[0] + processed[1]);
+                float side = 0.5f * (processed[0] - processed[1]);
+                float sideHi = m_sideHpf.Process(side);
+                float sideLo = side - sideHi;
+                float wideSide = sideLo + sideHi * (1.28f + 0.14f * boostNorm);
+                processed[0] = mid + wideSide;
+                processed[1] = mid - wideSide;
+            }
+
+            for (uint32_t c = 0; c < ch; ++c) {
                 float ax = fabsf(processed[c]);
                 if (ax > peakNow) peakNow = ax;
             }
@@ -477,6 +496,7 @@ private:
     Biquad m_eqClarity[MAX_CHANNELS];
     Biquad m_eqDeHarsh1[MAX_CHANNELS];
     Biquad m_eqDeHarsh2[MAX_CHANNELS];
+    Biquad m_sideHpf;
     BandCompState m_compLow[MAX_CHANNELS];
     BandCompState m_compLowMid[MAX_CHANNELS];
     BandCompState m_compMid[MAX_CHANNELS];

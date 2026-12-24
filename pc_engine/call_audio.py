@@ -358,7 +358,13 @@ class CallAudioBridge:
             phone_tokens.insert(0, phone_raw)
 
         def is_hfp(name_low: str) -> bool:
-            return "hands-free" in name_low or "hfp" in name_low or "ag audio" in name_low
+            return (
+                "hands-free" in name_low
+                or "hfp" in name_low
+                or "ag audio" in name_low
+                or "bthhf" in name_low
+                or "bluetooth audio device" in name_low
+            )
 
         # 1. Paired phone HFP capture (caller -> laptop) and render (laptop mic -> caller)
         hfp_in = None
@@ -660,14 +666,14 @@ class CallAudioBridge:
             self._worker_thread = t
             t.start()
 
-        deadline = time.monotonic() + 1.2
+        deadline = time.monotonic() + 2.2
         while time.monotonic() < deadline:
-            if self._output_label or self._last_error or not self._active:
+            if self._streams or self._last_error or not self._active:
                 break
             time.sleep(0.05)
 
-        if self._last_error and not self._streams:
-            return False, self._last_error
+        if not self._streams:
+            return False, self._last_error or "Could not open Windows Bluetooth Hands-Free audio stream"
         return True, f"Call audio routed to {self._output_label or 'Laptop Speakers'}"
 
     def stop(self) -> None:

@@ -371,11 +371,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             )
             hdr.addWidget(self.mode_lbl)
 
-            self.mute_btn = QPushButton("Audio", self)
-            self.mute_btn.setStyleSheet("background: #161F33; border: 1px solid #334155; border-radius: 8px; padding: 4px 8px; font-size: 11px;")
-            self.mute_btn.clicked.connect(self._toggle_mute)
-            hdr.addWidget(self.mute_btn)
-
             self.pin_btn = QPushButton("Pin", self)
             self.pin_btn.setStyleSheet("background: #161F33; border: 1px solid #334155; border-radius: 8px; padding: 4px 8px; font-size: 11px;")
             self.pin_btn.clicked.connect(self._toggle_pin)
@@ -401,15 +396,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._always_on_top)
             self.pin_btn.setText("Pinned" if self._always_on_top else "Pin")
             self.show()
-
-        def _toggle_mute(self) -> None:
-            self._muted = not self._muted
-            self.mute_btn.setText("Muted" if self._muted else "Audio")
-            threading.Thread(
-                target=_ipc_call,
-                args=({"action": "set_screen_audio_mute", "muted": self._muted}, ipc_port),
-                daemon=True,
-            ).start()
 
         def _send_nav(self, key: str) -> None:
             threading.Thread(
@@ -484,7 +470,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.setWindowTitle(f"{app_name} — All Connect")
             self.title_lbl.setText(app_name)
             self.mode_lbl.setText(mode_label)
-            self.mute_btn.setVisible(audio_supported)
             self._start_ws()
             self.show()
             self.raise_()

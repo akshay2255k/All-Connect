@@ -942,20 +942,25 @@ object PhoneCompanionController {
     private fun clearBluetoothCallRoute(context: Context) {
         try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val earpiece = am.availableCommunicationDevices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                }
-                if (earpiece != null) {
-                    am.setCommunicationDevice(earpiece)
-                } else {
-                    am.clearCommunicationDevice()
-                }
-            }
             @Suppress("DEPRECATION")
             am.isBluetoothScoOn = false
             @Suppress("DEPRECATION")
             am.stopBluetoothSco()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+                val wired = am.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+                val earpiece = am.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                }
+                val target = wired ?: earpiece
+                if (target != null) {
+                    am.setCommunicationDevice(target)
+                }
+            }
         } catch (_: Exception) {
         }
     }

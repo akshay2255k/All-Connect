@@ -22,14 +22,14 @@ PACK_CATALOG: list[dict[str, Any]] = [
     {
         "id": "volume_booster",
         "name": "Volume Booster",
-        "version": "3.0.0",
+        "version": "4.0.0",
         "icon": "volume_up",
-        "catalog_size_bytes": 112650,
+        "catalog_size_bytes": 112351,
         "archive_name": "volume_booster_pack.zip",
-        "sha256": "6b928163208a5df4f3c740fa00cab51ab112296714bc7928fa678785071b51c5",
+        "sha256": "731fd66cd3c4192fd5a448fa994b336dc154d934179fbc8cab7782a26efd60d8",
         "download_url": (
             "https://raw.githubusercontent.com/akshay2255k/All-Connect/"
-            "main/packs/volume_booster/v3.0.0/volume_booster_pack.zip"
+            "main/packs/volume_booster/v4.0.0/volume_booster_pack.zip"
         ),
         "description": (
             "Built-in native Windows Audio Engine (zero third-party apps) + Android AI Clarity Ultra! "

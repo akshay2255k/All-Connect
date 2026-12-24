@@ -225,11 +225,12 @@ try {
     $audioGlobalKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
     if ($null -eq $snapshot) {
         $existingDg = (Get-ItemProperty -Path $audioGlobalKey -Name 'DisableProtectedAudioDG' -ErrorAction SilentlyContinue).DisableProtectedAudioDG
+        $validCustomDg = ($null -ne $existingDg -and [int]$existingDg -ne 1)
         $snapshot = @{
             version = 2
             disable_protected_audio_dg = @{
-                existed = ($null -ne $existingDg)
-                value   = $(if ($null -ne $existingDg) { [int]$existingDg } else { 0 })
+                existed = $validCustomDg
+                value   = $(if ($validCustomDg) { [int]$existingDg } else { 0 })
             }
             endpoints = @{}
         }

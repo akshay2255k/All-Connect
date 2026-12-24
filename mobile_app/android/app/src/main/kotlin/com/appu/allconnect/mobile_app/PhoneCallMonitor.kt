@@ -208,27 +208,33 @@ object PhoneCallMonitor {
         }
         val accepted = PhoneCompanionController.acceptRingingCall(appCtx)
         if (!accepted["ok"].toString().toBoolean()) {
+            synchronized(lock) {
+                laptopAnswerRequested = false
+            }
             return accepted
         }
-        synchronized(lock) {
-            audioOnPc = true
-            laptopAnswerRequested = false
+        val alreadyActive = synchronized(lock) { currentState == "active" }
+        if (alreadyActive) {
+            synchronized(lock) {
+                audioOnPc = true
+                laptopAnswerRequested = false
+            }
+            PhoneCompanionController.setCallAudioRoute(appCtx, true)
+            mainHandler.postDelayed({
+                val shouldRoute = synchronized(lock) { audioOnPc && currentState == "active" }
+                if (shouldRoute) {
+                    PhoneCompanionController.setCallAudioRoute(appCtx, true)
+                    emitState()
+                }
+            }, 350L)
+            mainHandler.postDelayed({
+                val shouldRoute = synchronized(lock) { audioOnPc && currentState == "active" }
+                if (shouldRoute) {
+                    PhoneCompanionController.setCallAudioRoute(appCtx, true)
+                    emitState()
+                }
+            }, 900L)
         }
-        PhoneCompanionController.setCallAudioRoute(appCtx, true)
-        mainHandler.postDelayed({
-            val shouldRoute = synchronized(lock) { audioOnPc && currentState != "idle" }
-            if (shouldRoute) {
-                PhoneCompanionController.setCallAudioRoute(appCtx, true)
-                emitState()
-            }
-        }, 450L)
-        mainHandler.postDelayed({
-            val shouldRoute = synchronized(lock) { audioOnPc && currentState != "idle" }
-            if (shouldRoute) {
-                PhoneCompanionController.setCallAudioRoute(appCtx, true)
-                emitState()
-            }
-        }, 1200L)
         emitState()
         return mapOf("ok" to true, "message" to "Answered call & routing audio to laptop")
     }
@@ -341,18 +347,18 @@ object PhoneCallMonitor {
             PhoneCompanionController.setCallAudioRoute(appCtx, true)
             mainHandler.postDelayed({
                 val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
-                if (stillPc && !PhoneCompanionController.getTelemetry(appCtx)["call_audio_on_pc"].toString().toBoolean()) {
+                if (stillPc) {
+                    PhoneCompanionController.setCallAudioRoute(appCtx, true)
+                    emitState()
+                }
+            }, 350L)
+            mainHandler.postDelayed({
+                val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
+                if (stillPc) {
                     PhoneCompanionController.setCallAudioRoute(appCtx, true)
                     emitState()
                 }
             }, 900L)
-            mainHandler.postDelayed({
-                val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
-                if (stillPc && !PhoneCompanionController.getTelemetry(appCtx)["call_audio_on_pc"].toString().toBoolean()) {
-                    PhoneCompanionController.setCallAudioRoute(appCtx, true)
-                    emitState()
-                }
-            }, 2400L)
         } else if (clearRouteNow) {
             PhoneCompanionController.setCallAudioRoute(appCtx, false)
             PhoneCompanionController.setCallMute(appCtx, false)

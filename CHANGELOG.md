@@ -6,6 +6,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), fol
 
 > **Future Release Policy:** Every future feature addition or change MUST update both the English and Malayalam sections in `windows_app/lib/about_view.dart` and `mobile_app/lib/screens/about_screen.dart` before pushing.
 
+## [1.2.8] - 2026-12-24
+
+### Fixed & Upgraded
+- **Laptop/Earphone Phone Call Audio & Mic Routing:** Fixed Windows 11 AMD/Realtek Bluetooth HFP endpoint matching (`call_audio.py`), added Bluetooth HFP wake + `transfer_to_phone` rollback on `answer_on_pc`/`switch_to_pc` failure to prevent dual-silence (`server.py`), and fixed Android `OFFHOOK` SCO routing and `clearBluetoothCallRoute` earpiece restoration (`PhoneCallMonitor.kt`, `PhoneCompanionController.kt`).
+- **Acer TrueHarmony™ & Universal OEM Audio Protection:** `register_audio_apo.ps1` now ignores stale `DisableProtectedAudioDG=1` when capturing pristine OEM snapshots, and `unregister_audio_apo.ps1` cleanly deletes `DisableProtectedAudioDG`, verifies `SysFx` enabled, and restarts OEM audio services (`RtkAudioUniversalService`, `DtsApo4Service`, `DolbyDAXAPI`, etc.).
+- **AI Clarity Ultra Pro (`v4.0.0` Cloud Pack):** Upgraded `AllConnectAudioAPO.dll` and Android `VolumeBoosterEngine.kt` with upward quiet-dialogue loudness riding, 290 Hz anti-mud cut, 2.4 kHz vocal clarity, 6.4 kHz de-esser, 9.6 kHz air shelf, and Mid/Side stereo soundstage widening.
+- **Malayalam / Hindi / Emoji Notification Popups:** Fixed Windows `cmd.exe` stdin pipe corruption on `&`, `+`, `*`, and non-ASCII text via `B64:` UTF-8 JSON framing (`notification_popup.py`), prioritized `Nirmala UI` font stack, and enforced `Qt.TextFormat.PlainText`.
+- **Companion Side Panel Live ON/OFF State & Cleanups:** Added live `Panel ON` / `Panel OFF` header pill and Settings badge (`windows_app/lib/main.dart`), replaced Phone Screen app audio slider with a quick **Audio Route** button, removed `screen_audio.py` and broken Offline BT RFCOMM Hotspot, and updated Bilingual English/Malayalam About pages.
+
 ## [1.2.7] - 2026-12-23
 
 ### Added & Upgraded

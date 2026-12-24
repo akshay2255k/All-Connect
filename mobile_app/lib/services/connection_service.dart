@@ -177,10 +177,6 @@ class ConnectionService extends ChangeNotifier {
   final List<DateTime> _phoneScreenSendTimes = <DateTime>[];
   int _phoneScreenStreamW = 0;
   int _phoneScreenStreamH = 0;
-  WebSocket? _phoneAudioSocket;
-  StreamSubscription<dynamic>? _phoneAudioSub;
-  final List<Uint8List> _phoneAudioQueue = <Uint8List>[];
-  bool _phoneAudioSending = false;
   bool _pendingRemoteDocScan = false;
   bool _laserSending = false;
   double? _pendingLaserNx;
@@ -750,7 +746,6 @@ class ConnectionService extends ChangeNotifier {
     if (command == 'stop_screen_cast') {
       _latestScreenArgs = null;
       unawaited(_closePhoneScreenSocket());
-      unawaited(_closePhoneAudioSocket());
       try {
         await _nativeChannel.invokeMethod<bool>('stopScreenCast');
       } catch (_) {}
@@ -1892,20 +1887,6 @@ class ConnectionService extends ChangeNotifier {
           unawaited(_flushScreenFrames());
         }
       }
-    } else if (call.method == 'onScreenAudioChunk') {
-      final raw = call.arguments;
-      if (raw is Uint8List &&
-          raw.isNotEmpty &&
-          isOnline &&
-          _appServiceEnabled) {
-        if (_phoneAudioQueue.length >= 16) {
-          _phoneAudioQueue.removeAt(0);
-        }
-        _phoneAudioQueue.add(raw);
-        if (!_phoneAudioSending) {
-          unawaited(_flushPhoneAudio());
-        }
-      }
     } else if (call.method == 'onScreenCastStatus') {
       final args = call.arguments;
       if (args is Map) {
@@ -1913,7 +1894,6 @@ class ConnectionService extends ChangeNotifier {
         if (!active) {
           _latestScreenArgs = null;
           unawaited(_closePhoneScreenSocket());
-          unawaited(_closePhoneAudioSocket());
         }
         if (isOnline) {
           await _sendEncrypted({
@@ -2275,87 +2255,6 @@ class ConnectionService extends ChangeNotifier {
     _phoneScreenInFlight = 0;
     _phoneScreenSendTimes.clear();
     _screenSlowStreak = 0;
-    if (sub != null) {
-      try {
-        await sub.cancel();
-      } catch (_) {}
-    }
-    if (s != null) {
-      try {
-        await s.close().timeout(const Duration(milliseconds: 300));
-      } catch (_) {}
-    }
-  }
-
-  Future<WebSocket?> _ensurePhoneAudioSocket() async {
-    final cur = _phoneAudioSocket;
-    if (cur != null && cur.readyState == WebSocket.open) {
-      return cur;
-    }
-    if (_deviceId == null || _sharedKeyBytes == null) return null;
-    final rawWsUrl = (_connectionMode == 'global')
-        ? _globalWsUrl
-        : (_activeLanIp.isNotEmpty ? 'ws://$_activeLanIp:8765' : '');
-    if (rawWsUrl.isEmpty) return null;
-    try {
-      final hmacHeaders = await _security.buildHmacHeaders(
-        method: 'GET',
-        pathOnly: '/stream/phone_audio',
-        deviceId: _deviceId!,
-        sharedKeyBytes: _sharedKeyBytes!,
-      );
-      final q = {
-        'device_id': hmacHeaders['X-AC-Device']!,
-        'ts': hmacHeaders['X-AC-Ts']!,
-        'nonce': hmacHeaders['X-AC-Nonce']!,
-        'sig': hmacHeaders['X-AC-Sig']!,
-      };
-      final baseWs = _wsWithPath(rawWsUrl, '/stream/phone_audio');
-      final uri = Uri.parse(baseWs).replace(queryParameters: q);
-      final sock = await WebSocket.connect(
-        uri.toString(),
-        headers: hmacHeaders,
-        compression: CompressionOptions.compressionOff,
-      ).timeout(const Duration(seconds: 6));
-      sock.pingInterval = const Duration(seconds: 15);
-      _phoneAudioSocket = sock;
-      _phoneAudioSub?.cancel();
-      _phoneAudioSub = sock.listen(
-        (_) {},
-        onDone: () => unawaited(_closePhoneAudioSocket()),
-        onError: (_) => unawaited(_closePhoneAudioSocket()),
-        cancelOnError: true,
-      );
-      return sock;
-    } catch (_) {
-      await _closePhoneAudioSocket();
-      return null;
-    }
-  }
-
-  Future<void> _flushPhoneAudio() async {
-    if (_phoneAudioSending) return;
-    _phoneAudioSending = true;
-    try {
-      while (_phoneAudioQueue.isNotEmpty && isOnline && _appServiceEnabled) {
-        final chunk = _phoneAudioQueue.removeAt(0);
-        final sock = await _ensurePhoneAudioSocket();
-        if (sock == null) break;
-        sock.add(chunk);
-      }
-    } catch (_) {
-      await _closePhoneAudioSocket();
-    } finally {
-      _phoneAudioSending = false;
-    }
-  }
-
-  Future<void> _closePhoneAudioSocket() async {
-    final sub = _phoneAudioSub;
-    _phoneAudioSub = null;
-    final s = _phoneAudioSocket;
-    _phoneAudioSocket = null;
-    _phoneAudioQueue.clear();
     if (sub != null) {
       try {
         await sub.cancel();

@@ -293,12 +293,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   bool _draggingRingSlider = false;
   bool _mediaBusy = false;
   Timer? _volumeDebounce;
-  bool _appAudioCaptureSupported = false;
   bool _mmsSupported = false;
   bool _companionPanelEnabled = true;
+  bool _companionPanelOpen = false;
   Map<String, dynamic> _adaptiveProfile = const {};
-  bool _screenAudioMuted = false;
-  double _screenAudioVolume = 1.0;
   String _mmsImageB64 = '';
   String _mmsImageMime = 'image/jpeg';
   String _mmsImageName = '';
@@ -954,8 +952,6 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         }
         final caps = phoneState['capabilities'];
         if (caps is Map) {
-          _appAudioCaptureSupported =
-              caps['app_audio_capture_supported'] == true;
           _mmsSupported = caps['mms_supported'] == true;
         }
         if (status['adaptive_profile'] is Map) {
@@ -963,13 +959,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
             status['adaptive_profile'] as Map,
           );
         }
-        if (phoneState['screen_audio_muted'] is bool) {
-          _screenAudioMuted = phoneState['screen_audio_muted'] == true;
-        }
-        if (phoneState['screen_audio_volume'] is num) {
-          _screenAudioVolume =
-              (phoneState['screen_audio_volume'] as num).toDouble().clamp(0.0, 1.0);
-        }
+        _companionPanelOpen = status['companion_panel_open'] == true;
 
         final callMap = status['active_call'];
         if (callMap is Map) {
@@ -3048,15 +3038,91 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                   ],
                 ),
               ),
-              IconButton(
-                tooltip: 'Companion Side Panel (Ctrl+Alt+A)',
-                onPressed: () => _sendIpc({'action': 'toggle_companion_panel'}),
-                icon: Icon(
-                  Icons.dock_rounded,
-                  size: 18,
-                  color: cs.primary,
+              Tooltip(
+                message: !_companionPanelEnabled
+                    ? 'Companion Side Panel Disabled in Settings'
+                    : (_companionPanelOpen
+                        ? 'Companion Side Panel ON — Click to hide (Ctrl+Alt+A)'
+                        : 'Companion Side Panel OFF — Click to show (Ctrl+Alt+A)'),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: !_companionPanelEnabled
+                      ? null
+                      : () async {
+                          final resp = await _sendIpc(
+                            {'action': 'toggle_companion_panel'},
+                          );
+                          if (!mounted) return;
+                          if (resp is Map && resp['open'] is bool) {
+                            setState(
+                              () => _companionPanelOpen = resp['open'] == true,
+                            );
+                          }
+                        },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: !_companionPanelEnabled
+                          ? cs.surfaceContainerHighest.withValues(alpha: 0.4)
+                          : (_companionPanelOpen
+                              ? const Color(0xFF10B981).withValues(alpha: 0.16)
+                              : cs.surfaceContainerLow),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: !_companionPanelEnabled
+                            ? cs.outlineVariant.withValues(alpha: 0.35)
+                            : (_companionPanelOpen
+                                ? const Color(0xFF10B981).withValues(alpha: 0.55)
+                                : cs.outlineVariant.withValues(alpha: 0.45)),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: !_companionPanelEnabled
+                                ? cs.onSurfaceVariant.withValues(alpha: 0.45)
+                                : (_companionPanelOpen
+                                    ? const Color(0xFF10B981)
+                                    : cs.onSurfaceVariant.withValues(alpha: 0.5)),
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Icon(
+                          Icons.dock_rounded,
+                          size: 14,
+                          color: !_companionPanelEnabled
+                              ? cs.onSurfaceVariant.withValues(alpha: 0.5)
+                              : (_companionPanelOpen
+                                  ? const Color(0xFF10B981)
+                                  : cs.onSurfaceVariant),
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          !_companionPanelEnabled
+                              ? 'Panel'
+                              : (_companionPanelOpen ? 'Panel ON' : 'Panel OFF'),
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: !_companionPanelEnabled
+                                ? cs.onSurfaceVariant.withValues(alpha: 0.5)
+                                : (_companionPanelOpen
+                                    ? const Color(0xFF10B981)
+                                    : cs.onSurfaceVariant),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-                visualDensity: VisualDensity.compact,
               ),
             ],
           ),
@@ -3105,37 +3171,20 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                     cs: cs,
                   ),
                 ),
-                const SizedBox(width: 8),
-                InkWell(
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: () async {
-                    if (_phoneConnected) {
-                      await _sendPhoneControl('toggle_hotspot');
-                    } else {
-                      _showBanner('Triggering Phone Hotspot via Bluetooth...');
-                      final resp = await _sendIpc(
-                        {'action': 'offline_bt_hotspot'},
-                        timeout: const Duration(seconds: 15),
-                      );
-                      if (!mounted) return;
-                      final msg = (resp is Map ? resp['message'] : null)
-                              ?.toString() ??
-                          'Bluetooth hotspot request finished';
-                      _showBanner(msg);
-                    }
-                  },
-                  child: _buildTelemetryIcon(
-                    icon: Icons.wifi_tethering_rounded,
-                    active: _hotspotEnabled,
-                    activeColor: const Color(0xFFF59E0B),
-                    tooltip: _phoneConnected
-                        ? (_hotspotEnabled
-                            ? 'Hotspot ON (Click to toggle)'
-                            : 'Hotspot OFF (Click to toggle)')
-                        : 'Offline Instant Hotspot (via Bluetooth)',
-                    cs: cs,
+                if (_phoneConnected && _hotspotEnabled) ...[
+                  const SizedBox(width: 8),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _sendPhoneControl('toggle_hotspot'),
+                    child: _buildTelemetryIcon(
+                      icon: Icons.wifi_tethering_rounded,
+                      active: true,
+                      activeColor: const Color(0xFFF59E0B),
+                      tooltip: 'Hotspot ON (Click to turn OFF)',
+                      cs: cs,
+                    ),
                   ),
-                ),
+                ],
                 const SizedBox(width: 12),
                 _buildSignalBars(cs),
                 if (_networkLabel.isNotEmpty) ...[
@@ -5534,84 +5583,36 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               ],
             ),
             const Spacer(),
-            if (_appAudioCaptureSupported) ...[
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: cs.outlineVariant.withValues(alpha: 0.45),
+            Tooltip(
+              message: _audioOnLaptop
+                  ? 'Audio Route: This PC (Click to switch to Phone)'
+                  : 'Audio Route: Phone (Click to route media audio to This PC)',
+              child: FilledButton.tonalIcon(
+                onPressed: _toggleAudioRoute,
+                icon: Icon(
+                  _audioOnLaptop
+                      ? Icons.volume_up_rounded
+                      : Icons.phone_android_rounded,
+                  size: 16,
+                  color: _audioOnLaptop ? const Color(0xFF10B981) : cs.primary,
+                ),
+                label: Text(
+                  _audioOnLaptop ? 'Audio: PC' : 'Audio: Phone',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                      tooltip: _screenAudioMuted
-                          ? 'Unmute Phone App Audio'
-                          : 'Mute Phone App Audio',
-                      onPressed: () async {
-                        final next = !_screenAudioMuted;
-                        setState(() => _screenAudioMuted = next);
-                        await _sendIpc({
-                          'action': 'set_screen_audio_mute',
-                          'muted': next,
-                        });
-                      },
-                      icon: Icon(
-                        _screenAudioMuted
-                            ? Icons.volume_off_rounded
-                            : Icons.volume_up_rounded,
-                        size: 18,
-                        color: _screenAudioMuted
-                            ? const Color(0xFFEF4444)
-                            : cs.primary,
-                      ),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    SizedBox(
-                      width: 96,
-                      child: SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          trackHeight: 3,
-                          thumbShape: const RoundSliderThumbShape(
-                            enabledThumbRadius: 6,
-                          ),
-                        ),
-                        child: Slider(
-                          value: _screenAudioMuted ? 0.0 : _screenAudioVolume,
-                          min: 0.0,
-                          max: 1.0,
-                          onChanged: (v) {
-                            setState(() {
-                              _screenAudioVolume = v;
-                              if (v > 0 && _screenAudioMuted) {
-                                _screenAudioMuted = false;
-                              }
-                            });
-                          },
-                          onChangeEnd: (v) async {
-                            await _sendIpc({
-                              'action': 'set_screen_audio_volume',
-                              'volume': v,
-                            });
-                            if (v > 0 && _screenAudioMuted) {
-                              await _sendIpc({
-                                'action': 'set_screen_audio_mute',
-                                'muted': false,
-                              });
-                            }
-                          },
-                        ),
-                      ),
-                    ),
-                  ],
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
                 ),
               ),
-              const SizedBox(width: 10),
-            ],
+            ),
+            const SizedBox(width: 10),
             if (_screenCastActive)
               FilledButton.icon(
                 style: FilledButton.styleFrom(
@@ -8084,6 +8085,26 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
             ),
           ),
           child: SwitchListTile(
+            secondary: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: (_companionPanelEnabled
+                        ? const Color(0xFF10B981)
+                        : cs.onSurfaceVariant)
+                    .withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                _companionPanelEnabled ? 'ON' : 'OFF',
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w800,
+                  color: _companionPanelEnabled
+                      ? const Color(0xFF10B981)
+                      : cs.onSurfaceVariant,
+                ),
+              ),
+            ),
             title: const Text(
               'Desktop Companion Mini Side Panel (Ctrl + Alt + A)',
               style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),

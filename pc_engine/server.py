@@ -38,7 +38,6 @@ from adaptive_ai import AdaptiveAiProfiler
 from call_audio import CallAudioBridge
 from companion_panel import CompanionPanelManager
 from multi_app import MultiAppManager
-from screen_audio import ScreenAudioPlayer
 from config import SettingsManager
 from controls import (
     click_mouse,
@@ -184,7 +183,6 @@ class AllConnectServer:
         self.notifications = NotificationPopupManager(ipc_port=self.ipc_port)
         self.bt_audio = BluetoothAudioBridge()
         self.call_audio = CallAudioBridge()
-        self.screen_audio = ScreenAudioPlayer()
         self.companion_panel = CompanionPanelManager(ipc_port=ipc_port)
         self.multi_app = MultiAppManager(ipc_port=ipc_port)
         self.adaptive_ai = AdaptiveAiProfiler()
@@ -1638,7 +1636,7 @@ class AllConnectServer:
                     resp = {"ok": False, "message": "Companion Side Panel is OFF in Settings"}
                 else:
                     self.companion_panel.toggle()
-                    resp = {"ok": True}
+                    resp = {"ok": True, "companion_panel_open": self.companion_panel.is_open()}
             elif action == "multi_app_status":
                 resp = {"ok": True, **(await asyncio.to_thread(self.multi_app.get_adb_status))}
             elif action == "multi_app_adb_pair":
@@ -1696,90 +1694,6 @@ class AllConnectServer:
                             "mode": "pop_out_fallback",
                             "message": f"Opened {app_name} in Pop-Out Window",
                         }
-            elif action == "set_screen_audio_mute":
-                muted = bool(req.get("muted", False))
-                self.screen_audio.set_muted(muted)
-                resp = {"ok": True, **self.screen_audio.get_state()}
-            elif action == "set_screen_audio_volume":
-                vol = float(req.get("volume", 1.0))
-                self.screen_audio.set_volume(vol)
-                resp = {"ok": True, **self.screen_audio.get_state()}
-            elif action == "offline_bt_hotspot":
-                bt_mac = str(self.phone_state.get("phone_bt_mac", "") or "").strip()
-                if not bt_mac:
-                    resp = {
-                        "ok": False,
-                        "message": "Phone Bluetooth MAC not found. Connect once first.",
-                    }
-                else:
-                    def _trigger_bt_hotspot(mac_addr: str) -> dict:
-                        clean_hex = mac_addr.replace(":", "").replace("-", "").strip()
-                        ps_script = (
-                            "$ErrorActionPreference='Stop';"
-                            "Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
-                            "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0];"
-                            "function Await($op, $t) { $m=$asTask.MakeGenericMethod($t); $task=$m.Invoke($null,@($op)); $task.Wait(6000)|Out-Null; return $task.Result };"
-                            "$btAddr = [uint64]::Parse('" + clean_hex + "', [System.Globalization.NumberStyles]::HexNumber);"
-                            "$dev = Await ([Windows.Devices.Bluetooth.BluetoothDevice]::FromBluetoothAddressAsync($btAddr)) ([Windows.Devices.Bluetooth.BluetoothDevice]);"
-                            "if (-not $dev) { throw 'Bluetooth device not found' };"
-                            "$uuid = [Guid]'e8f1c720-7c4d-4d62-b1a9-7a12f4c89001';"
-                            "$svcId = [Windows.Devices.Bluetooth.Rfcomm.RfcommServiceId]::FromUuid($uuid);"
-                            "$res = Await ($dev.GetRfcommServicesForIdAsync($svcId, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.Rfcomm.RfcommDeviceServicesResult]);"
-                            "if ($res.Services.Count -eq 0) { throw 'Phone All Connect Bluetooth service not reachable' };"
-                            "$svc = $res.Services[0];"
-                            "$sock = New-Object Windows.Networking.Sockets.StreamSocket;"
-                            "$actTask = [System.WindowsRuntimeSystemExtensions]::AsTask($sock.ConnectAsync($svc.ConnectionHostName, $svc.ConnectionServiceName));"
-                            "$actTask.Wait(6000)|Out-Null;"
-                            "$writer = New-Object Windows.Storage.Streams.DataWriter($sock.OutputStream);"
-                            "$writer.WriteString(\"ENABLE_HOTSPOT`n\");"
-                            "$storeTask = [System.WindowsRuntimeSystemExtensions]::AsTask($writer.StoreAsync());"
-                            "$storeTask.Wait(4000)|Out-Null;"
-                            "$reader = New-Object Windows.Storage.Streams.DataReader($sock.InputStream);"
-                            "$loadTask = [System.WindowsRuntimeSystemExtensions]::AsTask($reader.LoadAsync(512));"
-                            "$loadTask.Wait(5000)|Out-Null;"
-                            "$n = $reader.UnconsumedBufferLength;"
-                            "$txt = if ($n -gt 0) { $reader.ReadString($n) } else { '{}' };"
-                            "$sock.Dispose();"
-                            "Write-Output $txt.Trim()"
-                        )
-                        try:
-                            proc = subprocess.run(
-                                ["powershell", "-NoProfile", "-Command", ps_script],
-                                capture_output=True,
-                                text=True,
-                                timeout=12,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                            )
-                            out = (proc.stdout or "").strip()
-                            if proc.returncode != 0 or not out:
-                                err = (proc.stderr or "").strip()
-                                return {
-                                    "ok": False,
-                                    "message": err or "Could not reach phone via Bluetooth",
-                                }
-                            info = json.loads(out.splitlines()[-1])
-                            ssid = str(info.get("ssid", "") or "").strip()
-                            if ssid:
-                                subprocess.run(
-                                    ["netsh", "wlan", "connect", f"name={ssid}"],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=6,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                                )
-                                return {
-                                    "ok": True,
-                                    "ssid": ssid,
-                                    "message": f"Hotspot triggered via Bluetooth — connecting to {ssid}",
-                                }
-                            return {
-                                "ok": True,
-                                "message": "Hotspot triggered on phone via Bluetooth",
-                            }
-                        except Exception as exc:
-                            return {"ok": False, "message": f"Bluetooth hotspot failed: {exc}"}
-
-                    resp = await asyncio.to_thread(_trigger_bt_hotspot, bt_mac)
             elif action == "reply_notification":
                 notif_key = str(req.get("notif_key", "")).strip()
                 reply_text = str(req.get("reply_text", "")).strip()
@@ -1830,10 +1744,6 @@ class AllConnectServer:
                     or bool(self.phone_state.get("call_audio_on_pc", False))
                 )
                 state_copy["screen_cast_active"] = self.screen_cast_active
-                sa_state = self.screen_audio.get_state()
-                state_copy["screen_audio_active"] = bool(sa_state.get("active", False))
-                state_copy["screen_audio_muted"] = bool(sa_state.get("muted", False))
-                state_copy["screen_audio_volume"] = float(sa_state.get("volume", 1.0))
                 state_copy["universal_input_active"] = self.universal_input.is_active
                 state_copy["vcam_active"] = bool(self.phone_state.get("vcam_active", False))
                 call_copy = dict(self.active_call)
@@ -1887,6 +1797,7 @@ class AllConnectServer:
                     "phone_bt_name": str(self.phone_state.get("phone_bt_name", "") or ""),
                     "bt_onboarding_verified": bool(self._bt_onboarding_verified),
                     "adaptive_profile": self.adaptive_ai.get_profile(),
+                    "companion_panel_open": self.companion_panel.is_open(),
                 }
             elif action == "reconnect_global_tunnel":
                 if getattr(self.global_tunnel, "cloudflared_exe", None):
@@ -1909,26 +1820,51 @@ class AllConnectServer:
                 elif cmd == "answer_on_pc":
                     self.notifications.dismiss_incoming_call()
                     self.active_call["ignored"] = False
-                    self.active_call["audio_on_pc"] = True
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "answer_on_pc"}
                     )
                     phone_name = self._combined_phone_bt_label()
+                    await self.bt_audio.try_winrt_bt_reconnect(
+                        mac=str(self.phone_state.get("phone_bt_mac", "")),
+                        name=phone_name,
+                        force=True,
+                    )
                     ok_bridge, msg_bridge = await asyncio.to_thread(
                         self.call_audio.start, phone_name
                     )
-                    self.active_call["output_device"] = (
-                        self.call_audio.output_device or "Laptop Speakers"
-                    )
-                    self.active_call["input_device"] = (
-                        self.call_audio.input_device or "Laptop Mic"
-                    )
-                    self.phone_state["call_audio_on_pc"] = True
-                    resp = {
-                        "ok": sent or ok_bridge,
-                        "message": msg_bridge if ok_bridge else "Answering call on laptop...",
-                        "active_call": dict(self.active_call),
-                    }
+                    if not ok_bridge:
+                        await asyncio.sleep(0.6)
+                        ok_bridge, msg_bridge = await asyncio.to_thread(
+                            self.call_audio.start, phone_name
+                        )
+                    if ok_bridge:
+                        self.active_call["audio_on_pc"] = True
+                        self.active_call["output_device"] = (
+                            self.call_audio.output_device or "Laptop Speakers"
+                        )
+                        self.active_call["input_device"] = (
+                            self.call_audio.input_device or "Laptop Mic"
+                        )
+                        self.phone_state["call_audio_on_pc"] = True
+                        resp = {
+                            "ok": True,
+                            "message": msg_bridge,
+                            "active_call": dict(self.active_call),
+                        }
+                    else:
+                        await asyncio.to_thread(self.call_audio.stop)
+                        await self._forward_to_phone(
+                            {"action": "call_control", "cmd": "transfer_to_phone"}
+                        )
+                        self.active_call["audio_on_pc"] = False
+                        self.active_call["output_device"] = "Phone Earpiece"
+                        self.active_call["input_device"] = "Phone Mic"
+                        self.phone_state["call_audio_on_pc"] = False
+                        resp = {
+                            "ok": sent,
+                            "message": "Answered on phone (Reconnect PC Bluetooth for laptop call audio)",
+                            "active_call": dict(self.active_call),
+                        }
                 elif cmd in ("decline", "end_call"):
                     self.notifications.dismiss_incoming_call()
                     await asyncio.to_thread(self.call_audio.stop)
@@ -1956,26 +1892,48 @@ class AllConnectServer:
                         "active_call": dict(self.active_call),
                     }
                 elif cmd == "switch_to_pc":
+                    phone_name = self._combined_phone_bt_label()
+                    await self.bt_audio.try_winrt_bt_reconnect(
+                        mac=str(self.phone_state.get("phone_bt_mac", "")),
+                        name=phone_name,
+                        force=True,
+                    )
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "switch_to_pc"}
                     )
-                    phone_name = self._combined_phone_bt_label()
+                    await asyncio.sleep(0.35)
                     ok_bridge, msg_bridge = await asyncio.to_thread(
                         self.call_audio.start, phone_name
                     )
-                    self.active_call["audio_on_pc"] = True
-                    self.active_call["output_device"] = (
-                        self.call_audio.output_device or "Laptop Speakers"
-                    )
-                    self.active_call["input_device"] = (
-                        self.call_audio.input_device or "Laptop Mic"
-                    )
-                    self.phone_state["call_audio_on_pc"] = True
-                    resp = {
-                        "ok": sent or ok_bridge,
-                        "message": msg_bridge,
-                        "active_call": dict(self.active_call),
-                    }
+                    if ok_bridge:
+                        self.active_call["audio_on_pc"] = True
+                        self.active_call["output_device"] = (
+                            self.call_audio.output_device or "Laptop Speakers"
+                        )
+                        self.active_call["input_device"] = (
+                            self.call_audio.input_device or "Laptop Mic"
+                        )
+                        self.phone_state["call_audio_on_pc"] = True
+                        resp = {
+                            "ok": True,
+                            "message": msg_bridge,
+                            "active_call": dict(self.active_call),
+                        }
+                    else:
+                        # Dual-silence guard: immediately return audio to phone so call never goes silent!
+                        await asyncio.to_thread(self.call_audio.stop)
+                        await self._forward_to_phone(
+                            {"action": "call_control", "cmd": "transfer_to_phone"}
+                        )
+                        self.active_call["audio_on_pc"] = False
+                        self.active_call["output_device"] = "Phone Earpiece"
+                        self.active_call["input_device"] = "Phone Mic"
+                        self.phone_state["call_audio_on_pc"] = False
+                        resp = {
+                            "ok": False,
+                            "message": "Reconnect PC Bluetooth for laptop call audio (kept on phone)",
+                            "active_call": dict(self.active_call),
+                        }
                 elif cmd == "toggle_mute":
                     next_muted = not bool(self.active_call.get("muted", False))
                     self.active_call["muted"] = next_muted
@@ -4879,29 +4837,6 @@ class AllConnectServer:
                 except Exception:
                     pass
 
-    async def _handle_binary_phone_audio_ws(
-        self, websocket: websockets.ServerConnection, req_path: str
-    ) -> None:
-        ok, _ = await self._authenticate_ws_stream(websocket, req_path)
-        if not ok:
-            await websocket.close(code=4001, reason="Unauthorized stream")
-            return
-        if not self._is_feature_enabled("remote_phone_on_pc"):
-            await websocket.close(code=4003, reason="Feature disabled")
-            return
-
-        self.screen_audio.start(sample_rate=48000, channels=2)
-        self.phone_state["screen_audio_active"] = True
-        try:
-            async for msg in websocket:
-                if isinstance(msg, bytes) and msg:
-                    self.screen_audio.feed_pcm(msg)
-        except (websockets.exceptions.ConnectionClosed, asyncio.CancelledError):
-            pass
-        finally:
-            self.screen_audio.stop()
-            self.phone_state["screen_audio_active"] = False
-
     async def _connection_handler(self, websocket: websockets.ServerConnection) -> None:
         if getattr(websocket, "_gw_mode", None) == "http":
             return
@@ -4923,9 +4858,6 @@ class AllConnectServer:
             return
         if req_path.startswith("/stream/phone_screen"):
             await self._handle_binary_phone_screen_ws(websocket, req_path)
-            return
-        if req_path.startswith("/stream/phone_audio"):
-            await self._handle_binary_phone_audio_ws(websocket, req_path)
             return
 
         is_global = self._is_global_connection(websocket)

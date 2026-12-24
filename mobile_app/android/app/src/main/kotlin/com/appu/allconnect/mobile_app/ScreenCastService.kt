@@ -1,7 +1,5 @@
 package com.appu.allconnect.mobile_app
 
-import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,16 +7,11 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioPlaybackCaptureConfiguration
-import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -31,7 +24,6 @@ import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -81,9 +73,6 @@ class ScreenCastService : Service() {
         var onFrameBytes: ((ByteArray, Int, Int) -> Unit)? = null
 
         @Volatile
-        var onAudioBytes: ((ByteArray) -> Unit)? = null
-
-        @Volatile
         var onFrameCaptured: ((String, Int, Int) -> Unit)? = null
 
         @Volatile
@@ -96,9 +85,6 @@ class ScreenCastService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private var audioRecord: AudioRecord? = null
-    private var audioThread: Thread? = null
-    private val audioRunning = AtomicBoolean(false)
 
     private val processingFrame = AtomicBoolean(false)
     private var lastFrameMs: Long = 0L
@@ -222,7 +208,6 @@ class ScreenCastService : Service() {
             )
 
             isCasting = true
-            startAppAudioCapture(proj)
             notifyStatus(true, capWidth, capHeight, "Live screen mirroring started")
         } catch (e: Exception) {
             cleanupProjection()
@@ -305,91 +290,6 @@ class ScreenCastService : Service() {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startAppAudioCapture(proj: MediaProjection) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        val hasMicPerm = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMicPerm) return
-
-        try {
-            val config = AudioPlaybackCaptureConfiguration.Builder(proj)
-                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .build()
-
-            val sampleRate = 48000
-            val channelConfig = AudioFormat.CHANNEL_IN_STEREO
-            val encoding = AudioFormat.ENCODING_PCM_16BIT
-            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
-                .coerceAtLeast(3840)
-
-            val rec = AudioRecord.Builder()
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(encoding)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(channelConfig)
-                        .build()
-                )
-                .setBufferSizeInBytes(minBuf * 2)
-                .setAudioPlaybackCaptureConfig(config)
-                .build()
-
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec.release()
-                return
-            }
-
-            audioRecord = rec
-            audioRunning.set(true)
-            rec.startRecording()
-
-            val t = Thread({
-                val buf = ByteArray(3840) // 20ms at 48kHz stereo 16-bit
-                while (audioRunning.get() && isCasting) {
-                    val read = try {
-                        rec.read(buf, 0, buf.size)
-                    } catch (_: Exception) {
-                        -1
-                    }
-                    if (read > 0) {
-                        val copy = buf.copyOf(read)
-                        onAudioBytes?.invoke(copy)
-                    } else if (read < 0) {
-                        break
-                    }
-                }
-            }, "AllConnectScreenAudio")
-            t.isDaemon = true
-            audioThread = t
-            t.start()
-        } catch (_: Exception) {
-            stopAppAudioCapture()
-        }
-    }
-
-    private fun stopAppAudioCapture() {
-        audioRunning.set(false)
-        try {
-            audioRecord?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            audioRecord?.release()
-        } catch (_: Exception) {
-        }
-        audioRecord = null
-        try {
-            audioThread?.join(250)
-        } catch (_: Exception) {
-        }
-        audioThread = null
-    }
-
     private fun stopCasting(reason: String) {
         val wasActive = isCasting
         cleanupProjection()
@@ -400,7 +300,6 @@ class ScreenCastService : Service() {
 
     private fun cleanupProjection() {
         isCasting = false
-        stopAppAudioCapture()
         try {
             imageReader?.setOnImageAvailableListener(null, null)
             imageReader?.close()
