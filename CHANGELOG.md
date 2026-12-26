@@ -6,6 +6,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), fol
 
 > **Future Release Policy:** Every future feature addition or change MUST update both the English and Malayalam sections in `windows_app/lib/about_view.dart` and `mobile_app/lib/screens/about_screen.dart` before pushing.
 
+## [1.3.5] - 2026-12-26
+
+### Added & Upgraded
+- **Zero-Update Dynamic Additional Store:** Live remote `packs/catalog.json`, Dynamic Mount Slots (`ui_schema.json`), Windows runtime `plugin_loader.py`, Mobile Universal Action Engine, and clean `Self Boost` placement (Bottom Bar on Windows / Quick Controls on Mobile) with the untouched `v1.2.9` PC Volume Booster engine (`v4.1.0`) and upgraded Mobile Volume Booster.
+- **True 4K Ultra-HD Frameless Virtual Phone:** Per-monitor High-DPI 4K/2K/1080p/720p/Auto AI mirroring, Android-Studio-style frameless phone chassis with 7-second hover controls (timer cancels on control-strip hover) and official All Connect taskbar/window icon, plus stay-in-app translucent screen permission helper (`ScreenPermissionHelperActivity`).
+- **Adaptive Master AI + 10 On-Device ML Modules (PC & Phone):** Auto Game Mode (PC & Phone auto-suspend/resume), 15% Phone Battery Auto Master-OFF, Two-Way Battery Health Alerts (Phone `20% | 75/80/85/90/100%`, Laptop `20% | 70/80/90/100%`), 4G-only Data Saver (5G NR unrestricted), Smart Power 4K ↔ 1080p profile, Auto Screen-Share Privacy Shield (OBS/Game Bar/Zoom/Meet/Teams/Discord), Smart Link & File Action Assistant, Media Auto-Handoff on calls, 60s OTP Clipboard Auto-Clear, Weekly Storage Auto-Cleaner, and Settings `Performance` controller (`Quiet / Balanced / Performance / AI Auto`).
+- **Core Stability, Security & UI Overhaul:** All 265+ audit fixes (`unlock_service.py` LPE hardening, Zero-Lag PC engine, Recents swipe persistence via `AlarmManager`, exact Mute vs DND logic, Companion Panel Phone-Logo toggle + strict Game Mode block, consolidated `Background Sync & Permissions` with restored UPI Payment Unblock & Android 13–16 Restricted Settings guide, dedicated `Adaptive AI`, `Device Details`, and `Themes` dialogs, Animated Blue Wi-Fi, Live Dual-SIM Signal, Offline BT Instant Hotspot, `Ctrl+Alt+P` Touchpad+Mouse, and Mobile Light Liquid Glass theme).
+
 ## [1.2.9] - 2026-12-24
 
 ### Fixed & Upgraded

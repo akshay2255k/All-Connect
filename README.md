@@ -12,19 +12,25 @@ Biometric PC Boot/Lock Unlock · Smart Calls & Bluetooth Audio · Live Notificat
 [![Tech Stack](https://img.shields.io/badge/Stack-Flutter%20%C2%B7%20Python%20%C2%B7%20Kotlin%20%C2%B7%20C%2B%2B-6366F1?style=for-the-badge)](https://github.com/akshay2255k/All-Connect)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
 
-[**Download Portal (Live Site)**](https://akshay2255k.github.io/All-Connect/) · [**Windows 11 Installer (.exe)**](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_Setup_v1.0.0.exe) · [**Android App (.apk)**](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_v1.0.0.apk) · [**All Releases**](https://github.com/akshay2255k/All-Connect/releases/latest)
+[**Download Portal (Live Site)**](https://akshay2255k.github.io/All-Connect/) · [**Windows 11 Installer (.exe)**](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_Setup_v1.3.5.exe) · [**Android App (.apk)**](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_v1.3.5.apk) · [**All Releases**](https://github.com/akshay2255k/All-Connect/releases/latest)
 
 </div>
 
 ---
 
-## Direct Downloads (v1.0.0)
+## Direct Downloads (v1.3.5)
 
-| Platform | Package | Size | SHA-256 Checksum |
-| :--- | :--- | :---: | :--- |
-| **Windows 11 (x64)** | [AllConnect_Setup_v1.0.0.exe](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_Setup_v1.0.0.exe) | 69.6 MB | `7ece55e14e324b5367964e4be6a1e20b2805b54d1ac0a61dddce975281dff0ba` |
-| **Android (7.0+ / API 24+)** | [AllConnect_v1.0.0.apk](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_v1.0.0.apk) | 63.1 MB | `20543ccf28d03a189a1cc661486bdec857311143644663489d418cab9a4742d0` |
-| **Checksums** | [SHA256SUMS.txt](https://github.com/akshay2255k/All-Connect/releases/latest/download/SHA256SUMS.txt) | 187 B | — |
+> Always download the latest binaries from [GitHub Releases](https://github.com/akshay2255k/All-Connect/releases/latest) and verify hashes with [SHA256SUMS.txt](https://github.com/akshay2255k/All-Connect/releases/latest/download/SHA256SUMS.txt).
+
+- **Windows 11 (x64):** [AllConnect_Setup_v1.3.5.exe](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_Setup_v1.3.5.exe)
+- **Android (7.0+ / API 24+):** [AllConnect_v1.3.5.apk](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_v1.3.5.apk)
+- **Checksums:** [SHA256SUMS.txt](https://github.com/akshay2255k/All-Connect/releases/latest/download/SHA256SUMS.txt)
+
+### Highlights in v1.3.5
+- Zero-update Dynamic Additional Store (`packs/catalog.json` + Dynamic Mount Slots + `plugin_loader.py`).
+- True 4K Ultra-HD Frameless Virtual Phone with 7s hover controls, All Connect icon, and stay-in-app permission helper.
+- Adaptive Master AI + 10 On-Device ML Modules, Phone Auto Game Mode, 15% Auto Master-OFF, 4G-only Data Saver (5G unrestricted), and 5 Smart Laptop AI Modules.
+- Consolidated `Background Sync & Permissions` with UPI Payment Unblock & Restricted Settings guide, Recents persistence, and exact Mute vs DND logic.
 
 > Zero Python or SDK setup required on end-user PCs — the standalone Windows installer bundles the frozen engine (`AllConnectEngine.exe`), `cloudflared.exe`, Windows Credential Provider DLLs, and virtual webcam components automatically.
 

@@ -3,7 +3,13 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-typedef PackIpcSender = Future<dynamic> Function(Map<String, dynamic> payload);
+import 'dynamic_packs/dynamic_pack_models.dart';
+import 'dynamic_packs/dynamic_pack_store.dart';
+
+typedef PackIpcSender = Future<dynamic> Function(
+  Map<String, dynamic> payload, {
+  Duration timeout,
+});
 
 class AdditionalFeaturePack {
   final String id;
@@ -17,6 +23,7 @@ class AdditionalFeaturePack {
   final int sizeBytes;
   final int installedSizeBytes;
   final bool downloaded;
+  final bool updateAvailable;
   final bool active;
 
   const AdditionalFeaturePack({
@@ -31,6 +38,7 @@ class AdditionalFeaturePack {
     required this.sizeBytes,
     required this.installedSizeBytes,
     required this.downloaded,
+    this.updateAvailable = false,
     required this.active,
   });
 
@@ -47,18 +55,12 @@ class AdditionalFeaturePack {
       sizeBytes: (map['size_bytes'] as num?)?.toInt() ?? 0,
       installedSizeBytes: (map['installed_size_bytes'] as num?)?.toInt() ?? 0,
       downloaded: map['downloaded'] == true,
+      updateAvailable: map['update_available'] == true,
       active: map['active'] == true,
     );
   }
 
-  IconData get iconData {
-    switch (iconName) {
-      case 'volume_up':
-        return Icons.volume_up_rounded;
-      default:
-        return Icons.extension_rounded;
-    }
-  }
+  IconData get iconData => resolveDynamicIcon(iconName);
 }
 
 class AdditionalFeaturesView extends StatefulWidget {
@@ -95,9 +97,15 @@ class _AdditionalFeaturesViewState extends State<AdditionalFeaturesView> {
         _error = null;
       });
     }
-    final resp = await widget.sendIpc({'action': 'get_additional_packs'});
+    final resp = await widget.sendIpc({
+      'action': 'get_additional_packs',
+      if (!silent) 'refresh': true,
+    });
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true && resp['packs'] is List) {
+      if (resp['mounts'] is List) {
+        DynamicPackStore.instance.applyRawMounts(resp['mounts']);
+      }
       final parsed = (resp['packs'] as List)
           .whereType<Map>()
           .map(AdditionalFeaturePack.fromMap)
@@ -117,6 +125,9 @@ class _AdditionalFeaturesViewState extends State<AdditionalFeaturesView> {
   }
 
   void _applyPacksFromResp(dynamic resp) {
+    if (resp is Map && resp['mounts'] is List) {
+      DynamicPackStore.instance.applyRawMounts(resp['mounts']);
+    }
     if (resp is Map && resp['packs'] is List) {
       final parsed = (resp['packs'] as List)
           .whereType<Map>()
@@ -423,7 +434,9 @@ class _PackBlockCard extends StatelessWidget {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    pack.downloaded ? 'Active' : 'Available',
+                    pack.updateAvailable
+                        ? 'Update Available (v${pack.version})'
+                        : (pack.downloaded ? 'Active' : 'Available'),
                     style: TextStyle(
                       fontSize: 10.5,
                       fontWeight: FontWeight.w800,
@@ -477,10 +490,13 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
       _busy = true;
       _statusBanner = null;
     });
-    final resp = await widget.sendIpc({
-      'action': 'install_additional_pack',
-      'pack_id': _pack.id,
-    });
+    final resp = await widget.sendIpc(
+      {
+        'action': 'install_additional_pack',
+        'pack_id': _pack.id,
+      },
+      timeout: const Duration(seconds: 45),
+    );
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
       final list = (resp['packs'] as List?) ?? const [];
@@ -511,10 +527,13 @@ class _FeatureDetailDialogState extends State<_FeatureDetailDialog> {
       _busy = true;
       _statusBanner = null;
     });
-    final resp = await widget.sendIpc({
-      'action': 'uninstall_additional_pack',
-      'pack_id': _pack.id,
-    });
+    final resp = await widget.sendIpc(
+      {
+        'action': 'uninstall_additional_pack',
+        'pack_id': _pack.id,
+      },
+      timeout: const Duration(seconds: 45),
+    );
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
       final list = (resp['packs'] as List?) ?? const [];

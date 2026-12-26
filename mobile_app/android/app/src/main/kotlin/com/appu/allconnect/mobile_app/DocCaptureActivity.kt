@@ -65,13 +65,24 @@ class DocCaptureActivity : Activity() {
             }
         }
 
-        if (savedInstanceState == null) {
+        if (savedInstanceState != null) {
+            val savedPath = savedInstanceState.getString("output_file")
+            if (!savedPath.isNullOrEmpty()) outputFile = File(savedPath)
+            @Suppress("DEPRECATION")
+            outputUri = savedInstanceState.getParcelable("output_uri")
+        } else {
             if (captureMode == "ocr_gallery") {
                 launchGallery()
             } else {
                 ensureCamPermAndLaunch()
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outputFile?.let { outState.putString("output_file", it.absolutePath) }
+        outputUri?.let { outState.putParcelable("output_uri", it) }
     }
 
     private fun ensureCamPermAndLaunch() {

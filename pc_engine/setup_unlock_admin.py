@@ -343,6 +343,10 @@ def main() -> int:
         if isinstance(st.get("hmac_devices"), dict) and st["hmac_devices"]:
             sync_hmac_devices(st["hmac_devices"])
         _apply_sync_meta_file(args.sync_meta)
+        try:
+            p.unlink(missing_ok=True)
+        except Exception:
+            pass
         print(f"[OK] Enrolled phone '{st.get('device_name')}' ({st['device_id']}) for unlock.")
         return 0
 

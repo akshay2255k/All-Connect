@@ -81,7 +81,18 @@ object PhoneCompanionController {
     fun getTelemetry(context: Context): Map<String, Any> {
         val phoneName = getDeviceName(context)
         val (batteryPercent, isCharging) = getBatteryInfo(context)
-        val wifiConnected = isWifiConnected(context)
+        val batteryTempC = try {
+            val battIntent = context.applicationContext.registerReceiver(
+                null,
+                android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+            )
+            val rawTemp = battIntent?.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+            if (rawTemp > 0) rawTemp / 10.0 else 0.0
+        } catch (_: Exception) {
+            0.0
+        }
+        val wifiEnabled = isWifiEnabled(context)
+        val wifiConnected = isWifiConnected(context) || wifiEnabled
         val bluetoothConnected = isBluetoothReady(context)
         val hfpCallAudioReady = isBluetoothHfpConnected(context)
         val btPcInRange = isPairedPcBluetoothNearby(context)
@@ -95,8 +106,10 @@ object PhoneCompanionController {
         return mapOf(
             "phone_name" to phoneName,
             "battery_percent" to batteryPercent,
+            "battery_temp_c" to batteryTempC,
             "is_charging" to isCharging,
             "wifi_connected" to wifiConnected,
+            "wifi_enabled" to wifiEnabled,
             "bluetooth_connected" to bluetoothConnected,
             "hotspot_enabled" to hotspotEnabled,
             "bt_call_audio_ready" to hfpCallAudioReady,
@@ -108,7 +121,8 @@ object PhoneCompanionController {
             "network_type" to networkType,
             "dnd_enabled" to dndEnabled,
             "is_muted" to isMuted,
-            "is_ringing" to isRingingNow
+            "is_ringing" to isRingingNow,
+            "phone_ai" to PhoneAdaptiveAiEngine.getStateMap(context)
         )
     }
 
@@ -533,6 +547,15 @@ object PhoneCompanionController {
         }
     }
 
+    fun isWifiEnabled(context: Context): Boolean {
+        return try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.isWifiEnabled == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun isWifiConnected(context: Context): Boolean {
         return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -617,11 +640,11 @@ object PhoneCompanionController {
                     Manifest.permission.BLUETOOTH_CONNECT
                 ) != PackageManager.PERMISSION_GRANTED
             ) {
-                return true
+                return false
             }
             val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            val adapter = bm?.adapter ?: return true
-            if (!adapter.isEnabled) return true
+            val adapter = bm?.adapter ?: return false
+            if (!adapter.isEnabled) return false
             val (savedMac, savedName) = getSavedPcBluetoothInfo(context)
             val targetMac = savedMac.trim().uppercase()
             val targetName = savedName.trim().lowercase()
@@ -656,7 +679,16 @@ object PhoneCompanionController {
     @SuppressLint("MissingPermission")
     private fun getCellularInfo(context: Context): Pair<Int, String> {
         return try {
-            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+            var tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    val dataSubId = android.telephony.SubscriptionManager.getDefaultDataSubscriptionId()
+                    if (dataSubId != android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                        tm = tm.createForSubscriptionId(dataSubId)
+                    }
+                } catch (_: Exception) {
+                }
+            }
             var bars = 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val level = tm.signalStrength?.level ?: 0
@@ -718,11 +750,19 @@ object PhoneCompanionController {
     private fun isPhoneMuted(context: Context): Boolean {
         return try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            am.ringerMode != AudioManager.RINGER_MODE_NORMAL
+            val ringZero = am.getStreamVolume(AudioManager.STREAM_RING) == 0
+            val musicZero = am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+            (ringZero && musicZero) || am.ringerMode != AudioManager.RINGER_MODE_NORMAL
         } catch (_: Exception) {
             false
         }
     }
+
+    @Volatile
+    private var savedNotifVolume: Int = -1
+
+    @Volatile
+    private var mutedByDnd: Boolean = false
 
     @SuppressLint("MissingPermission")
     fun getWallpaperBase64(context: Context): String? {
@@ -1020,20 +1060,39 @@ object PhoneCompanionController {
                 }
                 return mapOf("ok" to false, "message" to "Enable Do Not Disturb access for All Connect in Phone Settings")
             }
-            nm.setInterruptionFilter(
-                if (enabled) {
-                    NotificationManager.INTERRUPTION_FILTER_PRIORITY
-                } else {
-                    NotificationManager.INTERRUPTION_FILTER_ALL
+            if (enabled) {
+                val alreadyMuted = isPhoneMuted(context)
+                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+                // Mandatory contract: DND ON automatically enables Mute ON as well.
+                setMute(context, true)
+                mutedByDnd = !alreadyMuted
+                mapOf(
+                    "ok" to true,
+                    "dnd_enabled" to true,
+                    "is_muted" to true,
+                    "message" to "DND ON (Mute enabled)"
+                )
+            } else {
+                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+                if (mutedByDnd) {
+                    mutedByDnd = false
+                    setMute(context, false)
                 }
-            )
-            mapOf("ok" to true, "message" to if (enabled) "DND ON" else "DND OFF")
+                mapOf(
+                    "ok" to true,
+                    "dnd_enabled" to false,
+                    "is_muted" to isPhoneMuted(context),
+                    "message" to "DND OFF"
+                )
+            }
         } catch (e: Exception) {
             mapOf("ok" to false, "message" to "DND error: ${e.message}")
         }
     }
 
     private fun setMute(context: Context, muted: Boolean): Map<String, Any> {
+        // STRICT CONTRACT: Mute MUST ONLY mute audio/ringer streams and MUST NEVER enable DND
+        // (avoid RINGER_MODE_SILENT because Android promotes it into Do Not Disturb!).
         return try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (muted) {
@@ -1041,6 +1100,8 @@ object PhoneCompanionController {
                 if (currentMusic > 0) savedMusicVolume = currentMusic
                 val currentRing = am.getStreamVolume(AudioManager.STREAM_RING)
                 if (currentRing > 0) savedRingVolume = currentRing
+                val currentNotif = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+                if (currentNotif > 0) savedNotifVolume = currentNotif
 
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
                 try {
@@ -1048,17 +1109,24 @@ object PhoneCompanionController {
                 } catch (_: SecurityException) {
                 }
                 try {
-                    am.ringerMode = AudioManager.RINGER_MODE_SILENT
+                    am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
                 } catch (_: SecurityException) {
-                    try {
-                        am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
-                    } catch (_: SecurityException) {
-                    }
                 }
-                mapOf("ok" to true, "message" to "Phone muted")
-            } else {
                 try {
-                    am.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                    if (am.ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+                        am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                    }
+                } catch (_: SecurityException) {
+                }
+                mapOf("ok" to true, "is_muted" to true, "dnd_enabled" to isDndEnabled(context), "message" to "Phone muted")
+            } else {
+                mutedByDnd = false
+                try {
+                    if (am.ringerMode == AudioManager.RINGER_MODE_VIBRATE ||
+                        (!isDndEnabled(context) && am.ringerMode == AudioManager.RINGER_MODE_SILENT)
+                    ) {
+                        am.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                    }
                 } catch (_: SecurityException) {
                 }
                 val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
@@ -1071,7 +1139,13 @@ object PhoneCompanionController {
                     am.setStreamVolume(AudioManager.STREAM_RING, restoreRing.coerceAtMost(maxRing), 0)
                 } catch (_: SecurityException) {
                 }
-                mapOf("ok" to true, "message" to "Phone unmuted")
+                val maxNotif = am.getStreamMaxVolume(AudioManager.STREAM_NOTIFICATION)
+                val restoreNotif = if (savedNotifVolume > 0) savedNotifVolume else (maxNotif / 2).coerceAtLeast(1)
+                try {
+                    am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, restoreNotif.coerceAtMost(maxNotif), 0)
+                } catch (_: SecurityException) {
+                }
+                mapOf("ok" to true, "is_muted" to false, "dnd_enabled" to isDndEnabled(context), "message" to "Phone unmuted")
             }
         } catch (e: Exception) {
             mapOf("ok" to false, "message" to "Mute error: ${e.message}")
@@ -1220,6 +1294,7 @@ object PhoneCompanionController {
     private fun placeCall(context: Context, number: String): Map<String, Any> {
         val clean = number.trim()
         if (clean.isEmpty()) {
+            PhoneCallMonitor.clearLaptopDialRequested()
             return mapOf("ok" to false, "message" to "Empty phone number")
         }
         return try {

@@ -1,27 +1,41 @@
 """
-All Connect Adaptive AI Auto-Configurator (100% offline, <1% CPU).
-Automatically probes Windows PC hardware, OS build, OEM audio stacks,
-Bluetooth/Wi-Fi/VLC/ADB availability, and combines them with the paired
-Android device's capabilities to auto-tune streaming & hide/fallback
-unsupported features cleanly.
+All Connect Background Adaptive Master AI Engine (100% offline, <1% CPU).
+Unites hardware probing, autonomous focus/game/cinema/meeting/coding/night modes,
+deep-idle RAM/CPU trimming, exact two-way battery health alerts (zero spam),
+Performance controller (AI Auto + Quiet/Balanced/Performance), Smart Digest,
+Zero-Trust Public Wi-Fi shield, rolling 100-event AI Decision Timeline, and
+10 pure-Python on-device ML modules (adaptive_ml.py).
 """
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
+import gc
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
 from typing import Any
 
+from adaptive_ml import AdaptiveMlEngine
 from app_paths import get_data_dir
 
 ADAPTIVE_PROFILE_FILE = get_data_dir() / "adaptive_profile.json"
+
+PHONE_CHARGE_THRESHOLDS: tuple[int, ...] = (75, 80, 85, 90, 100)
+PHONE_DISCHARGE_THRESHOLDS: tuple[int, ...] = (20,)
+LAPTOP_CHARGE_THRESHOLDS: tuple[int, ...] = (70, 80, 90, 100)
+LAPTOP_DISCHARGE_THRESHOLDS: tuple[int, ...] = (20,)
+BATTERY_HYSTERESIS_PCT = 3
+
+VALID_PERF_MODES: tuple[str, ...] = ("quiet", "balanced", "performance")
 
 _OEM_AUDIO_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Acer TrueHarmony", ("trueharmony", "acerartaimmx")),
@@ -34,6 +48,211 @@ _OEM_AUDIO_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("ASUS Sonic Studio", ("sonic studio", "sonicstudio")),
     ("Harman Kardon", ("harman", "kardon")),
 )
+
+_GAME_PROCESS_HINTS: tuple[str, ...] = (
+    "valorant",
+    "cs2",
+    "csgo",
+    "dota2",
+    "gta5",
+    "gtav",
+    "fortnite",
+    "cyberpunk",
+    "eldenring",
+    "rdr2",
+    "minecraft",
+    "javaw",
+    "roblox",
+    "apex",
+    "overwatch",
+    "rocketleague",
+    "fc24",
+    "fc25",
+    "asphalt",
+    "pubg",
+    "bgmi",
+    "genshin",
+    "wuthering",
+    "forzahorizon",
+    "cod",
+    "warzone",
+    "witcher3",
+    "starfield",
+    "hogwarts",
+    "steamwebhelper",
+)
+_CINEMA_PROCESS_HINTS: tuple[str, ...] = ("vlc", "mpc-hc", "mpc-be", "mpv", "potplayer", "netflix")
+_MEETING_PROCESS_HINTS: tuple[str, ...] = ("zoom", "teams", "ms-teams", "discord", "webex", "slack")
+_CODING_PROCESS_HINTS: tuple[str, ...] = (
+    "code",
+    "cursor",
+    "studio64",
+    "pycharm",
+    "idea64",
+    "rider64",
+    "clion",
+    "webstorm",
+    "devenv",
+    "notepad++",
+    "acrord32",
+    "acrobat",
+    "sumatrapdf",
+    "foxit",
+)
+_MEETING_TITLE_HINTS: tuple[str, ...] = ("google meet", "zoom meeting", "microsoft teams", "discord", "huddle")
+_CINEMA_TITLE_HINTS: tuple[str, ...] = ("youtube", "netflix", "prime video", "hotstar", "jiohotstar", "vlc media player")
+_GAME_TITLE_HINTS: tuple[str, ...] = ("steam", "epic games", "riot client", "asphalt", "valorant", "counter-strike", "minecraft")
+_SCREEN_SHARE_PROCESS_HINTS: tuple[str, ...] = (
+    "obs64",
+    "obs32",
+    "obs",
+    "gamebar",
+    "bcastdvr",
+    "zoom",
+    "teams",
+    "ms-teams",
+    "discord",
+)
+_SCREEN_SHARE_TITLE_HINTS: tuple[str, ...] = (
+    "is sharing your screen",
+    "sharing your screen",
+    "you are screen sharing",
+    "present now",
+    "google meet",
+    "obs studio",
+    "screen recording",
+)
+_SMART_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_DOCUMENT_EXTS: tuple[str, ...] = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv")
+
+
+def get_recommended_mirror_profile_for_power(on_ac: bool) -> dict[str, Any]:
+    """Smart Power & Display Profile: full 4K on AC, crisp 1080p @ 30fps Eco on Battery."""
+    if on_ac:
+        return {
+            "mode": "ac_ultra",
+            "tier": "4k",
+            "label": "4K Ultra (2160p)",
+            "max_dim": 2160,
+            "fps": 40,
+            "animations": "full",
+        }
+    return {
+        "mode": "battery_eco",
+        "tier": "1080p",
+        "label": "1080p @ 30fps Eco",
+        "max_dim": 1080,
+        "fps": 30,
+        "animations": "lightweight",
+    }
+
+
+def detect_screen_share_active(
+    *,
+    process_names: list[str] | None = None,
+    window_titles: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Detects active screen recording or screen sharing apps (OBS/GameBar/Zoom/Meet/Teams/Discord)."""
+    procs: list[str] = []
+    titles: list[str] = []
+    if process_names is not None or window_titles is not None:
+        procs = [str(p or "").lower() for p in (process_names or [])]
+        titles = [str(t or "").lower() for t in (window_titles or [])]
+    else:
+        try:
+            import psutil
+
+            for p in psutil.process_iter(["name"]):
+                nm = (p.info.get("name") or "").lower()
+                if nm:
+                    procs.append(nm)
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            try:
+                user32 = ctypes.windll.user32
+                WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+                def _cb(hwnd: int, _lp: int) -> bool:
+                    if user32.IsWindowVisible(hwnd):
+                        ln = user32.GetWindowTextLengthW(hwnd)
+                        if ln > 0:
+                            buf = ctypes.create_unicode_buffer(ln + 1)
+                            user32.GetWindowTextW(hwnd, buf, ln + 1)
+                            val = (buf.value or "").strip().lower()
+                            if val:
+                                titles.append(val)
+                    return True
+
+                user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            except Exception:
+                pass
+
+    for t in titles:
+        for h in _SCREEN_SHARE_TITLE_HINTS:
+            if h in t:
+                return True, h.title()
+    for p in procs:
+        for h in _SCREEN_SHARE_PROCESS_HINTS:
+            if h in p:
+                return True, p.replace(".exe", "").upper()
+    return False, ""
+
+
+def analyze_smart_link_or_file(text: str = "", file_path: str = "") -> dict[str, Any] | None:
+    """Produces a sleek 1-click suggestion for YouTube links, web URLs, or documents."""
+    raw_file = (file_path or "").strip()
+    if raw_file:
+        ext = Path(raw_file).suffix.lower()
+        if ext in _DOCUMENT_EXTS:
+            return {
+                "kind": "document",
+                "label": f"Open {Path(raw_file).name}",
+                "target": raw_file,
+                "ts": int(time.time()),
+            }
+    raw_text = (text or "").strip()
+    if raw_text:
+        m = _SMART_URL_RE.search(raw_text)
+        if m:
+            url = m.group(0).rstrip(".,);]")
+            low = url.lower()
+            is_yt = any(tok in low for tok in ("youtube.com/watch", "youtu.be/", "youtube.com/shorts", "music.youtube.com"))
+            return {
+                "kind": "youtube" if is_yt else "url",
+                "label": "Open YouTube on Laptop" if is_yt else "Open Link on Laptop",
+                "target": url,
+                "ts": int(time.time()),
+            }
+    return None
+
+
+def is_laptop_media_playing() -> bool:
+    """Uses Windows GSMTC to confirm active media playback before AI sends play/pause."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import asyncio
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as SessionMgr,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlayStatus,
+        )
+
+        async def _probe() -> bool:
+            mgr = await SessionMgr.request_async()
+            sess = mgr.get_current_session()
+            if sess is None:
+                return False
+            pb = sess.get_playback_info()
+            return pb is not None and pb.playback_status == PlayStatus.PLAYING
+
+        loop = asyncio.new_event_loop()
+        try:
+            return bool(loop.run_until_complete(asyncio.wait_for(_probe(), timeout=1.5)))
+        finally:
+            loop.close()
+    except Exception:
+        return False
 
 
 class _MEMORYSTATUSEX(ctypes.Structure):
@@ -208,6 +427,184 @@ def find_adb_exe() -> str:
     return ""
 
 
+def _probe_pc_gpu() -> dict[str, Any]:
+    gpus: list[str] = []
+    if sys.platform == "win32":
+        import winreg
+
+        base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+                for i in range(16):
+                    try:
+                        sub_name = winreg.EnumKey(root, i)
+                        if not sub_name.isdigit():
+                            continue
+                        with winreg.OpenKey(root, sub_name) as sub:
+                            desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
+                            s = str(desc or "").strip()
+                            if s and "microsoft basic" not in s.lower():
+                                gpus.append(s)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    ded_markers = ("nvidia", "geforce", "rtx", "gtx", "quadro", "radeon rx", "radeon pro", "arc ")
+    has_dedicated = any(any(m in g.lower() for m in ded_markers) for g in gpus)
+    high_markers = ("rtx", "rx 6", "rx 7", "rx 8", "arc a7", "arc b5")
+    if has_dedicated and any(any(m in g.lower() for m in high_markers) for g in gpus):
+        gpu_tier = "dedicated_high"
+    elif has_dedicated:
+        gpu_tier = "dedicated_mid"
+    else:
+        gpu_tier = "integrated"
+    primary_gpu = gpus[0] if gpus else "Integrated Graphics"
+    for g in gpus:
+        if any(m in g.lower() for m in ded_markers):
+            primary_gpu = g
+            break
+    return {
+        "gpu_name": primary_gpu,
+        "gpus": gpus,
+        "has_dedicated_gpu": has_dedicated,
+        "gpu_tier": gpu_tier,
+    }
+
+
+def _get_display_refresh_hz() -> int:
+    if sys.platform != "win32":
+        return 60
+    try:
+        class _DEVMODEW(ctypes.Structure):
+            _fields_ = [
+                ("dmDeviceName", ctypes.c_wchar * 32),
+                ("dmSpecVersion", ctypes.c_uint16),
+                ("dmDriverVersion", ctypes.c_uint16),
+                ("dmSize", ctypes.c_uint16),
+                ("dmDriverExtra", ctypes.c_uint16),
+                ("dmFields", ctypes.c_uint32),
+                ("dmPositionX", ctypes.c_int32),
+                ("dmPositionY", ctypes.c_int32),
+                ("dmDisplayOrientation", ctypes.c_uint32),
+                ("dmDisplayFixedOutput", ctypes.c_uint32),
+                ("dmColor", ctypes.c_int16),
+                ("dmDuplex", ctypes.c_int16),
+                ("dmYResolution", ctypes.c_int16),
+                ("dmTTOption", ctypes.c_int16),
+                ("dmCollate", ctypes.c_int16),
+                ("dmFormName", ctypes.c_wchar * 32),
+                ("dmLogPixels", ctypes.c_uint16),
+                ("dmBitsPerPel", ctypes.c_uint32),
+                ("dmPelsWidth", ctypes.c_uint32),
+                ("dmPelsHeight", ctypes.c_uint32),
+                ("dmDisplayFlags", ctypes.c_uint32),
+                ("dmDisplayFrequency", ctypes.c_uint32),
+                ("dmICMMethod", ctypes.c_uint32),
+                ("dmICMIntent", ctypes.c_uint32),
+                ("dmMediaType", ctypes.c_uint32),
+                ("dmDitherType", ctypes.c_uint32),
+                ("dmReserved1", ctypes.c_uint32),
+                ("dmReserved2", ctypes.c_uint32),
+                ("dmPanningWidth", ctypes.c_uint32),
+                ("dmPanningHeight", ctypes.c_uint32),
+            ]
+
+        dm = _DEVMODEW()
+        dm.dmSize = ctypes.sizeof(_DEVMODEW)
+        if ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(dm)):
+            hz = int(dm.dmDisplayFrequency or 60)
+            return hz if 30 <= hz <= 480 else 60
+    except Exception:
+        pass
+    return 60
+
+
+def _get_foreground_context() -> dict[str, Any]:
+    """Reads active foreground process name, title, and fullscreen status safely."""
+    info: dict[str, Any] = {
+        "process": "",
+        "title": "",
+        "fullscreen": False,
+    }
+    if sys.platform != "win32":
+        return info
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return info
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        info["title"] = (buf.value or "").strip()
+
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            try:
+                import psutil
+
+                info["process"] = psutil.Process(pid.value).name().lower()
+            except Exception:
+                pass
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        rect = _RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            sw = int(user32.GetSystemMetrics(0))
+            sh = int(user32.GetSystemMetrics(1))
+            # Ignore desktop/explorer shell covering entire monitor
+            proc = info["process"]
+            if proc not in ("explorer.exe", "shellexperiencehost.exe", "searchhost.exe", "lockapp.exe"):
+                info["fullscreen"] = (
+                    (rect.right - rect.left) >= (sw - 4)
+                    and (rect.bottom - rect.top) >= (sh - 4)
+                )
+    except Exception:
+        pass
+    return info
+
+
+def _is_public_wifi_network() -> bool:
+    """Checks active Windows connection profile NetworkCategory == Public."""
+    if sys.platform != "win32":
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {$_.IPv4Connectivity -eq 'Internet'} | Select-Object -First 1 -ExpandProperty NetworkCategory)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        cat = (proc.stdout or "").strip().lower()
+        return cat == "public"
+    except Exception:
+        return False
+
+
+def _trim_process_working_set() -> None:
+    try:
+        gc.collect()
+        if sys.platform == "win32":
+            psapi = ctypes.windll.psapi
+            k32 = ctypes.windll.kernel32
+            psapi.EmptyWorkingSet(k32.GetCurrentProcess())
+    except Exception:
+        pass
+
+
 def scan_pc_profile() -> dict[str, Any]:
     win_ver = sys.getwindowsversion() if hasattr(sys, "getwindowsversion") else None
     build = int(getattr(win_ver, "build", 0) or 0)
@@ -241,6 +638,15 @@ def scan_pc_profile() -> dict[str, Any]:
     adb_path = find_adb_exe()
     ram_mb = _get_pc_ram_mb()
     cpu_cores = os.cpu_count() or 4
+    cpu_physical = cpu_cores
+    try:
+        import psutil
+
+        cpu_physical = psutil.cpu_count(logical=False) or cpu_cores
+    except Exception:
+        pass
+    gpu_info = _probe_pc_gpu()
+    refresh_hz = _get_display_refresh_hz()
 
     return {
         "os_label": os_label,
@@ -257,22 +663,691 @@ def scan_pc_profile() -> dict[str, Any]:
         "adb_path": adb_path,
         "ram_mb": ram_mb,
         "cpu_cores": cpu_cores,
+        "cpu_physical": cpu_physical,
+        "gpu_name": gpu_info["gpu_name"],
+        "has_dedicated_gpu": gpu_info["has_dedicated_gpu"],
+        "gpu_tier": gpu_info["gpu_tier"],
+        "refresh_hz": refresh_hz,
         "scanned_at": int(time.time()),
     }
 
 
+class _BatteryThresholdTracker:
+    """Fires each threshold strictly once per charge/discharge cycle with hysteresis."""
+
+    def __init__(
+        self,
+        charge_thresholds: tuple[int, ...],
+        discharge_thresholds: tuple[int, ...],
+        hysteresis_pct: int = BATTERY_HYSTERESIS_PCT,
+    ) -> None:
+        self.charge_thresholds = tuple(sorted(charge_thresholds))
+        self.discharge_thresholds = tuple(sorted(discharge_thresholds, reverse=True))
+        self.hysteresis = max(1, int(hysteresis_pct))
+        self._fired_charge: set[int] = set()
+        self._fired_discharge: set[int] = set()
+        self._last_charging: bool | None = None
+
+    def update(self, percent: int, is_charging: bool) -> list[int]:
+        pct = max(0, min(100, int(percent)))
+        if pct <= 0:
+            return []
+        chg = bool(is_charging)
+        # Flipping charge state resets the opposite cycle tracker cleanly.
+        if self._last_charging is not None and self._last_charging != chg:
+            if chg:
+                self._fired_discharge.clear()
+            else:
+                self._fired_charge.clear()
+        self._last_charging = chg
+
+        alerts: list[int] = []
+        if chg:
+            # Hysteresis reset for thresholds dropped below (th - hysteresis)
+            self._fired_charge = {th for th in self._fired_charge if pct > (th - self.hysteresis)}
+            crossed = [th for th in self.charge_thresholds if pct >= th and th not in self._fired_charge]
+            if crossed:
+                # Fire the highest newly crossed threshold; mark lower ones done to avoid burst spam.
+                for th in crossed:
+                    self._fired_charge.add(th)
+                alerts.append(crossed[-1])
+        else:
+            self._fired_discharge = {th for th in self._fired_discharge if pct < (th + self.hysteresis)}
+            crossed = [th for th in self.discharge_thresholds if pct <= th and th not in self._fired_discharge]
+            if crossed:
+                for th in crossed:
+                    self._fired_discharge.add(th)
+                alerts.append(crossed[-1])
+        return alerts
+
+
 class AdaptiveAiProfiler:
+    """Master background AI engine + ML facade + Battery Health + Performance Controller."""
+
     def __init__(self, profile_path: Path = ADAPTIVE_PROFILE_FILE) -> None:
         self.profile_path = profile_path
-        self._lock = threading.Lock()
+        ml_path = profile_path.parent / "adaptive_ml_state.json"
+        self.ml = AdaptiveMlEngine(state_path=ml_path)
+        self._lock = threading.RLock()
         self._pc_profile: dict[str, Any] = {}
         self._phone_caps: dict[str, Any] = {}
+        self._runtime_metrics: dict[str, Any] = {
+            "cpu_percent": 0.0,
+            "ram_percent": 0.0,
+            "battery_percent": 100,
+            "on_ac": True,
+            "workload": "normal",
+        }
         self._combined: dict[str, Any] = {}
         self._bg_scanning = False
+        self._last_metrics_ts = 0.0
+        self._last_wifi_probe_ts = 0.0
+        self._last_deep_idle_trim_ts = 0.0
+        self._priority_lowered = False
+
+        # Performance controller state
+        self._performance_auto: bool = True
+        self._manual_performance_mode: str = "balanced"
+        self._effective_performance_mode: str = "balanced"
+
+        # Toggleable AI options
+        self._options: dict[str, bool] = {
+            "auto_game_mode": True,
+            "smart_battery_alerts": True,
+            "otp_auto_clear_60s": True,
+            "smart_file_auto_sort": False,
+            "public_wifi_shield": True,
+            "walk_away_privacy": False,
+            "digest_mode": True,
+            # 5 Phase 2B Smart Laptop AI modules
+            "smart_power_display_profile": True,
+            "screen_share_privacy_shield": True,
+            "smart_link_action_assistant": True,
+            "media_auto_handoff": True,
+            "storage_cache_auto_cleaner": True,
+        }
+
+        # Live context flags
+        self._game_mode_active: bool = False
+        self._game_name: str = ""
+        self._cinema_mode_active: bool = False
+        self._meeting_mode_active: bool = False
+        self._coding_focus_active: bool = False
+        self._night_profile_active: bool = False
+        self._deep_idle_active: bool = False
+        self._public_wifi_active: bool = False
+        self._walk_away_privacy_active: bool = False
+        self._screen_share_active: bool = False
+        self._screen_share_app: str = ""
+        self._last_power_on_ac: bool | None = None
+        self._power_display_profile: dict[str, Any] = get_recommended_mirror_profile_for_power(True)
+        self._last_link_suggestion: dict[str, Any] | None = None
+        self._media_paused_by_ai: bool = False
+        self._last_cleanup_ts: float = 0.0
+        self._last_cleanup_freed_mb: float = 0.0
+        self._last_cleanup_files_removed: int = 0
+        self._last_screen_share_probe_ts: float = 0.0
+        self._phone_battery_pct: int = 0
+        self._phone_is_charging: bool = False
+        self._phone_temp_c: float = 0.0
+        self._phone_ai_state: dict[str, Any] = {}
+        self._active_app_label: str = ""
+
+        # Missed-while-away digest queue
+        self._digest_queue: list[dict[str, str]] = []
+        self._was_quiet_session: bool = False
+
+        # Two-way battery health trackers
+        self._phone_batt_tracker = _BatteryThresholdTracker(
+            PHONE_CHARGE_THRESHOLDS, PHONE_DISCHARGE_THRESHOLDS
+        )
+        self._laptop_batt_tracker = _BatteryThresholdTracker(
+            LAPTOP_CHARGE_THRESHOLDS, LAPTOP_DISCHARGE_THRESHOLDS
+        )
+
+        # Rolling 100-entry AI decision timeline
+        self._timeline: deque[dict[str, Any]] = deque(maxlen=100)
+
         self._load_cached()
         if not self._pc_profile:
             self._start_bg_scan()
 
+    # ------------------------------------------------------------------
+    # Timeline & Logging
+    # ------------------------------------------------------------------
+    def log_decision(self, category: str, message: str, detail: str = "") -> dict[str, Any]:
+        now = time.time()
+        entry = {
+            "ts": int(now),
+            "time_label": time.strftime("%H:%M", time.localtime(now)),
+            "category": str(category or "ai"),
+            "message": str(message or "").strip(),
+            "detail": str(detail or "").strip(),
+        }
+        with self._lock:
+            # Avoid spamming identical consecutive message within 10s
+            if (
+                self._timeline
+                and self._timeline[0]["message"] == entry["message"]
+                and (entry["ts"] - int(self._timeline[0]["ts"])) < 10
+            ):
+                return dict(self._timeline[0])
+            self._timeline.appendleft(entry)
+        return entry
+
+    def get_timeline(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(e) for e in self._timeline]
+
+    def clear_timeline(self) -> None:
+        with self._lock:
+            self._timeline.clear()
+
+    # ------------------------------------------------------------------
+    # Performance Controller & Options
+    # ------------------------------------------------------------------
+    def set_performance_mode(
+        self,
+        *,
+        auto: bool | None = None,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if auto is not None:
+                self._performance_auto = bool(auto)
+            if mode is not None:
+                clean = str(mode).strip().lower()
+                if clean in VALID_PERF_MODES:
+                    self._manual_performance_mode = clean
+                    if auto is None:
+                        self._performance_auto = False
+            self._rebuild_locked()
+            self.log_decision(
+                "performance",
+                (
+                    f"Performance set to AI Auto ({self._effective_performance_mode.upper()})"
+                    if self._performance_auto
+                    else f"Performance set to Manual {self._manual_performance_mode.upper()}"
+                ),
+            )
+            return self.get_performance_state()
+
+    def get_performance_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "auto": self._performance_auto,
+                "manual_mode": self._manual_performance_mode,
+                "effective_mode": self._effective_performance_mode,
+                "game_mode_active": self._game_mode_active,
+            }
+
+    def set_option(self, option: str, enabled: bool) -> tuple[bool, dict[str, bool]]:
+        key = str(option or "").strip()
+        with self._lock:
+            if key not in self._options:
+                return False, dict(self._options)
+            self._options[key] = bool(enabled)
+            self._rebuild_locked()
+            self.log_decision("settings", f"AI option '{key}' turned {'ON' if enabled else 'OFF'}")
+            return True, dict(self._options)
+
+    def get_options(self) -> dict[str, bool]:
+        with self._lock:
+            return dict(self._options)
+
+    # ------------------------------------------------------------------
+    # Context Modes & Digest Queue
+    # ------------------------------------------------------------------
+    @property
+    def game_mode_active(self) -> bool:
+        with self._lock:
+            return self._game_mode_active
+
+    @property
+    def public_wifi_shield_active(self) -> bool:
+        with self._lock:
+            return self._options.get("public_wifi_shield", True) and self._public_wifi_active
+
+    def should_suppress_popup(self, *, is_call: bool = False, is_otp: bool = False) -> tuple[bool, str]:
+        """Always lets Calls pass; masks private popups & OTPs during Screen-Share Privacy Shield."""
+        if is_call:
+            return False, ""
+        with self._lock:
+            if self._screen_share_active and self._options.get("screen_share_privacy_shield", True):
+                return True, f"Screen-Share Privacy Shield ({self._screen_share_app or 'Sharing'})"
+            if self._game_mode_active and self._options.get("auto_game_mode", True):
+                return True, f"Auto Game Mode ({self._game_name or 'Game'})"
+            if self._cinema_mode_active:
+                return True, "Smart Cinema Focus"
+            if self._meeting_mode_active:
+                return True, "Meeting Focus"
+            if self._coding_focus_active and not is_otp:
+                return True, "Coding / Study Focus"
+            return False, ""
+
+    # ------------------------------------------------------------------
+    # Phase 2B: 5 Smart Laptop AI Modules
+    # ------------------------------------------------------------------
+    def update_phone_ai_state(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        with self._lock:
+            self._phone_ai_state = dict(state)
+
+    def get_power_display_profile(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._power_display_profile)
+
+    def apply_power_state_check(self, on_ac: bool) -> dict[str, Any] | None:
+        """Returns new mirror profile dict when AC<->Battery switches while enabled."""
+        with self._lock:
+            prev = self._last_power_on_ac
+            self._last_power_on_ac = bool(on_ac)
+            prof = get_recommended_mirror_profile_for_power(bool(on_ac))
+            self._power_display_profile = prof
+            if not self._options.get("smart_power_display_profile", True):
+                return None
+            if prev is None or prev != bool(on_ac):
+                self.log_decision(
+                    "power",
+                    f"Smart Power ({'AC' if on_ac else 'Battery'}) → {prof['label']} ({prof['animations']} UI)",
+                )
+                return dict(prof)
+            return None
+
+    def set_screen_share_state(self, active: bool, app_label: str = "") -> None:
+        with self._lock:
+            prev = self._screen_share_active
+            self._screen_share_active = bool(active)
+            self._screen_share_app = (app_label or "").strip()[:48] if active else ""
+            if bool(active) != prev:
+                self.log_decision(
+                    "privacy",
+                    f"Screen-Share Privacy Shield ON ({self._screen_share_app or 'Active'}) → private popups masked"
+                    if active
+                    else "Screen-Share Privacy Shield OFF → popups restored",
+                )
+
+    def register_smart_suggestion(self, *, text: str = "", file_path: str = "") -> dict[str, Any] | None:
+        with self._lock:
+            if not self._options.get("smart_link_action_assistant", True):
+                return None
+        suggestion = analyze_smart_link_or_file(text=text, file_path=file_path)
+        if suggestion is not None:
+            with self._lock:
+                self._last_link_suggestion = suggestion
+                self.log_decision("assistant", f"Smart Action ready: {suggestion['label']}")
+        return suggestion
+
+    def on_phone_call_state_changed(
+        self,
+        state: str,
+        *,
+        media_is_playing: bool | None = None,
+    ) -> str:
+        """
+        Media Auto-Handoff:
+        - Returns 'pause' when a call rings/starts and media is confirmed actively playing.
+        - Returns 'resume' when call ends ONLY if AI was the one that paused it.
+        """
+        st = str(state or "").strip().lower()
+        with self._lock:
+            if not self._options.get("media_auto_handoff", True):
+                return "none"
+            if st in ("ringing", "active"):
+                if self._media_paused_by_ai:
+                    return "none"
+                playing = is_laptop_media_playing() if media_is_playing is None else bool(media_is_playing)
+                if playing:
+                    self._media_paused_by_ai = True
+                    self.log_decision("media", "Media Auto-Handoff → Paused laptop media for phone call")
+                    return "pause"
+                return "none"
+            if st in ("idle", "ended"):
+                if self._media_paused_by_ai:
+                    self._media_paused_by_ai = False
+                    self.log_decision("media", "Media Auto-Handoff → Resumed laptop media after call ended")
+                    return "resume"
+            return "none"
+
+    def run_storage_cache_cleanup(
+        self,
+        *,
+        cache_dirs: list[Path] | None = None,
+        max_age_days: float = 7.0,
+        dry_run: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Silently cleans stale cache files older than max_age_days (NEVER touches Downloads/settings)."""
+        now = time.time()
+        with self._lock:
+            if not force and not self._options.get("storage_cache_auto_cleaner", True):
+                return {"skipped": True, "reason": "disabled", "files_removed": 0, "freed_mb": 0.0}
+            if not force and (now - self._last_cleanup_ts) < (7 * 86400):
+                return {"skipped": True, "reason": "cooldown", "files_removed": 0, "freed_mb": 0.0}
+
+        cutoff = now - (max(0.0, float(max_age_days)) * 86400.0)
+        targets = cache_dirs if cache_dirs is not None else [
+            self.profile_path.parent / "app_icon_cache",
+            self.profile_path.parent / "mirror_cache",
+        ]
+        removed = 0
+        freed_bytes = 0
+        for d in targets:
+            try:
+                p = Path(d)
+                if not p.is_dir():
+                    continue
+                for child in list(p.iterdir()):
+                    if not child.is_file():
+                        continue
+                    # Extra safety: never touch JSON config/pairing files even if passed by mistake
+                    if child.suffix.lower() in (".json", ".key", ".pem", ".jks"):
+                        continue
+                    st = child.stat()
+                    if st.st_mtime < cutoff:
+                        freed_bytes += st.st_size
+                        removed += 1
+                        if not dry_run:
+                            child.unlink(missing_ok=True)
+            except Exception:
+                continue
+
+        # Also clean rotated *.old / *.log.1 / *.tmp inside data dir when using default targets
+        if cache_dirs is None:
+            try:
+                for child in list(self.profile_path.parent.iterdir()):
+                    if not child.is_file():
+                        continue
+                    nm = child.name.lower()
+                    if nm.endswith((".log.1", ".old", ".tmp")) and child.stat().st_mtime < cutoff:
+                        freed_bytes += child.stat().st_size
+                        removed += 1
+                        if not dry_run:
+                            child.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        freed_mb = round(freed_bytes / (1024.0 * 1024.0), 3)
+        if not dry_run:
+            with self._lock:
+                self._last_cleanup_ts = now
+                self._last_cleanup_freed_mb = freed_mb
+                self._last_cleanup_files_removed = removed
+            if removed > 0:
+                self.log_decision("storage", f"Cache Auto-Cleaner freed {freed_mb:.2f} MB ({removed} stale files)")
+        return {"skipped": False, "dry_run": dry_run, "files_removed": removed, "freed_bytes": freed_bytes, "freed_mb": freed_mb}
+
+    def queue_digest_notification(self, app_name: str, title: str, text: str) -> None:
+        with self._lock:
+            if not self._options.get("digest_mode", True):
+                return
+            self._digest_queue.append(
+                {
+                    "app": str(app_name or "Phone")[:60],
+                    "title": str(title or "")[:120],
+                    "text": str(text or "")[:200],
+                    "ts": str(int(time.time())),
+                }
+            )
+            if len(self._digest_queue) > 40:
+                del self._digest_queue[:-40]
+
+    def pop_ready_digest(self) -> dict[str, Any] | None:
+        with self._lock:
+            in_quiet = self._game_mode_active or self._cinema_mode_active or self._meeting_mode_active
+            if in_quiet or not self._digest_queue:
+                return None
+            items = list(self._digest_queue)
+            self._digest_queue.clear()
+            apps: dict[str, int] = {}
+            for it in items:
+                a = it.get("app") or "Phone"
+                apps[a] = apps.get(a, 0) + 1
+            parts = [f"{a} ({c})" for a, c in sorted(apps.items(), key=lambda x: -x[1])[:4]]
+            summary = f"{len(items)} missed notification(s): " + ", ".join(parts)
+            self.log_decision("digest", f"Smart Digest delivered ({len(items)} queued)")
+            return {"count": len(items), "summary": summary, "items": items}
+
+    def set_foreground_context_override(
+        self,
+        *,
+        process: str = "",
+        title: str = "",
+        fullscreen: bool = False,
+        idle_sec: float = 0.0,
+        hour: int | None = None,
+    ) -> dict[str, Any]:
+        """Deterministic hook (used by tests & live watcher) to evaluate focus modes."""
+        proc_low = (process or "").lower()
+        title_low = (title or "").lower()
+        hr = int(hour if hour is not None else time.localtime().tm_hour)
+
+        is_game = bool(
+            self._options.get("auto_game_mode", True)
+            and fullscreen
+            and (
+                any(h in proc_low for h in _GAME_PROCESS_HINTS)
+                or any(h in title_low for h in _GAME_TITLE_HINTS)
+            )
+        )
+        is_cinema = bool(
+            (not is_game)
+            and fullscreen
+            and (
+                any(h in proc_low for h in _CINEMA_PROCESS_HINTS)
+                or any(h in title_low for h in _CINEMA_TITLE_HINTS)
+            )
+        )
+        is_meeting = bool(
+            (not is_game)
+            and (
+                any(h in proc_low for h in _MEETING_PROCESS_HINTS)
+                or any(h in title_low for h in _MEETING_TITLE_HINTS)
+            )
+        )
+        is_coding = bool(
+            (not is_game)
+            and (not is_cinema)
+            and (not is_meeting)
+            and any(h in proc_low for h in _CODING_PROCESS_HINTS)
+        )
+        is_night = (hr >= 23) or (hr < 6) or (hr == 6 and time.localtime().tm_min <= 30)
+        is_deep_idle = float(idle_sec) >= 300.0
+
+        with self._lock:
+            prev_game = self._game_mode_active
+            prev_idle = self._deep_idle_active
+            self._game_mode_active = is_game
+            self._game_name = (title or process).strip()[:48] if is_game else ""
+            self._cinema_mode_active = is_cinema
+            self._meeting_mode_active = is_meeting
+            self._coding_focus_active = is_coding
+            self._night_profile_active = is_night
+            self._deep_idle_active = is_deep_idle
+            self._active_app_label = (title or process).strip()[:48]
+
+            if is_game and not prev_game:
+                self._apply_process_priority(low=True)
+                self.log_decision(
+                    "game_mode",
+                    f"Auto Game Mode active ({self._game_name or 'Game'}) → Companion Panel blocked",
+                )
+            elif prev_game and not is_game:
+                self._apply_process_priority(low=False)
+                self.log_decision("game_mode", "Auto Game Mode exited → Normal priority restored")
+
+            if is_deep_idle and not prev_idle:
+                now_m = time.monotonic()
+                if (now_m - self._last_deep_idle_trim_ts) >= 60.0:
+                    self._last_deep_idle_trim_ts = now_m
+                    _trim_process_working_set()
+                    self.log_decision("idle", "Deep-Idle mode active → RAM working set trimmed")
+            elif prev_idle and not is_deep_idle:
+                self.log_decision("idle", "Woke from Deep-Idle (<200ms response)")
+
+            self._was_quiet_session = is_game or is_cinema or is_meeting
+            if self._pc_profile:
+                self._rebuild_locked()
+            return self.get_context_state()
+
+    def _apply_process_priority(self, *, low: bool) -> None:
+        if sys.platform != "win32":
+            return
+        if low == self._priority_lowered:
+            return
+        try:
+            import psutil
+
+            proc = psutil.Process()
+            proc.nice(
+                psutil.BELOW_NORMAL_PRIORITY_CLASS if low else psutil.NORMAL_PRIORITY_CLASS
+            )
+            self._priority_lowered = low
+        except Exception:
+            pass
+
+    def get_context_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "game_mode_active": self._game_mode_active,
+                "game_name": self._game_name,
+                "cinema_mode_active": self._cinema_mode_active,
+                "meeting_mode_active": self._meeting_mode_active,
+                "coding_focus_active": self._coding_focus_active,
+                "night_profile_active": self._night_profile_active,
+                "deep_idle_active": self._deep_idle_active,
+                "public_wifi_active": self._public_wifi_active,
+                "walk_away_privacy_active": self._walk_away_privacy_active,
+                "screen_share_active": self._screen_share_active,
+                "screen_share_app": self._screen_share_app,
+                "power_display_profile": dict(self._power_display_profile),
+                "last_link_suggestion": dict(self._last_link_suggestion) if self._last_link_suggestion else None,
+                "media_paused_by_ai": self._media_paused_by_ai,
+                "last_cleanup_freed_mb": self._last_cleanup_freed_mb,
+                "last_cleanup_files_removed": self._last_cleanup_files_removed,
+                "phone_ai": dict(self._phone_ai_state),
+                "active_app": self._active_app_label,
+                "digest_queued_count": len(self._digest_queue),
+            }
+
+    def set_walk_away_privacy(self, active: bool) -> None:
+        with self._lock:
+            enabled = self._options.get("walk_away_privacy", False)
+            next_val = bool(active and enabled)
+            if next_val != self._walk_away_privacy_active:
+                self._walk_away_privacy_active = next_val
+                self.log_decision(
+                    "privacy",
+                    "Walk-away privacy mask ON" if next_val else "Walk-away privacy mask cleared",
+                )
+
+    def recommend_mirror_policy(
+        self,
+        network_profile: str = "lan",
+        content_type: str = "active",
+    ) -> dict[str, Any]:
+        arm = self.ml.mirror_bandit.select_arm(network_profile)
+        with self._lock:
+            mode = self._effective_performance_mode
+        if content_type == "static":
+            return {
+                "arm_id": "static_low_power",
+                "max_width": min(arm["max_width"], 1280),
+                "fps": 12 if mode == "quiet" else 18,
+                "bitrate_mbps": 2,
+                "quality": 70,
+            }
+        if mode == "quiet":
+            return {
+                **arm,
+                "fps": min(arm["fps"], 30),
+                "bitrate_mbps": min(arm["bitrate_mbps"], 6),
+            }
+        return arm
+
+    def record_watchdog_event(self, component: str, status: str, action_taken: str = "") -> None:
+        self.log_decision(
+            "watchdog",
+            f"Watchdog [{component}]: {status}",
+            detail=action_taken,
+        )
+
+    # ------------------------------------------------------------------
+    # Two-Way Smart Battery Health Alerts (Exact Thresholds, Zero Spam)
+    # ------------------------------------------------------------------
+    def evaluate_phone_battery(
+        self,
+        percent: int,
+        is_charging: bool,
+        *,
+        temp_c: float | None = None,
+        phone_name: str = "Phone",
+    ) -> list[dict[str, Any]]:
+        pct = max(0, min(100, int(percent)))
+        if pct <= 0:
+            return []
+        with self._lock:
+            self._phone_battery_pct = pct
+            self._phone_is_charging = bool(is_charging)
+            if temp_c is not None and float(temp_c) > 0:
+                self._phone_temp_c = float(temp_c)
+            self.ml.battery_eta.observe("phone", pct, is_charging, temp_c=temp_c)
+            self.ml.save()
+            if not self._options.get("smart_battery_alerts", True):
+                return []
+            thresholds = self._phone_batt_tracker.update(pct, is_charging)
+        alerts: list[dict[str, Any]] = []
+        for th in thresholds:
+            if is_charging:
+                if th >= 100:
+                    title = f"{phone_name} Fully Charged (100%)"
+                    body = "Phone battery reached 100% — unplug charger to protect battery health."
+                else:
+                    title = f"{phone_name} Reached {th}%"
+                    body = f"Phone reached {th}% — unplug to protect battery health."
+            else:
+                title = f"{phone_name} Battery Low ({pct}%)"
+                body = f"Phone battery low ({pct}%) — consider charging."
+            self.log_decision("battery", f"Phone reached {pct}% ({'charging' if is_charging else 'discharging'}) → Alert {th}%")
+            alerts.append({"device": "phone", "threshold": th, "percent": pct, "is_charging": bool(is_charging), "title": title, "body": body})
+        return alerts
+
+    def evaluate_laptop_battery(
+        self,
+        percent: int,
+        is_charging: bool,
+        *,
+        pc_name: str = "Laptop",
+    ) -> list[dict[str, Any]]:
+        pct = max(0, min(100, int(percent)))
+        if pct <= 0:
+            return []
+        with self._lock:
+            self.ml.battery_eta.observe("laptop", pct, is_charging)
+            self.ml.save()
+            if not self._options.get("smart_battery_alerts", True):
+                return []
+            thresholds = self._laptop_batt_tracker.update(pct, is_charging)
+        alerts: list[dict[str, Any]] = []
+        for th in thresholds:
+            if is_charging:
+                if th >= 100:
+                    title = f"{pc_name} Fully Charged (100%)"
+                    body = "Laptop fully charged (100%) — unplug charger to protect battery health."
+                else:
+                    title = f"{pc_name} Reached {th}%"
+                    body = f"Laptop reached {th}% — unplug to protect battery health."
+            else:
+                title = f"{pc_name} Battery Low ({pct}%)"
+                body = f"Laptop battery low ({pct}%) — plug in charger."
+            self.log_decision("battery", f"Laptop reached {pct}% ({'charging' if is_charging else 'discharging'}) → Alert {th}%")
+            alerts.append({"device": "laptop", "threshold": th, "percent": pct, "is_charging": bool(is_charging), "title": title, "body": body})
+        return alerts
+
+    # ------------------------------------------------------------------
+    # Hardware Scan & Caching (Backward Compatible)
+    # ------------------------------------------------------------------
     def _start_bg_scan(self) -> None:
         if self._bg_scanning:
             return
@@ -301,6 +1376,17 @@ class AdaptiveAiProfiler:
                         self._pc_profile = data["pc"]
                     if isinstance(data.get("phone"), dict):
                         self._phone_caps = data["phone"]
+                    perf = data.get("performance")
+                    if isinstance(perf, dict):
+                        self._performance_auto = perf.get("auto", True) is not False
+                        mm = str(perf.get("manual_mode", "balanced")).lower()
+                        if mm in VALID_PERF_MODES:
+                            self._manual_performance_mode = mm
+                    opts = data.get("options")
+                    if isinstance(opts, dict):
+                        for k in list(self._options.keys()):
+                            if k in opts:
+                                self._options[k] = bool(opts[k])
         except Exception:
             pass
 
@@ -322,11 +1408,159 @@ class AdaptiveAiProfiler:
             self._rebuild_locked()
             return dict(self._combined)
 
+    def update_runtime_metrics(
+        self,
+        workload: str = "normal",
+        self_healing: list[str] | None = None,
+        *,
+        idle_sec: float | None = None,
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        if (now - self._last_metrics_ts) < 9.5 and self._combined.get("optimization_plan"):
+            return dict(self._combined)
+        self._last_metrics_ts = now
+        cpu_pct = 0.0
+        ram_pct = 0.0
+        bat_pct = 100
+        on_ac = True
+        try:
+            import psutil
+
+            cpu_pct = float(psutil.cpu_percent(interval=None))
+            ram_pct = float(psutil.virtual_memory().percent)
+            bat = psutil.sensors_battery()
+            if bat is not None:
+                bat_pct = int(round(bat.percent))
+                on_ac = bool(bat.power_plugged)
+        except Exception:
+            pass
+
+        fg = _get_foreground_context()
+        if idle_sec is not None:
+            idle_val = float(idle_sec)
+        else:
+            try:
+                from controls import get_idle_seconds
+
+                idle_val = float(get_idle_seconds())
+            except Exception:
+                idle_val = 0.0
+        self.set_foreground_context_override(
+            process=fg["process"],
+            title=fg["title"],
+            fullscreen=bool(fg["fullscreen"]),
+            idle_sec=idle_val,
+        )
+
+        # Thermal slope check using phone temp or synthetic CPU temp proxy
+        temp_in = self._phone_temp_c if self._phone_temp_c > 0 else (34.0 + cpu_pct * 0.25)
+        self.ml.thermal_slope.observe(temp_in, cpu_percent=cpu_pct)
+
+        # Check public Wi-Fi profile sparingly (every 45s)
+        if (now - self._last_wifi_probe_ts) >= 45.0:
+            self._last_wifi_probe_ts = now
+            try:
+                is_pub = _is_public_wifi_network()
+                with self._lock:
+                    if is_pub != self._public_wifi_active:
+                        self._public_wifi_active = is_pub
+                        self.log_decision(
+                            "security",
+                            "Public Wi-Fi Shield active → Restricted broadcast & strict crypto"
+                            if is_pub
+                            else "Trusted/Private network detected → Normal LAN discovery",
+                        )
+            except Exception:
+                pass
+
+        # Check screen-share/recording privacy shield sparingly (every 20s)
+        if (now - self._last_screen_share_probe_ts) >= 20.0:
+            self._last_screen_share_probe_ts = now
+            try:
+                ss_active, ss_app = detect_screen_share_active()
+                self.set_screen_share_state(ss_active, ss_app)
+            except Exception:
+                pass
+
+        # Smart Power & Display Profile (AC 4K <-> Battery 1080p@30fps Eco)
+        self.apply_power_state_check(on_ac)
+
+        # Weekly Storage & Cache Auto-Cleaner (self-gated by 7-day cooldown)
+        try:
+            if idle_val >= 120.0:
+                self.run_storage_cache_cleanup(dry_run=False, force=False)
+        except Exception:
+            pass
+
+        with self._lock:
+            self._runtime_metrics = {
+                "cpu_percent": round(cpu_pct, 1),
+                "ram_percent": round(ram_pct, 1),
+                "battery_percent": bat_pct,
+                "on_ac": on_ac,
+                "workload": workload or ("gaming_fullscreen" if self._game_mode_active else "normal"),
+            }
+            if self_healing is not None:
+                self._runtime_metrics["self_healing"] = list(self_healing)
+            if self._pc_profile:
+                self._rebuild_locked()
+            return dict(self._combined)
+
     def get_profile(self) -> dict[str, Any]:
         with self._lock:
             if not self._pc_profile:
                 self._start_bg_scan()
             return dict(self._combined)
+
+    def get_details(self) -> dict[str, Any]:
+        """Full live AI telemetry, Performance state, Context, ML summary & 100-event timeline."""
+        with self._lock:
+            return {
+                "profile": dict(self._combined),
+                "performance": self.get_performance_state(),
+                "options": dict(self._options),
+                "context": self.get_context_state(),
+                "ml": self.ml.summary(),
+                "timeline": self.get_timeline(),
+            }
+
+    def get_sync_summary(self) -> dict[str, Any]:
+        """Compact summary pushed to Mobile in welcome/auth_ok/heartbeat_ack."""
+        with self._lock:
+            return {
+                "auto": self._performance_auto,
+                "manual_mode": self._manual_performance_mode,
+                "effective_mode": self._effective_performance_mode,
+                "game_mode_active": self._game_mode_active,
+                "cinema_mode_active": self._cinema_mode_active,
+                "meeting_mode_active": self._meeting_mode_active,
+                "phone_eta_to_80_min": self.ml.battery_eta.predict("phone").get("phone_eta_to_80_min"),
+                "laptop_eta_to_80_min": self.ml.battery_eta.predict("laptop").get("laptop_eta_to_80_min"),
+                "drop_risk_score": self.ml.network_drop.summary().get("drop_risk_score", 0.0),
+            }
+
+    def _compute_effective_perf_mode_locked(self) -> str:
+        if not self._performance_auto:
+            return self._manual_performance_mode
+        rt = self._runtime_metrics
+        bat_pct = int(rt.get("battery_percent", 100) or 100)
+        on_ac = bool(rt.get("on_ac", True))
+        cpu_pct = float(rt.get("cpu_percent", 0.0) or 0.0)
+        ram_pct = float(rt.get("ram_percent", 0.0) or 0.0)
+        thermal_trim = bool(self.ml.thermal_slope.summary().get("trim_recommended", False))
+
+        if (
+            self._deep_idle_active
+            or self._night_profile_active
+            or ((not on_ac) and bat_pct < 25)
+            or (0 < self._phone_battery_pct < 20 and not self._phone_is_charging)
+            or thermal_trim
+            or self._game_mode_active
+        ):
+            return "quiet"
+        if on_ac and cpu_pct < 60.0 and ram_pct < 82.0 and not self._game_mode_active:
+            return "performance"
+        return "balanced"
 
     def _rebuild_locked(self) -> None:
         pc = self._pc_profile
@@ -376,12 +1610,121 @@ class AdaptiveAiProfiler:
             return out
 
         auto_enabled = sum(1 for v in availability.values() if v)
+        pc_ram = int(pc.get("ram_mb", 8192) or 8192)
+        has_dgpu = bool(pc.get("has_dedicated_gpu", False))
+        rt = self._runtime_metrics
+        cpu_pct = float(rt.get("cpu_percent", 0.0) or 0.0)
+        ram_pct = float(rt.get("ram_percent", 0.0) or 0.0)
+        bat_pct = int(rt.get("battery_percent", 100) or 100)
+        on_ac = bool(rt.get("on_ac", True))
+        workload = str(rt.get("workload", "normal") or "normal")
+
+        self._effective_performance_mode = self._compute_effective_perf_mode_locked()
+        eff = self._effective_performance_mode
+
+        low_battery = (not on_ac) and bat_pct < 25
+        high_load = cpu_pct > 80.0 or ram_pct > 90.0 or self._game_mode_active or workload == "gaming_fullscreen"
+        low_spec = not has_dgpu and pc_ram <= 8192
+
+        if eff == "quiet" or low_battery or high_load or low_spec:
+            opt_tier = "eco"
+        elif eff == "performance" and has_dgpu and pc_ram >= 12288:
+            opt_tier = "ultra"
+        else:
+            opt_tier = "balanced"
+
+        ui_blur_enabled = (opt_tier != "eco") and (not low_battery) and (cpu_pct <= 80.0)
+        poll_interval_ms = 4000 if (eff == "quiet" or self._deep_idle_active) else (
+            1500 if eff == "performance" else 2200
+        )
+        if opt_tier == "ultra":
+            mirror_prof = {"max_width": 1920, "quality": 86, "fps_cap": 60}
+            audio_backend = "directml_gpu" if (has_dgpu and pc_ram >= 12288) else "cpu_avx2"
+        elif opt_tier == "balanced":
+            mirror_prof = {"max_width": 1280, "quality": 76, "fps_cap": 45}
+            audio_backend = "cpu_avx2"
+        else:
+            mirror_prof = {"max_width": 800, "quality": 58, "fps_cap": 30}
+            audio_backend = "light_dsp"
+
+        healing_notes = list(rt.get("self_healing", []))
+        health_score = 100
+        if cpu_pct > 85.0:
+            health_score -= 15
+        if ram_pct > 88.0:
+            health_score -= 10
+        if low_battery:
+            health_score -= 10
+        if healing_notes:
+            health_score -= min(25, len(healing_notes) * 8)
+        health_score = max(40, min(100, health_score))
+
+        active_opts: list[str] = [f"Tier: {opt_tier.title()}"]
+        if not ui_blur_enabled:
+            active_opts.append("Glass Blur Auto-Reduced")
+        if poll_interval_ms >= 3500:
+            active_opts.append(f"Eco Poll {poll_interval_ms / 1000:.1f}s")
+        if self._game_mode_active:
+            active_opts.append("Auto Game Mode")
+        if self._cinema_mode_active:
+            active_opts.append("Cinema Focus")
+        if self._meeting_mode_active:
+            active_opts.append("Meeting Focus")
+        if self._coding_focus_active:
+            active_opts.append("Coding Focus")
+        if self._night_profile_active:
+            active_opts.append("Night Profile")
+        if self._deep_idle_active:
+            active_opts.append("Deep Idle Trim")
+        if self.public_wifi_shield_active:
+            active_opts.append("Public Wi-Fi Shield")
+        if phone.get("thermal_status") in ("moderate", "severe") or self._phone_temp_c >= 41.0:
+            active_opts.append("Phone Thermal Throttle")
+
+        optimization_plan = {
+            "tier": opt_tier,
+            "ui_blur_enabled": ui_blur_enabled,
+            "poll_interval_ms": poll_interval_ms,
+            "pc_mirror_profile": mirror_prof,
+            "audio_ai_backend": audio_backend,
+            "health_score": health_score,
+            "self_healing": healing_notes,
+            "active_optimizations": active_opts,
+            "cpu_percent": cpu_pct,
+            "ram_percent": ram_pct,
+        }
+
         new_combined = {
             "pc": pc,
             "phone": phone,
             "availability": availability,
             "auto_enabled_count": auto_enabled,
             "fallbacks": fallbacks,
+            "optimization_plan": optimization_plan,
+            "performance": {
+                "auto": self._performance_auto,
+                "manual_mode": self._manual_performance_mode,
+                "effective_mode": self._effective_performance_mode,
+            },
+            "options": dict(self._options),
+            "context": {
+                "game_mode_active": self._game_mode_active,
+                "game_name": self._game_name,
+                "cinema_mode_active": self._cinema_mode_active,
+                "meeting_mode_active": self._meeting_mode_active,
+                "coding_focus_active": self._coding_focus_active,
+                "night_profile_active": self._night_profile_active,
+                "deep_idle_active": self._deep_idle_active,
+                "public_wifi_active": self._public_wifi_active,
+                "walk_away_privacy_active": self._walk_away_privacy_active,
+                "screen_share_active": self._screen_share_active,
+                "screen_share_app": self._screen_share_app,
+                "power_display_profile": dict(self._power_display_profile),
+                "media_paused_by_ai": self._media_paused_by_ai,
+                "last_cleanup_freed_mb": self._last_cleanup_freed_mb,
+                "phone_ai": dict(self._phone_ai_state),
+            },
+            "ml_summary": self.ml.summary(),
             "updated_at": int(time.time()),
         }
         changed = _semantic_strip(new_combined) != _semantic_strip(self._combined)

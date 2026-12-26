@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
+import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
@@ -12,12 +13,15 @@ import android.os.Looper
 import android.util.Log
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Self-boosting Android global background media audio DSP engine (100%..500%)
- * using LoudnessEnhancer (0..+1800 mB) + stereo DynamicsProcessing (API 28+).
- * Strictly filters to USAGE_MEDIA / USAGE_GAME and never boosts voice calls/alarms.
+ * Self-boosting Android global background media audio DSP engine (100%..900%)
+ * using LoudnessEnhancer (0..+2400 mB, auto-fallback to +1800 mB on strict HALs)
+ * + stereo DynamicsProcessing (API 28+: AI Clarity & Bass Mode + soft limiter)
+ * + BassBoost fallback for pre-API-28 or restricted OEM ROMs.
+ * Strictly avoids voice calls/alarms and cleans up safely on disable/uninstall.
  */
 object VolumeBoosterEngine {
     private const val TAG = "VolumeBoosterEngine"
@@ -25,6 +29,8 @@ object VolumeBoosterEngine {
     private const val KEY_ENABLED = "boost_enabled"
     private const val KEY_BOOST = "boost_percent"
     private const val KEY_CLARITY = "ai_clarity"
+    const val MAX_BOOST_PERCENT = 900
+    const val MAX_MILLIBELS = 2400
 
     private val dspExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -41,33 +47,49 @@ object VolumeBoosterEngine {
 
     private val enhancers = ConcurrentHashMap<Int, LoudnessEnhancer>()
     private val dynamics = ConcurrentHashMap<Int, DynamicsProcessing>()
+    private val bassBoosts = ConcurrentHashMap<Int, BassBoost>()
 
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
     private var registeredAudioManager: AudioManager? = null
 
     /**
-     * Effective perceptual loudness curve:
+     * Smooth perceptual loudness curve:
      * 100% -> 0 mB (0.0 dB)
-     * 300% -> +1150 mB (+11.5 dB)
-     * 500% -> +1800 mB (+18.0 dB)
+     * 300% -> +740 mB (+7.4 dB)
+     * 500% -> +1330 mB (+13.3 dB)
+     * 900% -> +2400 mB (+24.0 dB)
      */
     fun percentToMillibels(percent: Int): Int {
-        val clamped = percent.coerceIn(100, 500)
+        val clamped = percent.coerceIn(100, MAX_BOOST_PERCENT)
         if (clamped <= 100) return 0
-        val t = (clamped - 100) / 400.0
-        val shaped = Math.pow(t, 0.86)
-        return (shaped * 1800.0).roundToInt().coerceIn(0, 1800)
+        val t = (clamped - 100) / 800.0
+        val shaped = t.pow(0.84)
+        return (shaped * MAX_MILLIBELS.toDouble()).roundToInt().coerceIn(0, MAX_MILLIBELS)
     }
 
     fun getState(context: Context): Map<String, Any> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val enabled = prefs.getBoolean(KEY_ENABLED, true)
-        val pct = prefs.getInt(KEY_BOOST, 100).coerceIn(100, 500)
+        val pct = prefs.getInt(KEY_BOOST, 100).coerceIn(100, MAX_BOOST_PERCENT)
         val clarity = prefs.getBoolean(KEY_CLARITY, true)
         currentEnabled = enabled
         currentBoostPercent = pct
         currentAiClarity = clarity
-        val activeSessions = enhancers.values.count {
+        val activeEnh = enhancers.values.count {
+            try {
+                it.enabled
+            } catch (_: Exception) {
+                false
+            }
+        }
+        val activeDyn = dynamics.values.any {
+            try {
+                it.enabled
+            } catch (_: Exception) {
+                false
+            }
+        }
+        val activeBass = bassBoosts.values.any {
             try {
                 it.enabled
             } catch (_: Exception) {
@@ -77,18 +99,19 @@ object VolumeBoosterEngine {
         return mapOf(
             "enabled" to enabled,
             "boost_percent" to pct,
-            "max_boost_percent" to 500,
+            "max_boost_percent" to MAX_BOOST_PERCENT,
             "ai_clarity" to clarity,
             "gain_db" to (if (enabled) percentToMillibels(pct) / 100.0 else 0.0),
-            "active" to (enabled && (pct > 100 || clarity) && (activeSessions > 0 || dynamics.values.any { try { it.enabled } catch (_: Exception) { false } })),
-            "attached_sessions" to activeSessions
+            "active" to (enabled && (pct > 100 || clarity) && (activeEnh > 0 || activeDyn || activeBass)),
+            "attached_sessions" to activeEnh,
+            "bass_fallback_active" to activeBass
         )
     }
 
     fun reapplyIfActive(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val enabled = prefs.getBoolean(KEY_ENABLED, true)
-        val pct = prefs.getInt(KEY_BOOST, 100).coerceIn(100, 500)
+        val pct = prefs.getInt(KEY_BOOST, 100).coerceIn(100, MAX_BOOST_PERCENT)
         val clarity = prefs.getBoolean(KEY_CLARITY, true)
         currentEnabled = enabled
         currentBoostPercent = pct
@@ -99,7 +122,11 @@ object VolumeBoosterEngine {
                     if (currentEnabled && (currentBoostPercent > 100 || currentAiClarity)) {
                         attachToSession(0, currentBoostPercent, currentAiClarity)
                         registerPlaybackCallback(context.applicationContext)
-                        boostActivePlaybackSessions(context.applicationContext, currentBoostPercent, currentAiClarity)
+                        boostActivePlaybackSessions(
+                            context.applicationContext,
+                            currentBoostPercent,
+                            currentAiClarity
+                        )
                     }
                 }
             }
@@ -135,6 +162,13 @@ object VolumeBoosterEngine {
                     } catch (_: Exception) {
                     }
                 }
+                bassBoosts.remove(sessionId)?.let { bb ->
+                    try {
+                        bb.enabled = false
+                        bb.release()
+                    } catch (_: Exception) {
+                    }
+                }
             }
         }
     }
@@ -148,7 +182,7 @@ object VolumeBoosterEngine {
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val nextEnabled = enabledOverride ?: prefs.getBoolean(KEY_ENABLED, true)
-        val clamped = percent.coerceIn(100, 500)
+        val clamped = percent.coerceIn(100, MAX_BOOST_PERCENT)
         currentEnabled = nextEnabled
         currentBoostPercent = clamped
         currentAiClarity = aiClarity
@@ -165,7 +199,7 @@ object VolumeBoosterEngine {
                 "ok" to true,
                 "enabled" to false,
                 "boost_percent" to clamped,
-                "max_boost_percent" to 500,
+                "max_boost_percent" to MAX_BOOST_PERCENT,
                 "ai_clarity" to aiClarity,
                 "gain_db" to 0.0,
                 "active" to false,
@@ -180,7 +214,7 @@ object VolumeBoosterEngine {
                 "ok" to true,
                 "enabled" to true,
                 "boost_percent" to 100,
-                "max_boost_percent" to 500,
+                "max_boost_percent" to MAX_BOOST_PERCENT,
                 "ai_clarity" to false,
                 "gain_db" to 0.0,
                 "active" to false,
@@ -201,16 +235,16 @@ object VolumeBoosterEngine {
 
         val gainDb = percentToMillibels(clamped) / 100.0
         val msg = if (clamped <= 100 && aiClarity) {
-            "AI Clarity Ultra Pro (100%)"
+            "AI Clarity & Bass (100%)"
         } else {
             "Boosting $clamped% (+${"%.1f".format(gainDb)} dB)" +
-                if (aiClarity) " • AI Clarity Ultra Pro" else ""
+                if (aiClarity) " • AI Clarity & Bass" else ""
         }
         return mapOf(
             "ok" to true,
             "enabled" to true,
             "boost_percent" to clamped,
-            "max_boost_percent" to 500,
+            "max_boost_percent" to MAX_BOOST_PERCENT,
             "ai_clarity" to aiClarity,
             "gain_db" to gainDb,
             "active" to true,
@@ -246,7 +280,12 @@ object VolumeBoosterEngine {
                 val le = enhancers[sessionId] ?: LoudnessEnhancer(sessionId).also {
                     enhancers[sessionId] = it
                 }
-                le.setTargetGain(targetMb)
+                try {
+                    le.setTargetGain(targetMb)
+                } catch (_: Exception) {
+                    // Fallback clamp for strict OEM HALs capping targetGain around +18 dB
+                    le.setTargetGain(targetMb.coerceAtMost(1800))
+                }
                 le.enabled = (percent > 100)
                 enhancerReady = (percent <= 100) || (le.enabled && le.hasControl())
                 if (percent > 100 && !enhancerReady) {
@@ -263,6 +302,7 @@ object VolumeBoosterEngine {
             }
         }
 
+        var dynamicsReady = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 if (!aiClarity && percent <= 100) {
@@ -273,6 +313,7 @@ object VolumeBoosterEngine {
                         } catch (_: Exception) {
                         }
                     }
+                    releaseBassBoostForSession(sessionId)
                     return enhancerReady
                 }
                 val dp = dynamics[sessionId] ?: createDynamicsProcessor(sessionId)?.also {
@@ -280,9 +321,9 @@ object VolumeBoosterEngine {
                 }
                 if (dp != null) {
                     if (aiClarity) {
-                        applyClarityProfile(dp, percent)
+                        applyClarityAndBassProfile(dp, percent)
                     } else {
-                        // Raw boost > 100% without AI Clarity: keep ONLY brickwall limiter active
+                        // Raw boost > 100% without AI Clarity: keep ONLY brickwall anti-clipping limiter active
                         dp.setInputGainAllChannelsTo(0.0f)
                         dp.setPreEqAllChannelsTo(DynamicsProcessing.Eq(true, false, 10))
                         dp.setMbcAllChannelsTo(DynamicsProcessing.Mbc(true, false, 4))
@@ -292,26 +333,67 @@ object VolumeBoosterEngine {
                         )
                     }
                     dp.enabled = true
+                    dynamicsReady = true
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "DynamicsProcessing failed on session=$sessionId: ${e.message}")
+                dynamics.remove(sessionId)?.let { dp ->
+                    try {
+                        dp.release()
+                    } catch (_: Exception) {
+                    }
+                }
             }
         }
-        return enhancerReady
+
+        // BassBoost fallback if DynamicsProcessing is unavailable or failed on this OEM ROM
+        if (aiClarity && !dynamicsReady) {
+            attachBassBoostFallback(sessionId, percent)
+        } else {
+            releaseBassBoostForSession(sessionId)
+        }
+        return enhancerReady || dynamicsReady
+    }
+
+    private fun attachBassBoostFallback(sessionId: Int, percent: Int) {
+        try {
+            val bb = bassBoosts[sessionId] ?: BassBoost(0, sessionId).also {
+                bassBoosts[sessionId] = it
+            }
+            if (bb.strengthSupported) {
+                val t = ((percent - 100) / 800.0).coerceIn(0.0, 1.0)
+                val strength = (320 + t * 530).roundToInt().coerceIn(0, 1000).toShort()
+                bb.setStrength(strength)
+            }
+            bb.enabled = true
+        } catch (e: Exception) {
+            Log.w(TAG, "BassBoost fallback unavailable on session=$sessionId: ${e.message}")
+            releaseBassBoostForSession(sessionId)
+        }
+    }
+
+    private fun releaseBassBoostForSession(sessionId: Int) {
+        bassBoosts.remove(sessionId)?.let { bb ->
+            try {
+                bb.enabled = false
+                bb.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun createDynamicsProcessor(sessionId: Int): DynamicsProcessing? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         val config = DynamicsProcessing.Config.Builder(
             DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-            2,     // Full stereo
+            2,     // Stereo
             true,  // Pre-EQ enabled
             10,    // 10-Band Pre-EQ
             true,  // Multi-Band Compressor enabled
             4,     // 4-Band Adaptive MBC
             true,  // Post-EQ enabled
             4,     // 4-Band Post-EQ
-            true   // Brickwall Limiter enabled
+            true   // Brickwall Soft Limiter enabled
         ).build()
         return try {
             DynamicsProcessing(1000, sessionId, config)
@@ -320,27 +402,28 @@ object VolumeBoosterEngine {
         }
     }
 
-    private fun applyClarityProfile(dp: DynamicsProcessing, percent: Int) {
+    private fun applyClarityAndBassProfile(dp: DynamicsProcessing, percent: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-        val t = ((percent - 100) / 400.0f).coerceIn(0f, 1f)
-        val extraDb = (t * 3.0f).coerceIn(0f, 3.0f)
+        val t = ((percent - 100) / 800.0f).coerceIn(0f, 1f)
+        // Extra clean headroom scaled gently so 900% stays punchy & distortion-free
+        val extraDb = (1.5f + t * 2.5f).coerceIn(0f, 4.0f)
         dp.setInputGainAllChannelsTo(extraDb)
 
-        // Studio-grade 10-band Dynamic Pre-EQ:
-        // Anti-rattle sub-bass cut (75 Hz), +3.5 dB punchy 110 Hz warmth, -3.5 dB 280 Hz anti-mud carve,
-        // +5.5 dB crystal vocal clarity (2.2-3.5 kHz), +4.5 dB air/sparkle (9-12 kHz).
+        // Studio-grade 10-band AI Clarity & Bass Pre-EQ:
+        // Anti-rattle sub filter (70 Hz), warm punchy bass shelf (115 Hz), -3.2 dB 280 Hz anti-mud carve,
+        // +5.0 dB crystal vocal presence (2.2-3.5 kHz), de-ess notch (6.2 kHz), +4.0 dB airy highs (9.5-12 kHz).
         val preEq = DynamicsProcessing.Eq(true, true, 10)
         val preBands = arrayOf(
-            75f to (-3.2f - 1.6f * t),
-            110f to (2.6f + 0.9f * t),
+            70f to (-2.8f - 1.4f * t),
+            115f to (3.8f + 1.4f * t),
             280f to (-3.0f - 0.6f * t),
-            550f to -0.4f,
-            1100f to 0.8f,
-            2200f to (4.5f + 1.1f * t),
-            3500f to (4.0f + 1.2f * t),
-            6200f to (-1.2f - 1.0f * t),
-            9200f to (3.8f + 0.7f * t),
-            12000f to (3.4f + 0.8f * t)
+            550f to -0.3f,
+            1100f to 0.9f,
+            2200f to (4.4f + 1.0f * t),
+            3500f to (4.0f + 1.0f * t),
+            6200f to (-1.3f - 0.9f * t),
+            9500f to (3.6f + 0.7f * t),
+            12000f to (3.2f + 0.8f * t)
         )
         for (i in preBands.indices) {
             val (freq, gainDb) = preBands[i]
@@ -352,36 +435,36 @@ object VolumeBoosterEngine {
         }
         dp.setPreEqAllChannelsTo(preEq)
 
-        // 4-band Adaptive Multiband Compressor with boost-proportional makeup gain
-        val makeupBoost = (2.2f + 1.8f * t).coerceIn(2.2f, 4.0f)
+        // 4-band Adaptive Multiband Compressor with warm punchy low end & clean vocals
+        val makeupBoost = (2.0f + 1.8f * t).coerceIn(2.0f, 3.8f)
         val mbc = DynamicsProcessing.Mbc(true, true, 4)
         val mbcCutoffs = floatArrayOf(220f, 1200f, 4500f, 20000f)
-        val mbcAtk = floatArrayOf(5f, 3f, 2.5f, 2f)
-        val mbcRel = floatArrayOf(110f, 90f, 80f, 65f)
+        val mbcAtk = floatArrayOf(6f, 3.5f, 2.5f, 2f)
+        val mbcRel = floatArrayOf(120f, 95f, 80f, 65f)
         for (i in mbcCutoffs.indices) {
             mbc.getBand(i).apply {
                 isEnabled = true
                 cutoffFrequency = mbcCutoffs[i]
                 attackTime = mbcAtk[i]
                 releaseTime = mbcRel[i]
-                ratio = 1.75f
-                threshold = -7.0f
+                ratio = if (i == 0) 2.1f else 1.75f
+                threshold = -7.5f
                 kneeWidth = 5f
-                noiseGateThreshold = -70f
+                noiseGateThreshold = -72f
                 expanderRatio = 1f
                 preGain = 0f
-                postGain = makeupBoost
+                postGain = if (i == 0) makeupBoost + 0.6f else makeupBoost
             }
         }
         dp.setMbcAllChannelsTo(mbc)
 
-        // 4-band Post-EQ final polish for crisp vocals & clean highs
+        // 4-band Post-EQ final polish for crisp vocals & full bass
         val postEq = DynamicsProcessing.Eq(true, true, 4)
         val postBands = arrayOf(
-            120f to (-0.8f - 0.5f * t),
+            120f to (0.8f + 0.6f * t),
             1000f to 0.4f,
-            2400f to (1.0f + 0.7f * t),
-            10000f to (-0.7f - 0.6f * t)
+            2500f to (1.0f + 0.6f * t),
+            10000f to (-0.6f - 0.5f * t)
         )
         for (i in postBands.indices) {
             val (freq, gainDb) = postBands[i]
@@ -393,7 +476,7 @@ object VolumeBoosterEngine {
         }
         dp.setPostEqAllChannelsTo(postEq)
 
-        // Brickwall soft limiter at -0.35 dB prevents clipping while keeping 500% audio clean
+        // Strict brickwall soft limiter at -0.35 dB prevents clipping even at 900%
         val limiter = DynamicsProcessing.Limiter(true, true, 0, 1.5f, 75f, 10f, -0.35f, 0f)
         dp.setLimiterAllChannelsTo(limiter)
     }
@@ -422,8 +505,7 @@ object VolumeBoosterEngine {
     }
 
     private fun boostActivePlaybackSessions(appCtx: Context, percent: Int, aiClarity: Boolean): Int {
-        // Session 0 + ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION handle media sessions cleanly without @SystemApi reflection
-        return if (enhancers.containsKey(0) || dynamics.containsKey(0)) 1 else 0
+        return if (enhancers.containsKey(0) || dynamics.containsKey(0) || bassBoosts.containsKey(0)) 1 else 0
     }
 
     private fun releaseAll(appCtx: Context) {
@@ -458,6 +540,15 @@ object VolumeBoosterEngine {
                 }
             }
             dynamics.clear()
+
+            bassBoosts.values.forEach { bb ->
+                try {
+                    bb.enabled = false
+                    bb.release()
+                } catch (_: Exception) {
+                }
+            }
+            bassBoosts.clear()
         }
     }
 }

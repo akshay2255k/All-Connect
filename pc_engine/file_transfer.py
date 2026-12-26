@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import struct
 import threading
@@ -150,10 +151,13 @@ class TransferKeyStore:
 
     def _save(self) -> None:
         try:
-            self.store_path.write_text(
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.store_path.with_suffix(".tmp")
+            tmp.write_text(
                 json.dumps(self._keys, indent=2),
                 encoding="utf-8",
             )
+            os.replace(tmp, self.store_path)
         except OSError:
             pass
 
@@ -1201,6 +1205,16 @@ class FileTransferServer:
                     raise ValueError("Expected file_start packet")
 
                 raw_name = str(file_meta.get("name", f"file_{file_idx}"))
+                expected_file_size = int(file_meta.get("size", 0) or 0)
+                if expected_file_size > 0:
+                    try:
+                        free_bytes = shutil.disk_usage(self.save_dir).free
+                        if free_bytes < expected_file_size + (16 * 1024 * 1024):
+                            raise OSError("Insufficient disk space on PC")
+                    except OSError:
+                        raise
+                    except Exception:
+                        pass
                 use_dual = bool(file_meta.get("dual", False)) and session.secondary_alive
                 safe_name = sanitize_filename(raw_name, file_idx)
                 final_path = unique_destination_path(self.save_dir, safe_name)
@@ -1261,10 +1275,15 @@ class FileTransferServer:
                             self._check_slot_done(session, slot)
                             break
 
-                await slot.done_event.wait()
+                await asyncio.wait_for(slot.done_event.wait(), timeout=60.0)
 
                 session.open_files.pop(file_idx, None)
                 await asyncio.to_thread(slot.fh.close)
+                if expected_file_size > 0 and slot.bytes_written != expected_file_size:
+                    slot.part_path.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"Incomplete file transfer ({slot.bytes_written}/{expected_file_size} bytes)"
+                    )
                 slot.part_path.replace(slot.final_path)
                 files_received += 1
 

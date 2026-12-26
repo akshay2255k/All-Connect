@@ -74,6 +74,13 @@ static void WINAPI ServiceMain(DWORD, LPWSTR*) {
 
     ReportStatus(SERVICE_RUNNING, NO_ERROR, 0);
 
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+
     std::wstring exeDir = GetExeDir();
     while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
         STARTUPINFOW si = {};
@@ -84,6 +91,7 @@ static void WINAPI ServiceMain(DWORD, LPWSTR*) {
 
         std::wstring mutableCmd = cmd;
         if (CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, exeDir.c_str(), &si, &pi)) {
+            if (hJob) AssignProcessToJobObject(hJob, pi.hProcess);
             g_childProcess = pi.hProcess;
             HANDLE waits[2] = { g_stopEvent, pi.hProcess };
             DWORD res = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
@@ -95,6 +103,7 @@ static void WINAPI ServiceMain(DWORD, LPWSTR*) {
         if (WaitForSingleObject(g_stopEvent, 3000) == WAIT_OBJECT_0) break;
     }
 
+    if (hJob) CloseHandle(hJob);
     if (g_stopEvent) CloseHandle(g_stopEvent);
     ReportStatus(SERVICE_STOPPED, NO_ERROR, 0);
 }

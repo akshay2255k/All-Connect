@@ -28,7 +28,10 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
   final FocusNode _keyFocusNode = FocusNode();
 
   _PcTouchMode _mode = _PcTouchMode.tap;
-  bool _isLandscape = true;
+  bool _isLandscape = false;
+  bool _disposed = false;
+  bool _syncingCinema = false;
+  Offset? _lastDragNorm;
   bool _hdQuality = true;
   bool _hudVisible = true;
   bool _keyboardOpen = false;
@@ -89,11 +92,16 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
       maxWidth: _hdQuality ? 1280 : 854,
       quality: _hdQuality ? 62 : 48,
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncVlcCinema());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
+      _syncVlcCinema();
+    });
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _indicatorTimer?.cancel();
     widget.connection.removeListener(_onConnectionUpdated);
     _vlcPlayingSub?.cancel();
@@ -181,7 +189,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
       await platform.setProperty('network-timeout', '15');
     }
 
-    if (!mounted) {
+    if (!mounted || _disposed) {
       _vlcController = null;
       _vlcPlayer = null;
       unawaited(player.dispose());
@@ -279,6 +287,9 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
   }
 
   void _syncVlcCinema() {
+    if (_syncingCinema || _disposed) return;
+    _syncingCinema = true;
+    try {
     final c = widget.connection;
     final streamUrl = c.activeVlcCinemaStreamUrl;
     final cinemaReady = c.isOnline &&
@@ -378,6 +389,9 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
         _lastRemoteVlcState = '';
         unawaited(_vlcPlayer?.stop());
       }
+    }
+    } finally {
+      _syncingCinema = false;
     }
   }
 
@@ -906,6 +920,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                                         final (nx, ny) = _normalize(
                                             d.localPosition, boxSize);
                                         if (_mode == _PcTouchMode.drag) {
+                                          _lastDragNorm = Offset(nx, ny);
                                           final now = DateTime.now();
                                           if (now
                                                   .difference(_lastMoveSent)
@@ -942,10 +957,12 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                                     : null,
                                 onPanEnd: _mode == _PcTouchMode.drag
                                     ? (_) {
+                                        final endPos = _lastDragNorm;
+                                        _lastDragNorm = null;
                                         widget.connection.sendPcScreenInput({
                                           'cmd': 'mouse_button',
-                                          'nx': 0.5,
-                                          'ny': 0.5,
+                                          'nx': endPos?.dx ?? 0.5,
+                                          'ny': endPos?.dy ?? 0.5,
                                           'button': 'left',
                                           'state': 'up',
                                         });

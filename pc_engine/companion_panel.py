@@ -61,10 +61,6 @@ def is_foreground_fullscreen() -> bool:
         rect = wintypes.RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return False
-        sw = user32.GetSystemMetrics(0)
-        sh = user32.GetSystemMetrics(1)
-        w = rect.right - rect.left
-        h = rect.bottom - rect.top
         # Exclude desktop/shell windows and normal maximized windows (with caption/thickframe)
         cls_buf = ctypes.create_unicode_buffer(64)
         user32.GetClassNameW(hwnd, cls_buf, 64)
@@ -76,6 +72,33 @@ def is_foreground_fullscreen() -> bool:
         style = user32.GetWindowLongW(hwnd, GWL_STYLE)
         if (style & WS_CAPTION) == WS_CAPTION or (style & WS_THICKFRAME):
             return False
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        MONITOR_DEFAULTTONEAREST = 2
+        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                mr = mi.rcMonitor
+                return (
+                    rect.left <= mr.left
+                    and rect.top <= mr.top
+                    and rect.right >= mr.right
+                    and rect.bottom >= mr.bottom
+                )
+
+        sw = user32.GetSystemMetrics(0)
+        sh = user32.GetSystemMetrics(1)
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
         return rect.left <= 0 and rect.top <= 0 and w >= sw and h >= sh
     except Exception:
         return False
@@ -152,7 +175,7 @@ class CompanionPanelManager:
             if not alive:
                 self._open_expected = False
                 return False
-        return PANEL_OPEN_FLAG.is_file() or self._open_expected
+        return PANEL_OPEN_FLAG.is_file()
 
     def toggle(self) -> bool:
         if is_foreground_fullscreen():

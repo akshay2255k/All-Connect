@@ -1,277 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
 
-import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../services/mobile_pack_store.dart';
 import '../theme/mobile_glass_theme.dart';
 
-class MobileFeaturePack {
-  final String id;
-  final String name;
-  final String version;
-  final String description;
-  final String whereToAccessMobile;
-  final IconData icon;
-  final int catalogSizeBytes;
-  final String downloadUrl;
-  final String expectedSha256;
-  final bool downloaded;
-  final int installedSizeBytes;
-
-  const MobileFeaturePack({
-    required this.id,
-    required this.name,
-    required this.version,
-    required this.description,
-    required this.whereToAccessMobile,
-    required this.icon,
-    required this.catalogSizeBytes,
-    required this.downloadUrl,
-    required this.expectedSha256,
-    required this.downloaded,
-    required this.installedSizeBytes,
-  });
-
-  String get sizeLabel {
-    final bytes = downloaded && installedSizeBytes > 0
-        ? installedSizeBytes
-        : catalogSizeBytes;
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-  }
-
-  MobileFeaturePack copyWith({
-    bool? downloaded,
-    int? installedSizeBytes,
-  }) {
-    return MobileFeaturePack(
-      id: id,
-      name: name,
-      version: version,
-      description: description,
-      whereToAccessMobile: whereToAccessMobile,
-      icon: icon,
-      catalogSizeBytes: catalogSizeBytes,
-      downloadUrl: downloadUrl,
-      expectedSha256: expectedSha256,
-      downloaded: downloaded ?? this.downloaded,
-      installedSizeBytes: installedSizeBytes ?? this.installedSizeBytes,
-    );
-  }
-}
-
-class MobilePackStore {
-  static const _storage = FlutterSecureStorage();
-  static const _stateKey = 'additional_packs_state_v1';
-  static const _channel = MethodChannel('all_connect/native');
-  static final ValueNotifier<int> packStoreTick = ValueNotifier<int>(0);
-
-  static const List<MobileFeaturePack> _catalog = [
-    MobileFeaturePack(
-      id: 'volume_booster',
-      name: 'Volume Booster',
-      version: '4.1.0',
-      description:
-          'Built-in AI Clarity Ultra engine! Boost your phone audio output cleanly up to 500% '
-          'with 10-band Dynamic EQ, 4-band adaptive compression, vocal presence, and brickwall anti-clipping.',
-      whereToAccessMobile: 'Open Media & Volume → scroll to Self Boost at the bottom',
-      icon: Icons.volume_up_rounded,
-      catalogSizeBytes: 113519,
-      downloadUrl:
-          'https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v4.1.0/volume_booster_pack.zip',
-      expectedSha256:
-          'f21c41a6908c71b4d131375ce159b86687ae698fd719ca8d609b6390c0aa761b',
-      downloaded: false,
-      installedSizeBytes: 0,
-    ),
-  ];
-
-  static Future<Directory> _packsRoot() async {
-    String basePath;
-    try {
-      final filesDir =
-          await _channel.invokeMethod<String>('getPersistentDataDir');
-      if (filesDir != null && filesDir.isNotEmpty) {
-        basePath = filesDir;
-      } else {
-        basePath = Directory.systemTemp.path;
-      }
-    } catch (_) {
-      basePath = Directory.systemTemp.path;
-    }
-    final root = Directory('$basePath/additional_packs');
-    if (!await root.exists()) {
-      await root.create(recursive: true);
-    }
-    return root;
-  }
-
-  static Future<int> _dirSize(Directory dir) async {
-    if (!await dir.exists()) return 0;
-    var total = 0;
-    await for (final e in dir.list(recursive: true, followLinks: false)) {
-      if (e is File) {
-        try {
-          total += await e.length();
-        } catch (_) {}
-      }
-    }
-    return total;
-  }
-
-  static Future<Map<String, dynamic>> _readState() async {
-    try {
-      final raw = await _storage.read(key: _stateKey);
-      if (raw != null && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          return Map<String, dynamic>.from(decoded);
-        }
-      }
-    } catch (_) {}
-    return <String, dynamic>{};
-  }
-
-  static Future<void> _writeState(Map<String, dynamic> state) async {
-    await _storage.write(key: _stateKey, value: jsonEncode(state));
-  }
-
-  static Future<List<MobileFeaturePack>> loadPacks() async {
-    final root = await _packsRoot();
-    final state = await _readState();
-    final out = <MobileFeaturePack>[];
-    for (final item in _catalog) {
-      final packDir = Directory('${root.path}/${item.id}');
-      final entry = state[item.id];
-      final exists = await packDir.exists();
-      final installedVer = (entry is Map ? entry['version']?.toString() : null) ?? '0.0.0';
-      // Auto-upgrade guard: prompt 1-tap upgrade when older v1.0.0 pack is installed.
-      final downloaded = entry is Map &&
-          entry['active'] == true &&
-          exists &&
-          installedVer == item.version;
-      final size = downloaded ? await _dirSize(packDir) : 0;
-      out.add(item.copyWith(downloaded: downloaded, installedSizeBytes: size));
-    }
-    return out;
-  }
-
-  static Future<bool> isPackInstalled(String packId) async {
-    final packs = await loadPacks();
-    return packs.any((p) => p.id == packId && p.downloaded);
-  }
-
-  static Future<MobileFeaturePack> installPack(
-    MobileFeaturePack pack, {
-    void Function(double progress)? onProgress,
-  }) async {
-    final root = await _packsRoot();
-    final packDir = Directory('${root.path}/${pack.id}');
-    final tmpZip = File('${root.path}/.${pack.id}.tmp.zip');
-    IOSink? sink;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
-    try {
-      onProgress?.call(0.05);
-      final req = await client.getUrl(Uri.parse(pack.downloadUrl));
-      req.headers.set(HttpHeaders.userAgentHeader, 'AllConnect-Android-Packs/1.0');
-      final resp = await req.close().timeout(const Duration(seconds: 20));
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        throw HttpException('Cloud download failed (HTTP ${resp.statusCode})');
-      }
-      final expectedTotal =
-          resp.contentLength > 0 ? resp.contentLength : pack.catalogSizeBytes;
-
-      if (await tmpZip.exists()) await tmpZip.delete();
-      sink = tmpZip.openWrite();
-      final hashSink = Sha256().newHashSink();
-      var received = 0;
-
-      await for (final chunk in resp.timeout(const Duration(seconds: 25))) {
-        sink.add(chunk);
-        hashSink.add(chunk);
-        received += chunk.length;
-        if (expectedTotal > 0) {
-          onProgress?.call((received / expectedTotal).clamp(0.05, 0.90));
-        }
-      }
-      await sink.flush();
-      await sink.close();
-      sink = null;
-      hashSink.close();
-
-      if (received <= 0) {
-        throw const FormatException('Downloaded pack archive is empty.');
-      }
-      final digest = await hashSink.hash();
-      final actualSha =
-          digest.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-      if (pack.expectedSha256.isNotEmpty &&
-          actualSha != pack.expectedSha256.toLowerCase()) {
-        throw const FormatException('Pack SHA-256 verification failed.');
-      }
-
-      if (await packDir.exists()) {
-        await packDir.delete(recursive: true);
-      }
-      await packDir.create(recursive: true);
-
-      final extracted = await _channel.invokeMethod<bool>('extractZip', {
-        'zipPath': tmpZip.path,
-        'destDir': packDir.path,
-      });
-      if (extracted != true) {
-        throw const FileSystemException('Failed to extract downloaded pack.');
-      }
-
-      onProgress?.call(1.0);
-      final state = await _readState();
-      state[pack.id] = {
-        'active': true,
-        'version': pack.version,
-        'installed_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
-        'source': 'cloud',
-      };
-      await _writeState(state);
-      final size = await _dirSize(packDir);
-      packStoreTick.value++;
-      return pack.copyWith(downloaded: true, installedSizeBytes: size);
-    } finally {
-      try {
-        await sink?.close();
-      } catch (_) {}
-      try {
-        if (await tmpZip.exists()) await tmpZip.delete();
-      } catch (_) {}
-      client.close(force: true);
-    }
-  }
-
-  static Future<(MobileFeaturePack, int)> uninstallPack(
-    MobileFeaturePack pack,
-  ) async {
-    if (pack.id == 'volume_booster') {
-      try {
-        await _channel.invokeMethod<bool>('resetVolumeBooster');
-      } catch (_) {}
-    }
-    final root = await _packsRoot();
-    final packDir = Directory('${root.path}/${pack.id}');
-    final freed = await _dirSize(packDir);
-    if (await packDir.exists()) {
-      await packDir.delete(recursive: true);
-    }
-    final state = await _readState();
-    state.remove(pack.id);
-    await _writeState(state);
-    packStoreTick.value++;
-    return (pack.copyWith(downloaded: false, installedSizeBytes: 0), freed);
-  }
-}
+export '../services/mobile_pack_store.dart';
 
 class AdditionalFeaturesScreen extends StatefulWidget {
   const AdditionalFeaturesScreen({super.key});
@@ -288,11 +22,14 @@ class _AdditionalFeaturesScreenState extends State<AdditionalFeaturesScreen> {
   @override
   void initState() {
     super.initState();
-    unawaited(_load());
+    unawaited(_load(refreshRemote: true));
   }
 
-  Future<void> _load() async {
-    final packs = await MobilePackStore.loadPacks();
+  Future<void> _load({bool refreshRemote = false}) async {
+    if (refreshRemote && mounted) {
+      setState(() => _loading = true);
+    }
+    final packs = await MobilePackStore.loadPacks(refreshRemote: refreshRemote);
     if (!mounted) return;
     setState(() {
       _packs = packs;
@@ -318,7 +55,16 @@ class _AdditionalFeaturesScreenState extends State<AdditionalFeaturesScreen> {
     final downloaded = _packs.where((item) => item.downloaded).toList();
 
     return LiquidGlassScaffold(
-      appBar: const LiquidGlassAppBar(title: 'Additional Features'),
+      appBar: LiquidGlassAppBar(
+        title: 'Additional Features',
+        actions: [
+          IconButton(
+            tooltip: 'Refresh cloud catalog',
+            onPressed: _loading ? null : () => _load(refreshRemote: true),
+            icon: Icon(Icons.refresh_rounded, color: p.textPrimary),
+          ),
+        ],
+      ),
       body: _loading
           ? Center(child: CircularProgressIndicator(color: p.primary))
           : ListView(
@@ -439,6 +185,9 @@ class _MobilePackTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = MobileGlassPalette.of(context);
     final accent = pack.downloaded ? p.onlineColor : p.primary;
+    final badge = pack.updateAvailable
+        ? 'Update Available'
+        : (pack.downloaded ? 'Active' : 'Available');
     return LiquidGlassCard(
       padding: const EdgeInsets.all(14),
       borderRadius: 16,
@@ -472,7 +221,7 @@ class _MobilePackTile extends StatelessWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    'v${pack.version} • ${pack.sizeLabel} • ${pack.downloaded ? "Active" : "Available"}',
+                    'v${pack.version} • ${pack.sizeLabel} • $badge',
                     style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                   ),
                 ],
@@ -738,7 +487,9 @@ class _FeaturePackDetailScreenState extends State<_FeaturePackDetailScreen> {
                           onPressed: _busy ? null : _download,
                           icon: const Icon(Icons.download_rounded),
                           label: Text(
-                            _busy ? 'Downloading... $pct%' : 'Download',
+                            _busy
+                                ? 'Downloading... $pct%'
+                                : (_pack.updateAvailable ? 'Update' : 'Download'),
                             style: const TextStyle(fontWeight: FontWeight.w800),
                           ),
                         ),

@@ -35,7 +35,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from firebase_sync import publish_boot_status
-from global_tunnel import DEFAULT_FIREBASE_DB_URL, find_cloudflared_executable
+from global_tunnel import DEFAULT_FIREBASE_DB_URL, find_cloudflared_executable, is_valid_trycloudflare_host
 from security import effective_client_ip, verify_hmac_signature
 
 
@@ -477,7 +477,9 @@ class UnlockVaultStore:
             }
             meta_file = self.vault_dir.parent / "unlock_meta.json"
             meta_file.parent.mkdir(parents=True, exist_ok=True)
-            meta_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp_file = meta_file.with_suffix(".tmp")
+            tmp_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_file, meta_file)
         except Exception:
             pass
 
@@ -741,7 +743,10 @@ class UnlockChallengeProtocol:
         if mode == "ecdsa_hello":
             reply, ch = self.handle_hello(peer_ip, dev_id)
             if ch is None:
-                return 403, {"ok": False, "error": reply.get("error", "Rejected")}
+                err_msg = str(reply.get("error", "Rejected"))
+                err_low = err_msg.lower()
+                code = 429 if ("locked" in err_low or "too many" in err_low or "wait" in err_low) else 403
+                return code, {"ok": False, "error": err_msg}
             ch_id = secrets.token_urlsafe(16)
             now_v = self.clock_fn()
             with self._lock:
@@ -950,15 +955,48 @@ class UnlockTcpServer:
                 apo_dir.mkdir(parents=True, exist_ok=True)
                 if act == "upgrade":
                     import shutil
-                    dll_src = Path(str((body_json or {}).get("dll_source", "")).strip())
-                    scripts_src = Path(str((body_json or {}).get("scripts_dir", "")).strip())
-                    if dll_src.is_file():
-                        shutil.copy2(dll_src, apo_dir / "AllConnectAudioAPO.dll")
-                    if scripts_src.is_dir():
-                        for sname in ("register_audio_apo.ps1", "unregister_audio_apo.ps1"):
-                            sp = scripts_src / sname
-                            if sp.is_file():
-                                shutil.copy2(sp, apo_dir / sname)
+                    raw_dll = str((body_json or {}).get("dll_source", "")).strip()
+                    if not raw_dll:
+                        await self._send_http_json(writer, 400, {"ok": False, "error": "Missing dll_source"})
+                        return
+                    try:
+                        dll_src = Path(raw_dll)
+                        if dll_src.is_symlink():
+                            await self._send_http_json(writer, 403, {"ok": False, "error": "Symlink DLL source rejected"})
+                            return
+                        resolved_dll = dll_src.resolve(strict=True)
+                        norm_dll = str(resolved_dll).lower().replace("/", "\\")
+                        expected_suffix = "\\appdata\\local\\allconnect\\additional_packs\\volume_booster\\allconnectaudioapo.dll"
+                        if not norm_dll.endswith(expected_suffix) or not (norm_dll.startswith("c:\\users\\") or "\\users\\" in norm_dll):
+                            await self._send_http_json(writer, 403, {"ok": False, "error": "Untrusted DLL source path"})
+                            return
+                        with open(resolved_dll, "rb") as fh:
+                            if fh.read(2) != b"MZ":
+                                await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid PE header"})
+                                return
+                        dst_dll = apo_dir / "AllConnectAudioAPO.dll"
+                        if dst_dll.exists():
+                            try:
+                                dst_dll.rename(apo_dir / f"AllConnectAudioAPO.dll.old.{int(time.time())}")
+                            except OSError:
+                                try:
+                                    subprocess.run(
+                                        ["net", "stop", "audiosrv"],
+                                        capture_output=True,
+                                        timeout=10,
+                                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                                    )
+                                except Exception:
+                                    pass
+                                if dst_dll.exists():
+                                    try:
+                                        dst_dll.rename(apo_dir / f"AllConnectAudioAPO.dll.old.{int(time.time())}")
+                                    except OSError:
+                                        pass
+                        shutil.copy2(resolved_dll, dst_dll)
+                    except Exception as exc:
+                        await self._send_http_json(writer, 400, {"ok": False, "error": f"DLL staging failed: {exc}"})
+                        return
                 script_name = "register_audio_apo.ps1" if act in ("enable", "upgrade") else "unregister_audio_apo.ps1"
                 script = apo_dir / script_name
                 if not script.is_file():
@@ -1005,6 +1043,28 @@ class UnlockTcpServer:
                     await self._send_http_json(writer, 500, {"ok": False, "error": str(exc)})
                 return
 
+            if method == "POST" and clean_path == "/internal/unpair-cleanup":
+                is_strict_local = (
+                    peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                    and "cf-connecting-ip" not in headers
+                    and "x-forwarded-for" not in headers
+                )
+                if not is_strict_local:
+                    await self._send_http_json(writer, 403, {"ok": False, "error": "Forbidden"})
+                    return
+                removed: list[str] = []
+                for fname in ("unlock_devices.json", "unlock_hmac_devices.json"):
+                    fpath = self.store.vault_dir / fname
+                    try:
+                        if fpath.exists():
+                            fpath.unlink()
+                            removed.append(fname)
+                    except Exception:
+                        pass
+                self.store.write_public_meta()
+                await self._send_http_json(writer, 200, {"ok": True, "removed": removed})
+                return
+
             if method == "POST" and clean_path == "/unlock":
                 try:
                     body_json = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
@@ -1042,11 +1102,11 @@ class UnlockTcpServer:
             if not first_line or len(first_line) > 8192:
                 return
 
-            if first_line.startswith((b"GET ", b"POST ", b"HEAD ", b"PUT ")):
-                await self._handle_http_request(first_line, peer_ip, reader, writer)
+            if not is_allowed_lan_ip(peer_ip):
                 return
 
-            if not is_allowed_lan_ip(peer_ip):
+            if first_line.startswith((b"GET ", b"POST ", b"HEAD ", b"PUT ")):
+                await self._handle_http_request(first_line, peer_ip, reader, writer)
                 return
 
             line: bytes | None = first_line
@@ -1232,7 +1292,11 @@ class _BootTunnelSupervisor:
                             **kw,
                         )
                         _log_unlock("Pre-login boot tunnel started -> 127.0.0.1:8769")
+                        self._boot_started_at = time.monotonic()
                         asyncio.create_task(self._read_boot_url(self._proc))
+                elif not self._boot_url and (time.monotonic() - getattr(self, "_boot_started_at", 0.0)) > 25.0:
+                    _log_unlock("Boot tunnel startup watchdog expired (25s); restarting boot tunnel.")
+                    await asyncio.to_thread(self._kill_proc)
                 elif self._boot_url and not self._boot_published:
                     await asyncio.to_thread(self._publish_boot, self._boot_url, True)
                 await asyncio.sleep(5.0)
@@ -1253,7 +1317,7 @@ class _BootTunnelSupervisor:
             if announced:
                 continue
             m = _TRY_CF_RE.search(line)
-            if m:
+            if m and is_valid_trycloudflare_host(m.group(1)):
                 announced = True
                 self._boot_url = f"https://{m.group(1)}"
                 _log_unlock(f"Pre-login boot tunnel ready: {self._boot_url}")

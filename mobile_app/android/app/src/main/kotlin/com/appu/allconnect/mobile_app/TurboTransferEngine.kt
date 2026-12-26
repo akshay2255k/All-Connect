@@ -207,8 +207,7 @@ object TurboTransferEngine {
         return try {
             val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
-            plugged == BatteryManager.BATTERY_PLUGGED_USB ||
-                plugged == BatteryManager.BATTERY_PLUGGED_AC
+            plugged == BatteryManager.BATTERY_PLUGGED_USB
         } catch (_: Exception) {
             false
         }
@@ -624,7 +623,7 @@ object TurboTransferEngine {
 
     internal fun readFullChunk(stream: InputStream, buffer: ByteArray): Int {
         var total = 0
-        while (total < buffer.size) {
+        while (total < buffer.size && !isCancelled) {
             val read = stream.read(buffer, total, buffer.size - total)
             if (read == -1) break
             total += read
@@ -1181,9 +1180,10 @@ object TurboTransferEngine {
                 )
             )
         } finally {
+            if (batchId.isNotBlank()) batchTargetDirs.remove(batchId)
             isTransferRunning = false
-            activeSocket = null
-            secondarySocket = null
+            if (activeSocket === primarySock) activeSocket = null
+            if (secondarySocket === usbSock) secondarySocket = null
             try {
                 usbSock?.close()
             } catch (_: Exception) {
@@ -1205,7 +1205,31 @@ object TurboTransferEngine {
     ) {
         if (batchId.isBlank()) return
 
-        val config = loadConfig(context) ?: return
+        val config = loadConfig(context)
+        if (config == null) {
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "receive",
+                    batchId = batchId,
+                    status = "error",
+                    fileName = "",
+                    currentIndex = 0,
+                    totalFiles = 1,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = 0L,
+                    batchBytesSent = 0L,
+                    batchTotalBytes = 0L,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = 0,
+                    percent = 0,
+                    mode = "Single Channel",
+                    message = "Transfer configuration missing; reconnect to PC"
+                )
+            )
+            return
+        }
         val keyBytes = try {
             Base64.decode(config.transferKeyB64, Base64.DEFAULT)
         } catch (_: Exception) {
@@ -1248,7 +1272,7 @@ object TurboTransferEngine {
                 )
             )
 
-            val direct = tryOpenDirectTcpSocket(config)
+            val direct = if (config.connectionMode == "global") null else tryOpenDirectTcpSocket(config)
             if (direct == null) {
                 if (config.globalWsUrl.isNotBlank()) {
                     GlobalWsTransfer.receiveFiles(
@@ -1588,9 +1612,10 @@ object TurboTransferEngine {
                 )
             )
         } finally {
+            if (batchId.isNotBlank()) batchTargetDirs.remove(batchId)
             isTransferRunning = false
-            activeSocket = null
-            secondarySocket = null
+            if (activeSocket === primarySock) activeSocket = null
+            if (secondarySocket === usbSock) secondarySocket = null
             try {
                 usbSock?.close()
             } catch (_: Exception) {

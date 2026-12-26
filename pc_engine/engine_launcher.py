@@ -33,7 +33,7 @@ def main() -> int:
     parser.add_argument(
         "--mode",
         default="server",
-        choices=("server", "unlock-service", "popup", "companion-panel", "multi-app", "system-setup", "unlock-setup"),
+        choices=("server", "unlock-service", "popup", "transfer-popup", "companion-panel", "multi-app", "system-setup", "unlock-setup"),
     )
     args, remaining = parser.parse_known_args(sys.argv[1:])
     sys.argv = [sys.argv[0], *remaining]
@@ -47,6 +47,10 @@ def main() -> int:
 
         notification_popup.run_cli_main()
         return 0
+    if args.mode == "transfer-popup":
+        import transfer_popup
+
+        return int(transfer_popup.run_transfer_popup_ui_main() or 0)
     if args.mode == "companion-panel":
         import companion_panel
 

@@ -14,10 +14,14 @@ binaries = []
 datas = [
     (str(ENGINE_DIR / "assets" / "notif_icons"), "assets/notif_icons"),
 ]
+if ICON_PATH.is_file():
+    datas.append((str(ICON_PATH), "assets"))
 hiddenimports = [
     "engine_launcher",
     "server",
     "adaptive_ai",
+    "adaptive_ml",
+    "plugin_loader",
     "unlock_service",
     "notification_popup",
     "companion_panel",

@@ -239,7 +239,16 @@ public:
 
     void SetStreamActive(bool active) {
         if (!EnsureOpen()) return;
-        InterlockedExchange(&m_view->stream_active, active ? 1 : 0);
+        if (active) {
+            InterlockedIncrement(&m_activeStreams);
+            InterlockedExchange(&m_view->stream_active, 1);
+        } else {
+            LONG rem = InterlockedDecrement(&m_activeStreams);
+            if (rem <= 0) {
+                InterlockedExchange(&m_activeStreams, 0);
+                InterlockedExchange(&m_view->stream_active, 0);
+            }
+        }
     }
 
     bool TryCopyLiveRgbFrame(std::vector<uint8_t>& rgbOut) {
@@ -283,6 +292,7 @@ public:
 private:
     HANDLE m_hMap = nullptr;
     AllConnectVCamShm* m_view = nullptr;
+    volatile LONG m_activeStreams = 0;
 };
 
 // Forward declarations
@@ -437,6 +447,7 @@ VCamStream::VCamStream(VCamSource* source, IMFStreamDescriptor* sd, ShmBridge* s
     : m_source(source), m_sd(sd), m_shm(shm) {
     DllAddRef();
     InitializeCriticalSection(&m_cs);
+    if (m_source) reinterpret_cast<IUnknown*>(m_source)->AddRef();
     if (m_sd) m_sd->AddRef();
     MFCreateEventQueue(&m_eventQueue);
     BuildPlaceholderNv12(m_placeholderNv12);
@@ -445,6 +456,10 @@ VCamStream::VCamStream(VCamSource* source, IMFStreamDescriptor* sd, ShmBridge* s
 VCamStream::~VCamStream() {
     if (m_eventQueue) m_eventQueue->Release();
     if (m_sd) m_sd->Release();
+    if (m_source) {
+        reinterpret_cast<IUnknown*>(m_source)->Release();
+        m_source = nullptr;
+    }
     DeleteCriticalSection(&m_cs);
     DllRelease();
 }
@@ -553,7 +568,6 @@ HRESULT VCamStream::StopStream() {
 HRESULT VCamStream::ShutdownStream() {
     EnterCriticalSection(&m_cs);
     m_shutdown = true;
-    m_source = nullptr;
     if (m_eventQueue) m_eventQueue->Shutdown();
     LeaveCriticalSection(&m_cs);
     return S_OK;

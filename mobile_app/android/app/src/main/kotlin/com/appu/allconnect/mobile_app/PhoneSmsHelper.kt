@@ -3,6 +3,7 @@ package com.appu.allconnect.mobile_app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.graphics.Bitmap
@@ -714,13 +715,27 @@ object PhoneSmsHelper {
                 imageBytes = if (cleanImg.isNotEmpty()) Base64.decode(cleanImg, Base64.DEFAULT) else null,
                 imageMime = imageMime.ifBlank { "image/jpeg" }
             )
-            val pduFile = File(context.cacheDir, "out_mms_${System.currentTimeMillis()}.pdu")
+            val mmsDir = File(context.cacheDir, "mms_pdu").apply { mkdirs() }
+            val cutoff = System.currentTimeMillis() - 3600_000L
+            mmsDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("out_mms_") && f.lastModified() < cutoff) {
+                    try { f.delete() } catch (_: Exception) {}
+                }
+            }
+            val pduFile = File(mmsDir, "out_mms_${System.currentTimeMillis()}.pdu")
             pduFile.writeBytes(pduBytes)
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 pduFile
             )
+            try {
+                context.grantUriPermission(
+                    "com.android.mms.service",
+                    contentUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {}
             smsManager.sendMultimediaMessage(context, contentUri, null, null, null)
             mapOf(
                 "ok" to true,

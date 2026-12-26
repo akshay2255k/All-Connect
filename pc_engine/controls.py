@@ -468,13 +468,6 @@ def is_windows_workstation_locked() -> bool:
     except Exception:
         pass
 
-    try:
-        for proc in psutil.process_iter(["name"]):
-            pname = (proc.info.get("name") or "").lower()
-            if pname == "logonui.exe":
-                return True
-    except Exception:
-        pass
     return False
 
 
@@ -834,16 +827,21 @@ def run_macro_action(macro_type: str, value: str, label: str = "") -> tuple[bool
         if mtype == "app":
             alias = _APP_ALIASES.get(val.lower())
             if alias is not None:
-                subprocess.Popen(alias, shell=(alias[0] == "code"))
+                kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+                subprocess.Popen(alias, shell=(alias[0] == "code"), **kw)
                 return True, f"Launched {title}"
             if os.path.exists(val):
                 os.startfile(val)
                 return True, f"Opened {title}"
-            subprocess.Popen(["cmd", "/c", "start", "", val], shell=False)
+            if any(ch in val for ch in ("&", "|", ";", ">", "<", "^", "`", "\n", "\r")):
+                return False, "Rejected unsafe characters in app launch"
+            kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+            subprocess.Popen([val], shell=False, **kw)
             return True, f"Launched {title}"
 
         if mtype == "command":
-            subprocess.Popen(val, shell=True)
+            kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+            subprocess.Popen(val, shell=True, **kw)
             return True, f"Ran {title}"
 
         return False, f"Unknown macro type: {mtype}"

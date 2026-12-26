@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 
+import '../dynamic_packs/dynamic_slot_host.dart';
 import '../services/connection_service.dart';
+import '../services/mobile_pack_store.dart';
 import '../services/update_service.dart';
 import '../theme/mobile_glass_theme.dart';
 import 'about_screen.dart';
+import 'adaptive_ai_profile_screen.dart';
 import 'additional_features_screen.dart';
-import 'permissions_hub_screen.dart';
+import 'background_permissions_screen.dart';
 import 'updates_screen.dart';
 
 class _FeatureItem {
@@ -70,6 +73,24 @@ const List<_FeatureItem> _allFeatures = [
     title: 'Smart Battery Alerts',
     subtitle: 'Notify when phone or laptop is full or low',
     icon: Icons.battery_alert_rounded,
+  ),
+  _FeatureItem(
+    keyName: 'notifications_sync',
+    title: 'Notifications Sync',
+    subtitle: 'Mirror phone notifications & direct replies to Windows',
+    icon: Icons.notifications_active_rounded,
+  ),
+  _FeatureItem(
+    keyName: 'auto_otp_copy',
+    title: 'Auto-OTP Copy',
+    subtitle: 'Detect OTP codes & copy them to Windows clipboard',
+    icon: Icons.password_rounded,
+  ),
+  _FeatureItem(
+    keyName: 'companion_side_panel',
+    title: 'Companion Side Panel',
+    subtitle: 'Quick right-edge Windows glass drawer (Ctrl+Alt+A)',
+    icon: Icons.dock_rounded,
   ),
   _FeatureItem(
     keyName: 'macro_deck',
@@ -138,14 +159,12 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
-  Map<String, dynamic> _perms = {};
   final UpdateService _updateService = UpdateService();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _refreshPermissions();
     _updateService.checkForUpdates(silent: true);
   }
 
@@ -159,98 +178,10 @@ class _SettingsScreenState extends State<SettingsScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _refreshPermissions();
       if (widget.connection.appServiceEnabled) {
         widget.connection.syncPhoneWallpaperNow(force: true);
       }
     }
-  }
-
-  Future<void> _refreshPermissions() async {
-    final data = await widget.connection.getBackgroundPermissionsStatus();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _perms = data;
-    });
-  }
-
-  Widget _buildPermissionToggleTile({
-    required IconData icon,
-    required String title,
-    required String subtitleActive,
-    required String subtitleInactive,
-    required String prefKey,
-    required bool osGranted,
-    required bool appEnabled,
-    required Future<void> Function() onOpenSystemSettings,
-  }) {
-    final prefOn = widget.connection.getBgPref(prefKey);
-    final effectiveOn = prefOn && osGranted;
-    final p = MobileGlassPalette.of(context);
-
-    return SwitchListTile(
-      value: effectiveOn,
-      activeThumbColor: p.primary,
-      onChanged: appEnabled
-          ? (val) async {
-              await widget.connection.setBgPref(prefKey, val);
-              if (val && !osGranted) {
-                await onOpenSystemSettings();
-                await _refreshPermissions();
-              } else if (!val) {
-                if (mounted) {
-                  ScaffoldMessenger.of(context)
-                    ..hideCurrentSnackBar()
-                    ..showSnackBar(
-                      SnackBar(
-                        content: Text('$title turned OFF'),
-                        action: SnackBarAction(
-                          label: 'OS Settings',
-                          onPressed: () {
-                            onOpenSystemSettings();
-                          },
-                        ),
-                        duration: const Duration(seconds: 3),
-                      ),
-                    );
-                }
-              }
-            }
-          : null,
-      secondary: IconButton(
-        tooltip: 'Open Android Settings',
-        onPressed: appEnabled
-            ? () async {
-                await onOpenSystemSettings();
-                await _refreshPermissions();
-              }
-            : null,
-        icon: Icon(
-          icon,
-          color: appEnabled && effectiveOn
-              ? const Color(0xFF22C55E)
-              : const Color(0xFF00D2B8),
-        ),
-      ),
-      title: Text(
-        title,
-        style: const TextStyle(
-          fontSize: 14,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-      subtitle: Text(
-        !appEnabled
-            ? '${effectiveOn ? "Saved ON" : "Saved OFF"} • Paused while service is OFF'
-            : (effectiveOn ? subtitleActive : subtitleInactive),
-        style: TextStyle(
-          fontSize: 12,
-          color: p.textSecondary,
-        ),
-      ),
-    );
   }
 
   @override
@@ -260,14 +191,6 @@ class _SettingsScreenState extends State<SettingsScreen>
       builder: (context, _) {
         final pc = widget.connection.pairedPc;
         final appEnabled = widget.connection.appServiceEnabled;
-        final notifOk = _perms['notifications'] == true;
-        final batteryOk = _perms['batteryUnrestricted'] == true;
-        final overlayOk = _perms['overlay'] == true;
-        final accessOk = _perms['accessibility'] == true;
-        final screenCtrlOk = _perms['screenControl'] == true;
-        final notifAccessOk = _perms['notificationAccess'] == true;
-        final dndOk = _perms['dndAccess'] == true;
-        final allFilesOk = _perms['allFilesAccess'] == true;
 
         final p = MobileGlassPalette.of(context);
         final themeCtrl = MobileThemeScope.of(context);
@@ -431,6 +354,108 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
               const SizedBox(height: 24),
               Text(
+                'PERFORMANCE',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.1,
+                  color: p.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              LiquidGlassCard(
+                padding: const EdgeInsets.all(14),
+                borderRadius: 18,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 38,
+                          height: 38,
+                          decoration: BoxDecoration(
+                            color: p.primary.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(11),
+                          ),
+                          child: Icon(Icons.speed_rounded, color: p.primary, size: 20),
+                        ),
+                        const SizedBox(width: 11),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'AI Auto',
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                              Text(
+                                widget.connection.performanceAuto
+                                    ? 'AI Active: ${widget.connection.effectivePerformanceMode.toUpperCase()}'
+                                    : 'Manual: ${widget.connection.manualPerformanceMode.toUpperCase()}',
+                                style: TextStyle(fontSize: 12, color: p.textSecondary),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Switch.adaptive(
+                          value: widget.connection.performanceAuto,
+                          activeThumbColor: p.primary,
+                          onChanged: (auto) =>
+                              widget.connection.setPerformanceMode(auto: auto),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<String>(
+                        segments: const [
+                          ButtonSegment(
+                            value: 'quiet',
+                            label: Text('Quiet', style: TextStyle(fontSize: 12)),
+                            icon: Icon(Icons.eco_rounded, size: 16),
+                          ),
+                          ButtonSegment(
+                            value: 'balanced',
+                            label: Text('Balanced', style: TextStyle(fontSize: 12)),
+                            icon: Icon(Icons.balance_rounded, size: 16),
+                          ),
+                          ButtonSegment(
+                            value: 'performance',
+                            label: Text('Performance', style: TextStyle(fontSize: 11.5)),
+                            icon: Icon(Icons.bolt_rounded, size: 16),
+                          ),
+                        ],
+                        selected: {
+                          widget.connection.performanceAuto
+                              ? widget.connection.effectivePerformanceMode
+                              : widget.connection.manualPerformanceMode,
+                        },
+                        onSelectionChanged: (sel) {
+                          if (sel.isNotEmpty) {
+                            widget.connection.setPerformanceMode(
+                              auto: false,
+                              mode: sel.first,
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              MobileDynamicSlotHost(
+                slot: MobileMountSlots.settingsSection,
+                connection: widget.connection,
+              ),
+              const SizedBox(height: 24),
+              Text(
                 'ADDITIONAL',
                 style: TextStyle(
                   fontSize: 12,
@@ -552,220 +577,36 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ),
               ),
               const SizedBox(height: 8),
-              if (widget.connection.deviceCapabilities['accessibility_remote_state'] == 'not_working' ||
-                  widget.connection.deviceCapabilities['accessibility_autocopy_state'] == 'not_working') ...[
-                LiquidGlassCard(
-                  padding: const EdgeInsets.all(14),
-                  borderRadius: 18,
-                  borderOverride: p.warning.withValues(alpha: 0.55),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.warning_amber_rounded, color: p.warning, size: 20),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'Accessibility Recovery Needed',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                                color: p.textPrimary,
-                              ),
-                            ),
-                          ),
-                          FilledButton.tonal(
-                            onPressed: widget.connection.openAccessibilitySettings,
-                            child: const Text('Fix Now', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Remote Control Accessibility paused after app update — open Accessibility Settings and toggle All Connect Remote Control OFF then ON. (For Android 13–15 sideloaded APKs, also check App Info → ⋮ → Allow restricted settings.)',
-                        style: TextStyle(fontSize: 11.5, color: p.textSecondary, height: 1.35),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 10),
-              ],
-              Opacity(
-                opacity: appEnabled ? 1.0 : 0.55,
-                child: LiquidGlassCard(
-                  padding: EdgeInsets.zero,
-                  borderRadius: 18,
-                  child: Column(
-                    children: [
-                      _buildPermissionToggleTile(
-                        icon: Icons.wallpaper_rounded,
-                        title: 'Live Wallpaper (All Files Access)',
-                        subtitleActive:
-                            'Active • Syncing phone wallpaper to Windows PC',
-                        subtitleInactive:
-                            'OFF • Turn ON to sync phone wallpaper (requires All Files Access)',
-                        prefKey: 'bg_wallpaper_sync',
-                        osGranted: allFilesOk,
-                        appEnabled: appEnabled,
-                        onOpenSystemSettings:
-                            widget.connection.openAllFilesAccessSettings,
-                      ),
-                      Divider(
-                        height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                      _buildPermissionToggleTile(
-                        icon: Icons.notifications_none_rounded,
-                        title: 'Persistent Notification',
-                        subtitleActive: 'Active • Keeps connection alive',
-                        subtitleInactive:
-                            'OFF • Tap switch or icon to manage notification permission',
-                        prefKey: 'bg_persistent_notif',
-                        osGranted: notifOk,
-                        appEnabled: appEnabled,
-                        onOpenSystemSettings: () async {
-                          if (notifOk) {
-                            await widget.connection.openNotificationSettings();
-                          } else {
-                            await widget.connection
-                                .requestNotificationPermission();
-                          }
-                        },
-                      ),
-                      Divider(
-                        height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                      _buildPermissionToggleTile(
-                        icon: Icons.battery_saver_rounded,
-                        title: 'Unrestricted Battery',
-                        subtitleActive:
-                            'Active • Prevents OS from killing background sync',
-                        subtitleInactive:
-                            'OFF • Tap switch or icon to change battery optimization',
-                        prefKey: 'bg_battery_unrestricted',
-                        osGranted: batteryOk,
-                        appEnabled: appEnabled,
-                        onOpenSystemSettings: () async {
-                          if (batteryOk) {
-                            await widget.connection.openBatterySettings();
-                          } else {
-                            await widget.connection.requestBatteryExemption();
-                          }
-                        },
-                      ),
-                      Divider(
-                        height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                      _buildPermissionToggleTile(
-                        icon: Icons.layers_rounded,
-                        title: 'Display Over Other Apps',
-                        subtitleActive:
-                            'Active • Supports background Phone -> PC copy',
-                        subtitleInactive:
-                            'OFF • Turn ON for background clipboard overlay',
-                        prefKey: 'bg_overlay_copy',
-                        osGranted: overlayOk,
-                        appEnabled: appEnabled,
-                        onOpenSystemSettings:
-                            widget.connection.openOverlaySettings,
-                      ),
-                      Divider(
-                        height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                      _buildPermissionToggleTile(
-                        icon: Icons.accessibility_new_rounded,
-                        title: 'Auto-Copy Helper (Accessibility)',
-                        subtitleActive:
-                            'Active • Copies from WhatsApp & other apps automatically',
-                        subtitleInactive:
-                            'OFF • Enable All Connect Auto-Copy in Accessibility',
-                        prefKey: 'bg_auto_copy',
-                        osGranted: accessOk,
-                        appEnabled: appEnabled,
-                        onOpenSystemSettings:
-                            widget.connection.openAccessibilitySettings,
-                      ),
-                      Divider(
-                        height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                      _buildPermissionToggleTile(
-                        icon: Icons.touch_app_rounded,
-                        title: 'Remote Screen Touch Control',
-                        subtitleActive:
-                            'Active • Control phone screen from Windows mouse',
-                        subtitleInactive:
-                            'OFF • Enable "All Connect Remote Control" in Accessibility',
-                        prefKey: 'bg_remote_touch',
-                        osGranted: screenCtrlOk,
-                        appEnabled: appEnabled,
-                        onOpenSystemSettings:
-                            widget.connection.openAccessibilitySettings,
-                      ),
-                      Divider(
-                        height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                      _buildPermissionToggleTile(
-                        icon: Icons.mark_chat_unread_rounded,
-                        title: 'Notification & OTP Access',
-                        subtitleActive:
-                            'Active • Forwards notifications & auto-copies OTP to PC',
-                        subtitleInactive:
-                            'OFF • Enable Notification Listener to sync alerts & OTP',
-                        prefKey: 'bg_notif_otp',
-                        osGranted: notifAccessOk,
-                        appEnabled: appEnabled,
-                        onOpenSystemSettings:
-                            widget.connection.openNotificationListenerSettings,
-                      ),
-                      Divider(
-                        height: 1,
-                        color: Colors.white.withValues(alpha: 0.06),
-                      ),
-                      _buildPermissionToggleTile(
-                        icon: Icons.do_not_disturb_on_rounded,
-                        title: 'Do Not Disturb Control Access',
-                        subtitleActive:
-                            'Active • Allows laptop to toggle DND on phone',
-                        subtitleInactive:
-                            'OFF • Turn ON to allow DND control from laptop',
-                        prefKey: 'bg_dnd_control',
-                        osGranted: dndOk,
-                        appEnabled: appEnabled,
-                        onOpenSystemSettings: widget.connection.openDndSettings,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
               LiquidGlassCard(
                 padding: EdgeInsets.zero,
                 borderRadius: 18,
                 borderOverride: p.primary.withValues(alpha: 0.35),
                 child: ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: p.primary.withValues(alpha: 0.16),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 6,
+                  ),
+                  leading: Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: p.primary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
                     child: Icon(
-                      Icons.checklist_rtl_rounded,
+                      Icons.verified_user_rounded,
                       color: p.primary,
                     ),
                   ),
                   title: Text(
-                    'Permissions Hub (All Devices)',
+                    'Background Sync & Permissions',
                     style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 15,
                       color: p.textPrimary,
                     ),
                   ),
                   subtitle: Text(
-                    'Direct shortcuts to Battery, Auto-Start, Bluetooth, Files & more',
+                    'All sync services, OS permissions & Allow Restricted Settings guide',
                     style: TextStyle(fontSize: 12, color: p.textSecondary),
                   ),
                   trailing: Icon(
@@ -775,67 +616,12 @@ class _SettingsScreenState extends State<SettingsScreen>
                   onTap: () {
                     Navigator.of(context).push(
                       MaterialPageRoute<void>(
-                        builder: (_) =>
-                            PermissionsHubScreen(connection: widget.connection),
+                        builder: (_) => BackgroundSyncPermissionsScreen(
+                          connection: widget.connection,
+                        ),
                       ),
                     );
                   },
-                ),
-              ),
-              const SizedBox(height: 12),
-              LiquidGlassCard(
-                padding: const EdgeInsets.all(14),
-                borderRadius: 18,
-                borderOverride: const Color(0xFF38BDF8).withValues(alpha: 0.35),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        const Icon(
-                          Icons.account_balance_wallet_rounded,
-                          color: Color(0xFF38BDF8),
-                          size: 19,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'UPI / Google Pay Safe Mode',
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w700,
-                              color: p.textPrimary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Banking & UPI apps (GPay, PhonePe, Paytm) may block transactions if Accessibility Service is active on sideloaded apps. Core All Connect features work 100% without Accessibility — only Remote Touch uses it.',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: p.textSecondary,
-                        height: 1.35,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: OutlinedButton.icon(
-                        onPressed: () => widget.connection
-                            .openPermissionSetting('openAccessibilitySettings'),
-                        icon: const Icon(
-                          Icons.accessibility_new_rounded,
-                          size: 16,
-                        ),
-                        label: const Text(
-                          'Accessibility Settings',
-                          style: TextStyle(fontSize: 12),
-                        ),
-                      ),
-                    ),
-                  ],
                 ),
               ),
               const SizedBox(height: 24),
@@ -903,48 +689,53 @@ class _SettingsScreenState extends State<SettingsScreen>
                       height: 1,
                       color: p.glassBorder.withValues(alpha: 0.4),
                     ),
-                    Builder(
-                      builder: (context) {
-                        final caps = widget.connection.deviceCapabilities;
-                        final mfg = (caps['manufacturer'] ?? '').toString();
-                        final model = (caps['model'] ?? '').toString();
-                        final rom = (caps['rom_family'] ?? '').toString();
-                        final ramMb = (caps['total_ram_mb'] as num?)?.toInt() ?? 0;
-                        final tier = (caps['performance_tier'] ?? 'mid').toString();
-                        final guidance = (caps['oem_guidance'] ?? '').toString();
-                        final deviceTitle = [mfg, model].where((s) => s.isNotEmpty).join(' ');
-                        final sub = [
-                          if (deviceTitle.isNotEmpty) deviceTitle,
-                          if (rom.isNotEmpty) rom,
-                          if (ramMb > 0) '${(ramMb / 1024).toStringAsFixed(1)} GB RAM ($tier)',
-                        ].join(' • ');
-                        return ListTile(
-                          leading: Icon(
-                            Icons.auto_awesome_rounded,
-                            color: p.primary,
-                          ),
-                          title: Text(
-                            'Adaptive AI Profile',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                              color: p.textPrimary,
+                    ListTile(
+                      leading: Icon(
+                        Icons.auto_awesome_rounded,
+                        color: p.primary,
+                      ),
+                      title: Text(
+                        'Adaptive AI Profile',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.primary.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              '${widget.connection.performanceAuto ? "AI Auto" : "Manual"} • ${widget.connection.effectivePerformanceMode.toUpperCase()}',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: p.primary,
+                              ),
                             ),
                           ),
-                          subtitle: Text(
-                            sub.isNotEmpty
-                                ? (guidance.isNotEmpty ? '$sub\n$guidance' : sub)
-                                : 'Tap Re-Scan to auto-configure this device',
-                            style: TextStyle(fontSize: 11.5, color: p.textSecondary),
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            color: p.textSecondary,
                           ),
-                          isThreeLine: guidance.isNotEmpty && sub.isNotEmpty,
-                          trailing: TextButton.icon(
-                            onPressed: () async {
-                              await widget.connection.refreshDeviceCapabilities();
-                              if (mounted) setState(() {});
-                            },
-                            icon: const Icon(Icons.refresh_rounded, size: 16),
-                            label: const Text('Re-Scan'),
+                        ],
+                      ),
+                      onTap: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => AdaptiveAiProfileScreen(
+                              connection: widget.connection,
+                            ),
                           ),
                         );
                       },
@@ -1079,6 +870,29 @@ class _SettingsScreenState extends State<SettingsScreen>
                           style: TextStyle(fontSize: 12, color: p.textSecondary),
                         ),
                         onTap: () async {
+                          final confirm = await showDialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              title: const Text('Unpair Laptop?'),
+                              content: const Text(
+                                'This will remove saved encryption keys and disconnect from your laptop.',
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.of(ctx).pop(false),
+                                  child: const Text('Cancel'),
+                                ),
+                                FilledButton(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: Colors.redAccent,
+                                  ),
+                                  onPressed: () => Navigator.of(ctx).pop(true),
+                                  child: const Text('Unpair'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (confirm != true) return;
                           await widget.connection.unpair();
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
@@ -1230,7 +1044,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      'All Connect • Version 1.2.9',
+                      'All Connect • Version 1.3.5',
                       style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],

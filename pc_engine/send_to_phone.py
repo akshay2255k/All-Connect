@@ -27,17 +27,35 @@ def _show_popup(title: str, message: str, is_error: bool = False) -> None:
 
 
 def _pick_files_dialog() -> list[str]:
-    import tkinter as tk
-    from tkinter import filedialog
-
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    selected = filedialog.askopenfilenames(
-        title="All Connect • Select Files to Send to Phone"
+    if sys.platform != "win32":
+        return []
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$owner = New-Object System.Windows.Forms.Form; "
+        "$owner.TopMost = $true; $owner.ShowInTaskbar = $false; "
+        "$owner.StartPosition = 'Manual'; $owner.Location = New-Object System.Drawing.Point(-32000,-32000); "
+        "$owner.Show(); $owner.Hide(); "
+        "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+        "$dlg.Title = 'All Connect - Select Files to Send to Phone'; "
+        "$dlg.Multiselect = $true; "
+        "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
+        "  $dlg.FileNames | ForEach-Object { Write-Output $_ } "
+        "}; "
+        "$owner.Dispose()"
     )
-    root.destroy()
-    return list(selected)
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if res.returncode == 0 and res.stdout:
+            return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    except Exception:
+        pass
+    return []
 
 
 def get_windows_sendto_shortcut_path() -> Path | None:

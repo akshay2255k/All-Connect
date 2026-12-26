@@ -58,7 +58,27 @@ class PhoneCameraService : Service() {
         private const val JPEG_QUALITY = 58
 
         @Volatile
+        var adaptiveJpegQuality: Int = JPEG_QUALITY
+
+        @Volatile
         var adaptiveSlowMode: Boolean = false
+
+        fun applyOptimizationTier(tier: String) {
+            when (tier.lowercase()) {
+                "eco", "low" -> {
+                    adaptiveJpegQuality = 45
+                    adaptiveSlowMode = true
+                }
+                "ultra", "high" -> {
+                    adaptiveJpegQuality = 62
+                    adaptiveSlowMode = false
+                }
+                else -> {
+                    adaptiveJpegQuality = JPEG_QUALITY
+                    adaptiveSlowMode = false
+                }
+            }
+        }
 
         @Volatile
         var isStreaming: Boolean = false
@@ -148,6 +168,7 @@ class PhoneCameraService : Service() {
 
                 if (isStreaming) {
                     if (lensChanged) {
+                        startForegroundSafe()
                         openSelectedCamera()
                     } else if (torchChanged) {
                         applyTorchOnly()
@@ -529,14 +550,18 @@ class PhoneCameraService : Service() {
         val uStart = uBuf.position()
         val vStart = vBuf.position()
 
+        val vLimit = vBuf.limit()
+        val uLimit = uBuf.limit()
         // Fast-path: most modern devices expose semi-planar VU when vPixelStride == 2
         if (vPixelStride == 2 && uPixelStride == 2 && vRowStride == uRowStride) {
             for (row in 0 until halfH) {
                 val vBase = vStart + row * vRowStride
                 val uBase = uStart + row * uRowStride
                 for (col in 0 until halfW) {
-                    nv21Scratch[dstIdx++] = vBuf.get(vBase + col * 2)
-                    nv21Scratch[dstIdx++] = uBuf.get(uBase + col * 2)
+                    val vIdx = vBase + col * 2
+                    val uIdx = uBase + col * 2
+                    nv21Scratch[dstIdx++] = if (vIdx < vLimit) vBuf.get(vIdx) else 128.toByte()
+                    nv21Scratch[dstIdx++] = if (uIdx < uLimit) uBuf.get(uIdx) else 128.toByte()
                 }
             }
         } else {
@@ -544,15 +569,17 @@ class PhoneCameraService : Service() {
                 val vBase = vStart + row * vRowStride
                 val uBase = uStart + row * uRowStride
                 for (col in 0 until halfW) {
-                    nv21Scratch[dstIdx++] = vBuf.get(vBase + col * vPixelStride)
-                    nv21Scratch[dstIdx++] = uBuf.get(uBase + col * uPixelStride)
+                    val vIdx = vBase + col * vPixelStride
+                    val uIdx = uBase + col * uPixelStride
+                    nv21Scratch[dstIdx++] = if (vIdx < vLimit) vBuf.get(vIdx) else 128.toByte()
+                    nv21Scratch[dstIdx++] = if (uIdx < uLimit) uBuf.get(uIdx) else 128.toByte()
                 }
             }
         }
 
         val yuvImage = YuvImage(nv21Scratch, ImageFormat.NV21, w, h, null)
         val baos = ByteArrayOutputStream(48 * 1024)
-        val qual = if (adaptiveSlowMode) 42 else JPEG_QUALITY
+        val qual = if (adaptiveSlowMode) 42 else adaptiveJpegQuality
         if (!yuvImage.compressToJpeg(Rect(0, 0, w, h), qual, baos)) {
             return
         }

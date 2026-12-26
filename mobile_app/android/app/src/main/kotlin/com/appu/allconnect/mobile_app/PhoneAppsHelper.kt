@@ -30,9 +30,17 @@ object PhoneAppsHelper {
     private fun drawableToBase64(drawable: Drawable): String {
         return try {
             val size = 56
-            val bmp = if (drawable is BitmapDrawable && drawable.bitmap != null) {
-                Bitmap.createScaledBitmap(drawable.bitmap, size, size, true)
+            var createdNew = false
+            val srcBmp = if (drawable is BitmapDrawable) drawable.bitmap else null
+            val bmp = if (srcBmp != null && !srcBmp.isRecycled &&
+                (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ||
+                    srcBmp.config != Bitmap.Config.HARDWARE)
+            ) {
+                val scaled = Bitmap.createScaledBitmap(srcBmp, size, size, true)
+                createdNew = (scaled !== srcBmp)
+                scaled
             } else {
+                createdNew = true
                 val canvasBmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(canvasBmp)
                 drawable.setBounds(0, 0, size, size)
@@ -41,6 +49,9 @@ object PhoneAppsHelper {
             }
             val out = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.PNG, 85, out)
+            if (createdNew) {
+                bmp.recycle()
+            }
             Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
         } catch (_: Exception) {
             ""

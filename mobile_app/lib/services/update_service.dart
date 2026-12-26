@@ -46,7 +46,7 @@ class UpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.2.9';
+  static const String currentVersion = '1.3.5';
   static const int _minApkBytes = 5 * 1024 * 1024;
   static final Set<UpdateService> _instances = <UpdateService>{};
 
@@ -125,6 +125,8 @@ class UpdateService extends ChangeNotifier {
   AppReleaseInfo? _latestRelease;
   String _statusMessage = 'Tap Check for Updates to look for a new release.';
   String _downloadedFilePath = '';
+  String _verifiedApkPath = '';
+  String _verifiedSha256 = '';
   int _downloadedBytes = 0;
   int _totalBytes = 0;
   double _speedBytesPerSec = 0.0;
@@ -250,6 +252,14 @@ class UpdateService extends ChangeNotifier {
       if (jsonMap is! Map) {
         _stage = UpdateStage.error;
         _statusMessage = 'Unexpected release response format.';
+        notifyListeners();
+        return;
+      }
+
+      if (jsonMap['draft'] == true || jsonMap['prerelease'] == true) {
+        _latestRelease = null;
+        _stage = UpdateStage.upToDate;
+        _statusMessage = 'You\'re on the latest stable version ($currentVersion).';
         notifyListeners();
         return;
       }
@@ -454,7 +464,7 @@ class UpdateService extends ChangeNotifier {
       var windowBytes = 0;
       var lastSampleTime = DateTime.now();
 
-      await for (final chunk in resp) {
+      await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
         if (_cancelRequested) {
           throw const _DownloadCancelled();
         }
@@ -514,6 +524,8 @@ class UpdateService extends ChangeNotifier {
             'APK SHA-256 verification failed (corrupted download). Please retry.',
           );
         }
+        _verifiedApkPath = outFile.path;
+        _verifiedSha256 = actualSha;
       }
 
       await partFile.rename(outFile.path);
@@ -598,7 +610,9 @@ class UpdateService extends ChangeNotifier {
     }
 
     final release = _latestRelease;
-    if (release != null && release.checksumUrl.isNotEmpty) {
+    if (release != null &&
+        release.checksumUrl.isNotEmpty &&
+        (_verifiedApkPath != apkFile.path || _verifiedSha256.isEmpty)) {
       try {
         final expectedSha = await _fetchExpectedSha256(release);
         if (expectedSha != null) {
@@ -609,6 +623,8 @@ class UpdateService extends ChangeNotifier {
             notifyListeners();
             return (false, _statusMessage);
           }
+          _verifiedApkPath = apkFile.path;
+          _verifiedSha256 = actualSha;
         }
       } catch (_) {}
     }

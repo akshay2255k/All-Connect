@@ -586,26 +586,32 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                           },
                           onTapUp: (_) {
                             widget.connection.sendMouseButton('left', 'up');
+                            if (_dragLocked) {
+                              setState(() => _dragLocked = false);
+                            }
                           },
                           onTapCancel: () {
                             widget.connection.sendMouseButton('left', 'up');
+                            if (_dragLocked) {
+                              setState(() => _dragLocked = false);
+                            }
                           },
                           child: Container(
                             height: 48,
                             alignment: Alignment.center,
                             decoration: BoxDecoration(
-                              color: const Color(0xFF131B2E),
+                              color: p.glassFill,
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.1),
+                                color: p.glassBorder,
                               ),
                             ),
-                            child: const Text(
+                            child: Text(
                               'Left Click',
                               style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: Colors.white70,
+                                color: p.textSecondary,
                               ),
                             ),
                           ),

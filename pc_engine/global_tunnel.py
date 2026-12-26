@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -235,10 +236,7 @@ class GlobalTunnelManager:
         self._restart_requested.set()
         proc = self._proc
         if proc is not None:
-            try:
-                self._kill_proc(proc)
-            except Exception:
-                pass
+            threading.Thread(target=self._kill_proc, args=(proc,), daemon=True).start()
 
     @staticmethod
     def _kill_proc(proc: subprocess.Popen[str] | None) -> None:
@@ -316,7 +314,7 @@ class GlobalTunnelManager:
                     continue
 
                 self._consecutive_failures += 1
-                if triggered_by_network or self._consecutive_failures >= 2:
+                if triggered_by_network or self._consecutive_failures >= 3:
                     reason = (
                         "Network changed & health probe failed"
                         if triggered_by_network

@@ -23,6 +23,7 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
   String _searchQuery = '';
   String _errorMsg = '';
   bool _loading = true;
+  int _dirGen = 0;
   final Map<String, Uint8List> _thumbs = {};
   final Set<String> _thumbFetching = {};
   final TextEditingController _searchCtrl = TextEditingController();
@@ -55,12 +56,13 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
   }
 
   Future<void> _openDirectory(String path) async {
+    final gen = ++_dirGen;
     setState(() {
       _loading = true;
       _errorMsg = '';
     });
     final res = await widget.connection.listPcDirectory(path);
-    if (!mounted) return;
+    if (!mounted || gen != _dirGen) return;
     if (res['ok'] == true) {
       final rawEntries = res['entries'];
       final parsed = <JsonMap>[];
@@ -75,7 +77,7 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
         _entries = parsed;
         _loading = false;
       });
-      unawaited(_prefetchFolderThumbs(parsed));
+      unawaited(_prefetchFolderThumbs(parsed, gen));
     } else {
       setState(() {
         _errorMsg = (res['message'] ?? 'Could not open folder').toString();
@@ -97,10 +99,10 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
         lower.endsWith('.heic');
   }
 
-  Future<void> _prefetchFolderThumbs(List<JsonMap> entries) async {
+  Future<void> _prefetchFolderThumbs(List<JsonMap> entries, int gen) async {
     int count = 0;
     for (final item in entries) {
-      if (!mounted) return;
+      if (!mounted || gen != _dirGen) return;
       if (!_isImageFile(item)) continue;
       final path = (item['path'] ?? '').toString();
       if (path.isEmpty ||
@@ -111,9 +113,14 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
       _thumbFetching.add(path);
       final bytes = await widget.connection.fetchPcThumbBytes(path, maxPx: 180);
       _thumbFetching.remove(path);
-      if (!mounted) return;
+      if (!mounted || gen != _dirGen) return;
       if (bytes != null) {
-        setState(() => _thumbs[path] = bytes);
+        setState(() {
+          if (_thumbs.length >= 80) {
+            _thumbs.remove(_thumbs.keys.first);
+          }
+          _thumbs[path] = bytes;
+        });
       }
       count++;
       if (count >= 24) break;
@@ -121,14 +128,16 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
   }
 
   Future<void> _showImagePreview(String path, String name, int size) async {
+    final previewFut = widget.connection.fetchPcThumbBytes(path, maxPx: 960);
     showDialog<void>(
       context: context,
       builder: (ctx) => FutureBuilder<Uint8List?>(
-        future: widget.connection.fetchPcThumbBytes(path, maxPx: 960),
+        future: previewFut,
         builder: (c, snap) {
           final bytes = snap.data ?? _thumbs[path];
+          final bp = MobileGlassPalette.of(c);
           return Dialog(
-            backgroundColor: const Color(0xFF0F172A),
+            backgroundColor: bp.isDark ? const Color(0xFF0F172A) : Colors.white,
             insetPadding: const EdgeInsets.all(16),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(20),

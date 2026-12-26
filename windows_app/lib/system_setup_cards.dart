@@ -35,6 +35,7 @@ class _WindowsSetupAndUnlockCardsState
   bool _busySyncKeys = false;
   bool _busySaveCreds = false;
   bool _obscurePwd = true;
+  bool _editingSavedCreds = false;
   String _unlockFeedback = '';
   bool _unlockFeedbackOk = true;
 
@@ -404,9 +405,61 @@ class _WindowsSetupAndUnlockCardsState
             ],
           ),
         ),
-        if (!credsSaved) ...[
+        if (credsSaved && !_editingSavedCreds) ...[
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF22C55E).withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: const Color(0xFF22C55E).withValues(alpha: 0.38),
+              ),
+            ),
+            child: Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Icon(
+                  Icons.verified_user_rounded,
+                  color: Color(0xFF22C55E),
+                  size: 18,
+                ),
+                Text(
+                  'DPAPI Vault Ready',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurface,
+                  ),
+                ),
+                if (widget.phoneConnected && !phoneEnrolled)
+                  OutlinedButton.icon(
+                    onPressed: _triggerPhoneEnroll,
+                    icon: const Icon(Icons.phonelink_lock_rounded, size: 16),
+                    label: const Text('Enroll Connected Phone'),
+                  ),
+                OutlinedButton.icon(
+                  onPressed: () => setState(() => _editingSavedCreds = true),
+                  icon: const Icon(Icons.password_rounded, size: 16),
+                  label: const Text('Update Password'),
+                ),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.redAccent,
+                  ),
+                  onPressed: _busySaveCreds ? null : _clearCredentials,
+                  icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                  label: const Text('Reset / Clear'),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (!credsSaved || _editingSavedCreds) ...[
           const SizedBox(height: 14),
-          // Fingerprint Boot/Lock Unlock Setup Card (hidden once configured)
+          // Fingerprint Boot/Lock Unlock Setup Card (hidden once configured unless editing)
         Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
@@ -543,6 +596,11 @@ class _WindowsSetupAndUnlockCardsState
                       onPressed: _busySaveCreds ? null : _clearCredentials,
                       icon: const Icon(Icons.delete_outline_rounded, size: 17),
                       label: const Text('Reset / Clear'),
+                    ),
+                  if (_editingSavedCreds)
+                    TextButton(
+                      onPressed: () => setState(() => _editingSavedCreds = false),
+                      child: const Text('Cancel'),
                     ),
                 ],
               ),

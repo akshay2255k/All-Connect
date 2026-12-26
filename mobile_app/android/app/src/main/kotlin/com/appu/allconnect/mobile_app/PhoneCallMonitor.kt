@@ -215,6 +215,7 @@ object PhoneCallMonitor {
         val appCtx = context.applicationContext
         synchronized(lock) {
             laptopAnswerRequested = true
+            laptopDialRequestedAtMs = 0L
         }
         val accepted = PhoneCompanionController.acceptRingingCall(appCtx)
         if (!accepted["ok"].toString().toBoolean()) {

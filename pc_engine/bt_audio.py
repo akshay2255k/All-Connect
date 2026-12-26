@@ -128,6 +128,7 @@ class BluetoothAudioBridge:
                     if conn is not None:
                         await conn.start_async()
                         res = await conn.open_async()
+                        await asyncio.sleep(0.35)
                         ok = res.status == AudioPlaybackConnectionOpenResultStatus.SUCCESS
                         try:
                             conn.close()
@@ -262,6 +263,9 @@ class BluetoothAudioBridge:
                     name = (dev.name or "").lower()
                     if "hands-free" in name or "hfp" in name or "bluetooth" in name:
                         if not pref:
+                            earbud_markers = ("buds", "airpods", "nirvana", "airdopes", "tws", "headset", "headphones", "neckband")
+                            if any(em in name for em in earbud_markers):
+                                continue
                             return True
                         tokens = [t for t in pref.split() if len(t) >= 3]
                         if any(t in name for t in tokens):
@@ -284,3 +288,119 @@ class BluetoothAudioBridge:
     async def stop(self) -> None:
         async with self._lock:
             await self._close_all_locked()
+
+
+async def trigger_offline_bt_hotspot(
+    phone_name: str = "",
+    phone_bt_name: str = "",
+    shared_key_bytes: bytes | None = None,
+) -> tuple[bool, str]:
+    """Triggers Android KeepAliveService RFCOMM hotspot server over Bluetooth when LAN/Cloud are offline."""
+    import hashlib
+    import hmac
+    import json
+    import subprocess
+    import sys
+    import time
+    import uuid
+
+    if sys.platform != "win32":
+        return False, "Offline Bluetooth Hotspot is only supported on Windows."
+    if not shared_key_bytes:
+        return False, "No paired device key available for Bluetooth Hotspot."
+
+    try:
+        from winrt.windows.devices.bluetooth import BluetoothDevice
+        from winrt.windows.devices.bluetooth.rfcomm import RfcommServiceId
+        from winrt.windows.devices.enumeration import DeviceInformation
+        from winrt.windows.networking.sockets import StreamSocket
+        from winrt.windows.storage.streams import DataReader, DataWriter, UnicodeEncoding
+    except Exception as exc:
+        return False, f"Windows Bluetooth RFCOMM unavailable: {exc}"
+
+    HOTSPOT_UUID = uuid.UUID("8f3e6c1d-4b2a-4d7e-9a15-7c8b9e0f1a2c")
+    tokens = [
+        t.lower()
+        for t in f"{phone_name} {phone_bt_name}".replace("_", " ").split()
+        if len(t) >= 3
+    ]
+
+    try:
+        selector = BluetoothDevice.get_device_selector()
+        devs = await DeviceInformation.find_all_async(selector)
+        candidates = []
+        for dev in devs:
+            dname = (dev.name or "").strip()
+            if not dname:
+                continue
+            low = dname.lower()
+            earbud_markers = ("buds", "airpods", "tws", "headset", "headphones", "neckband")
+            if any(em in low for em in earbud_markers):
+                continue
+            score = sum(1 for t in tokens if t in low)
+            candidates.append((score, dev))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if not candidates:
+            return False, "No paired Bluetooth phone found."
+
+        service_id = RfcommServiceId.from_uuid(HOTSPOT_UUID)
+        for score, dev in candidates:
+            if tokens and score == 0 and len(candidates) > 1:
+                continue
+            bt_dev = None
+            sock = None
+            try:
+                bt_dev = await BluetoothDevice.from_id_async(dev.id)
+                if bt_dev is None:
+                    continue
+                svc_res = await bt_dev.get_rfcomm_services_for_id_async(service_id)
+                if not svc_res or len(svc_res.services) == 0:
+                    continue
+                svc = svc_res.services[0]
+                sock = StreamSocket()
+                await asyncio.wait_for(
+                    sock.connect_async(svc.connection_host_name, svc.connection_service_name),
+                    timeout=8.0,
+                )
+                ts = int(time.time())
+                msg = f"enable_hotspot\n{ts}".encode("utf-8")
+                sig = hmac.new(shared_key_bytes, msg, hashlib.sha256).hexdigest()
+                payload = json.dumps({"cmd": "enable_hotspot", "ts": ts, "sig": sig}) + "\n"
+
+                writer = DataWriter(sock.output_stream)
+                writer.unicode_encoding = UnicodeEncoding.UTF8
+                writer.write_string(payload)
+                await writer.store_async()
+
+                reader = DataReader(sock.input_stream)
+                reader.unicode_encoding = UnicodeEncoding.UTF8
+                n = await asyncio.wait_for(reader.load_async(1024), timeout=8.0)
+                resp_raw = reader.read_string(n) if n > 0 else ""
+                resp = json.loads(resp_raw.strip() or "{}")
+                if not resp.get("ok"):
+                    return False, str(resp.get("message") or "Phone declined hotspot trigger.")
+
+                ssid = str(resp.get("ssid") or "").strip()
+                if ssid:
+                    try:
+                        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                        subprocess.Popen(
+                            ["netsh", "wlan", "connect", f"name={ssid}"],
+                            creationflags=creation_flags,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    except Exception:
+                        pass
+                return True, str(resp.get("message") or f"Hotspot trigger sent to {dev.name}")
+            except Exception:
+                continue
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+        return False, "Could not reach All Connect Bluetooth Hotspot service on phone."
+    except Exception as exc:
+        return False, f"Bluetooth hotspot trigger failed: {exc}"

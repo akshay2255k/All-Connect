@@ -189,6 +189,8 @@ class VCamManager:
         self.last_error: str = ""
 
         self._last_stream_active = False
+        self._last_global_shm_probe = 0.0
+        self._lock_held_since = 0.0
         self._user_rotation = 0  # Extra 0/90/180/270 degrees requested from PC UI
         self._lens = "back"
         self._torch = False
@@ -197,12 +199,15 @@ class VCamManager:
         """Opens Global\\AllConnectVCamMem (or creates with permissive DACL / Local fallback)."""
         with self._lock:
             if self._shm is not None:
-                # If currently attached to Local fallback, check if Global appeared (created by FrameServer DLL)
+                # If currently attached to Local fallback, check if Global appeared (throttled to 2.0s)
                 if self._shm_name == AC_VCAM_SHM_NAME_LOCAL:
-                    h_global = _K32.OpenFileMappingW(FILE_MAP_ALL_ACCESS, False, AC_VCAM_SHM_NAME_GLOBAL)
-                    if h_global:
-                        self._close_shm_unlocked()
-                        return self._attach_handle_unlocked(h_global, AC_VCAM_SHM_NAME_GLOBAL)
+                    now = time.monotonic()
+                    if (now - self._last_global_shm_probe) >= 2.0:
+                        self._last_global_shm_probe = now
+                        h_global = _K32.OpenFileMappingW(FILE_MAP_ALL_ACCESS, False, AC_VCAM_SHM_NAME_GLOBAL)
+                        if h_global:
+                            self._close_shm_unlocked()
+                            return self._attach_handle_unlocked(h_global, AC_VCAM_SHM_NAME_GLOBAL)
                 return True
 
             # 1. Try opening existing Global shared memory created by AllConnectVCam.dll
@@ -547,11 +552,19 @@ class VCamManager:
         with self._lock:
             if self._shm is None:
                 return False
-            # Lightweight spin-guard aligned with C++ shared_mem lock_flag
+            # Lightweight spin-guard aligned with C++ shared_mem lock_flag with stale-lock recovery
             spins = 0
             while self._shm.lock_flag != 0 and spins < 40:
                 spins += 1
                 time.sleep(0.0005)
+            now_m = time.monotonic()
+            if self._shm.lock_flag != 0:
+                if self._lock_held_since > 0.0 and (now_m - self._lock_held_since) > 0.5:
+                    self._shm.lock_flag = 0
+                elif self._lock_held_since == 0.0:
+                    self._lock_held_since = now_m
+            if self._shm.lock_flag == 0:
+                self._lock_held_since = now_m
             self._shm.lock_flag = 1
             try:
                 base_addr = ctypes.addressof(self._shm)
@@ -562,4 +575,5 @@ class VCamManager:
                 self._shm.last_frame_ms = _K32.GetTickCount64()
             finally:
                 self._shm.lock_flag = 0
+                self._lock_held_since = 0.0
         return True

@@ -1,0 +1,51 @@
+{
+  "schema_version": 2,
+  "updated_at": "2026-12-26T14:30:00Z",
+  "store_name": "All Connect Cloud Packs",
+  "packs": [
+    {
+      "id": "volume_booster",
+      "name": "Volume Booster",
+      "version": "4.1.0",
+      "icon": "volume_up",
+      "catalog_size_bytes": 113519,
+      "archive_name": "volume_booster_pack.zip",
+      "sha256": "f21c41a6908c71b4d131375ce159b86687ae698fd719ca8d609b6390c0aa761b",
+      "download_url": "https://raw.githubusercontent.com/akshay2255k/All-Connect/main/packs/volume_booster/v4.1.0/volume_booster_pack.zip",
+      "description": "Built-in native Windows Audio Engine (zero third-party apps) + Android AI Clarity & Bass! Boost laptop audio up to 900% and phone audio up to 900% with intelligent scene-adaptive loudness, virtual bass exciter, multiband compression, vocal clarity, brickwall anti-clipping, and instant OEM restoration.",
+      "where_to_access_pc": "Click Self Boost on the bottom quick controls bar",
+      "where_to_access_mobile": "Open Quick Controls on Home → tap Self Boost",
+      "platforms": ["windows", "android"],
+      "min_app_version": "1.2.9",
+      "pc_mounts": [
+        {
+          "id": "volume_booster_bottom_bar",
+          "pack_id": "volume_booster",
+          "slot": "bottom_bar",
+          "order": 50,
+          "type": "native_widget",
+          "native_widget": "self_volume_boost_button",
+          "label": "Self Boost",
+          "icon": "graphic_eq",
+          "accent": "#00D2B8",
+          "animation": "glow"
+        }
+      ],
+      "mobile_mounts": [
+        {
+          "id": "volume_booster_quick_controls",
+          "pack_id": "volume_booster",
+          "slot": "quick_controls",
+          "order": 50,
+          "type": "native_widget",
+          "native_widget": "self_boost_tile",
+          "label": "Self Boost",
+          "subtitle": "Phone audio boost & AI clarity",
+          "icon": "graphic_eq",
+          "accent": "#00D2B8",
+          "animation": "glow"
+        }
+      ]
+    }
+  ]
+}

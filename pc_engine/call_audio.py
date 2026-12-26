@@ -323,10 +323,10 @@ class CallAudioBridge:
             "microphone array",
             "stereo mix",
         )
-        if any(m in name_lower for m in bt_markers):
-            return True
         if any(b in name_lower for b in builtin_markers):
             return False
+        if any(m in name_lower for m in bt_markers):
+            return True
         return False
 
     @classmethod
@@ -374,6 +374,7 @@ class CallAudioBridge:
                 or "ag audio" in name_low
                 or "bthhf" in name_low
                 or "bluetooth audio device" in name_low
+                or "amd bluetooth" in name_low
             )
 
         # 1. Paired phone HFP capture (caller -> laptop) and render (laptop mic -> caller)
@@ -684,7 +685,9 @@ class CallAudioBridge:
             time.sleep(0.05)
 
         if not self._streams:
-            return False, self._last_error or "Could not open Windows Bluetooth Hands-Free audio stream"
+            err_msg = self._last_error or "Could not open Windows Bluetooth Hands-Free audio stream"
+            self.stop()
+            return False, err_msg
         return True, f"Call audio routed to {self._output_label or 'Laptop Speakers'}"
 
     def stop(self) -> None:
@@ -797,15 +800,19 @@ class CallAudioBridge:
             return carry
 
         def on_hfp_in(indata, frames, time_info, status):
-            mono = self._resample_mono(indata[:, 0], hfp_in_sr, t_out_sr)
+            ch_in = indata.mean(axis=1) if (indata.ndim > 1 and indata.shape[1] > 1) else indata[:, 0]
+            mono = self._resample_mono(ch_in, hfp_in_sr, t_out_sr)
             push_nonblocking(downlink_q, mono)
 
+        scratch_out = np.empty(0, dtype=np.float32)
+
         def on_target_out(outdata, frames, time_info, status):
-            nonlocal down_buf
-            chunk = np.empty(frames, dtype=np.float32)
-            down_buf = pop_samples(downlink_q, down_buf, frames, chunk)
+            nonlocal down_buf, scratch_out
+            if scratch_out.shape[0] != frames:
+                scratch_out = np.empty(frames, dtype=np.float32)
+            down_buf = pop_samples(downlink_q, down_buf, frames, scratch_out)
             for c in range(outdata.shape[1]):
-                outdata[:, c] = chunk
+                outdata[:, c] = scratch_out
 
         def on_target_in(indata, frames, time_info, status):
             if self._muted:

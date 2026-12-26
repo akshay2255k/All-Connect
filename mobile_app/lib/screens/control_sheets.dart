@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 
 import '../services/connection_service.dart';
 import '../theme/mobile_glass_theme.dart';
-import 'additional_features_screen.dart';
 
 Future<void> showClipboardSheet(
   BuildContext context,
@@ -29,6 +28,7 @@ class _ClipboardSheetContent extends StatelessWidget {
     return ListenableBuilder(
       listenable: connection,
       builder: (context, _) {
+        final p = MobileGlassPalette.of(context);
         final isEnabled = connection.toggles['clipboard_sync'] == true;
         final syncedText = connection.pcClipboardText;
         final syncedImage = connection.pcClipboardImageBytes;
@@ -45,7 +45,7 @@ class _ClipboardSheetContent extends StatelessWidget {
                   width: 40,
                   height: 4,
                   decoration: BoxDecoration(
-                    color: Colors.white24,
+                    color: p.glassBorder,
                     borderRadius: BorderRadius.circular(10),
                   ),
                 ),
@@ -111,9 +111,9 @@ class _ClipboardSheetContent extends StatelessWidget {
                         isEnabled
                             ? 'Live 2-way text & image sync is active. Copy text or screenshots on PC/phone to paste across devices instantly.'
                             : 'Auto Clipboard Sync is currently OFF. Turn it ON above to sync automatically.',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12.5,
-                          color: Colors.white70,
+                          color: p.textSecondary,
                           height: 1.35,
                         ),
                       ),
@@ -125,13 +125,13 @@ class _ClipboardSheetContent extends StatelessWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text(
+                  Text(
                     'LAST SYNCED CLIPBOARD',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
                       letterSpacing: 1.0,
-                      color: Colors.white54,
+                      color: p.textSecondary,
                     ),
                   ),
                   if (direction.isNotEmpty)
@@ -141,7 +141,7 @@ class _ClipboardSheetContent extends StatelessWidget {
                         vertical: 3,
                       ),
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.08),
+                        color: p.glassFill,
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
@@ -161,10 +161,10 @@ class _ClipboardSheetContent extends StatelessWidget {
                   width: double.infinity,
                   height: 150,
                   decoration: BoxDecoration(
-                    color: const Color(0xFF0B101B),
+                    color: p.glassFill,
                     borderRadius: BorderRadius.circular(14),
                     border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.08),
+                      color: p.glassBorder,
                     ),
                   ),
                   child: ClipRRect(
@@ -180,10 +180,10 @@ class _ClipboardSheetContent extends StatelessWidget {
                   width: double.infinity,
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF0B101B),
+                    color: p.glassFill,
                     borderRadius: BorderRadius.circular(14),
                     border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.08),
+                      color: p.glassBorder,
                     ),
                   ),
                   child: Text(
@@ -195,8 +195,8 @@ class _ClipboardSheetContent extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 13,
                       color: syncedText.isNotEmpty
-                          ? Colors.white.withValues(alpha: 0.88)
-                          : Colors.white38,
+                          ? p.textPrimary
+                          : p.textSecondary,
                     ),
                   ),
                 ),
@@ -327,10 +327,7 @@ Future<void> showMediaSheet(
                 ],
               ),
             ),
-            ValueListenableBuilder<int>(
-              valueListenable: MobilePackStore.packStoreTick,
-              builder: (_, _, _) => const _PhoneSelfBoostSlot(),
-            ),
+            const SizedBox(height: 12),
           ],
         ),
       );
@@ -338,44 +335,21 @@ Future<void> showMediaSheet(
   );
 }
 
-class _PhoneSelfBoostSlot extends StatefulWidget {
-  const _PhoneSelfBoostSlot();
-
-  @override
-  State<_PhoneSelfBoostSlot> createState() => _PhoneSelfBoostSlotState();
-}
-
-class _PhoneSelfBoostSlotState extends State<_PhoneSelfBoostSlot> {
-  bool _installed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    MobilePackStore.packStoreTick.addListener(_check);
-    unawaited(_check());
-  }
-
-  @override
-  void dispose() {
-    MobilePackStore.packStoreTick.removeListener(_check);
-    super.dispose();
-  }
-
-  Future<void> _check() async {
-    final ok = await MobilePackStore.isPackInstalled('volume_booster');
-    if (mounted && ok != _installed) {
-      setState(() => _installed = ok);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (!_installed) return const SizedBox.shrink();
-    return const Padding(
-      padding: EdgeInsets.only(top: 16),
-      child: _PhoneSelfBoostCard(),
-    );
-  }
+/// Standalone Liquid Glass control sheet for the upgraded 100%-900% Phone Self Boost.
+Future<void> showPhoneSelfBoostSheet(BuildContext context) {
+  return showLiquidGlassBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    builder: (ctx) => const Padding(
+      padding: EdgeInsets.fromLTRB(16, 14, 16, 28),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _PhoneSelfBoostCard(),
+        ],
+      ),
+    ),
+  );
 }
 
 class _PhoneSelfBoostCard extends StatefulWidget {
@@ -412,7 +386,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
       if (res is Map && mounted) {
         final en = res['enabled'] != false;
         final pct = ((res['boost_percent'] as num?)?.toDouble() ?? 100.0)
-            .clamp(100.0, 500.0);
+            .clamp(100.0, 900.0);
         final clarity = res['ai_clarity'] != false;
         setState(() {
           _enabled = en;
@@ -429,25 +403,28 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
 
   double _dbFor(double pct) {
     if (pct <= 100.0) return 0.0;
-    return 20.0 * (math.log(pct / 100.0) / math.ln10);
+    final t = (pct.clamp(100.0, 900.0) - 100.0) / 800.0;
+    return math.pow(t, 0.84).toDouble() * 24.0;
   }
 
   String _labelFor(double pct, bool clarity) {
-    if (pct <= 100.0) return 'Standard (100%)';
+    if (pct <= 100.0) {
+      return clarity ? 'AI Clarity & Bass (100%)' : 'Standard (100%)';
+    }
     final db = _dbFor(pct).toStringAsFixed(1);
-    return 'Active +$db dB${clarity ? " • AI Clarity Ultra" : ""}';
+    return 'Active +$db dB${clarity ? " • AI Clarity & Bass" : ""}';
   }
 
   Color _accentFor(double pct) {
     if (!_enabled) return const Color(0xFF94A3B8);
-    if (pct <= 200.0) return const Color(0xFF00D2B8);
-    if (pct <= 360.0) return const Color(0xFFF59E0B);
+    if (pct <= 300.0) return const Color(0xFF00D2B8);
+    if (pct <= 600.0) return const Color(0xFFF59E0B);
     return const Color(0xFFFB7185);
   }
 
   Future<void> _apply(double pct, bool clarity, {bool? enabled}) async {
     final nextEnabled = enabled ?? _enabled;
-    final rounded = pct.round().clamp(100, 500);
+    final rounded = pct.round().clamp(100, 900);
     setState(() {
       _enabled = nextEnabled;
       _boostPct = rounded.toDouble();
@@ -580,8 +557,8 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                   child: Slider(
                     value: _boostPct,
                     min: 100,
-                    max: 500,
-                    divisions: 40,
+                    max: 900,
+                    divisions: 80,
                     onChanged: _enabled ? _onDragChanged : null,
                     onChangeEnd: _enabled
                         ? (v) {
@@ -595,7 +572,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: const ['100%', '200%', '350%', '500%']
+                    children: const ['100%', '300%', '600%', '900%']
                         .map(
                           (t) => Text(
                             t,
@@ -617,12 +594,16 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                         children: [
                           Icon(Icons.auto_awesome_rounded, size: 15, color: accent),
                           const SizedBox(width: 6),
-                          Text(
-                            'AI Clarity Ultra',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w700,
-                              color: p.textPrimary,
+                          Flexible(
+                            child: Text(
+                              'AI Clarity & Bass',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: p.textPrimary,
+                              ),
                             ),
                           ),
                           const Spacer(),
@@ -675,12 +656,13 @@ class _MediaRoundButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     final size = isPrimary ? 68.0 : 54.0;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         Material(
-          color: isPrimary ? const Color(0xFF00D2B8) : const Color(0xFF0B101B),
+          color: isPrimary ? p.primary : p.glassFill,
           shape: const CircleBorder(),
           child: InkWell(
             customBorder: const CircleBorder(),
@@ -694,7 +676,7 @@ class _MediaRoundButton extends StatelessWidget {
               child: Icon(
                 icon,
                 size: isPrimary ? 34 : 26,
-                color: isPrimary ? const Color(0xFF0B101B) : Colors.white,
+                color: isPrimary ? const Color(0xFF0B101B) : p.textPrimary,
               ),
             ),
           ),
@@ -702,7 +684,7 @@ class _MediaRoundButton extends StatelessWidget {
         const SizedBox(height: 8),
         Text(
           label,
-          style: const TextStyle(fontSize: 12, color: Colors.white70),
+          style: TextStyle(fontSize: 12, color: p.textSecondary),
         ),
       ],
     );
@@ -868,7 +850,7 @@ Future<void> showPowerSheet(
                   width: 40,
                   height: 4,
                   decoration: BoxDecoration(
-                    color: Colors.white24,
+                    color: MobileGlassPalette.of(ctx).glassBorder,
                     borderRadius: BorderRadius.circular(10),
                   ),
                 ),

@@ -24,6 +24,7 @@ import urllib.request
 import webbrowser
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import qrcode
 import websockets
@@ -36,6 +37,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from app_paths import get_data_dir, get_engine_dir, get_programdata_dir, is_frozen
 from bt_audio import BluetoothAudioBridge, get_pc_bluetooth_info
 from adaptive_ai import AdaptiveAiProfiler
+from plugin_loader import PluginLoader
 from call_audio import CallAudioBridge
 from companion_panel import CompanionPanelManager
 from multi_app import MultiAppManager
@@ -164,6 +166,7 @@ class AllConnectServer:
         ipc_port: int = DEFAULT_IPC_PORT,
         enable_discovery: bool = True,
         enable_global_tunnel: bool = True,
+        adaptive_profile_path: Path | None = None,
     ):
         self.host = host
         self.port = port
@@ -185,9 +188,30 @@ class AllConnectServer:
         self.bt_audio = BluetoothAudioBridge()
         self.call_audio = CallAudioBridge()
         self.companion_panel = CompanionPanelManager(ipc_port=ipc_port)
-        self.multi_app = MultiAppManager(ipc_port=ipc_port)
-        self.adaptive_ai = AdaptiveAiProfiler()
+        self.multi_app = MultiAppManager(ipc_port=ipc_port, ws_port=self.port)
+        self.adaptive_ai = (
+            AdaptiveAiProfiler(profile_path=adaptive_profile_path)
+            if adaptive_profile_path is not None
+            else AdaptiveAiProfiler()
+        )
         threading.Thread(target=self.adaptive_ai.rescan_pc, daemon=True).start()
+        self.plugin_loader = PluginLoader(server=self)
+        try:
+            import additional_packs
+
+            additional_packs.bind_plugin_loader(self.plugin_loader)
+        except Exception:
+            pass
+        self._master_ai_task: asyncio.Task | None = None
+        self._otp_autoclear_task: asyncio.Task | None = None
+        self._otp_autoclear_secret: str = ""
+        self._last_heartbeat_ts: dict[str, float] = {}
+        self.mirror_quality_tier: str = "auto"
+        self._mirror_fps_window_start: float = time.monotonic()
+        self._mirror_fps_count: int = 0
+        self._mirror_bytes_sum: int = 0
+        self.mirror_live_fps: float = 0.0
+        self.mirror_live_bitrate_mbps: float = 0.0
         self.usb_bridge = UsbBridgeManager(
             target_port=self.transfer_port,
             usb_port=USB_TUNNEL_PORT,
@@ -276,6 +300,7 @@ class AllConnectServer:
             "screen_cast_active": False,
             "vcam_active": False,
             "wallpaper_b64": "",
+            "wallpaper_hash": "",
         }
         self._bt_state_path = BASE_DIR / "bt_paired_state.json"
         self._bt_onboarding_verified: bool = False
@@ -355,8 +380,8 @@ class AllConnectServer:
                     self.phone_media_state[key] = max(0, min(100, int(raw[key])))
                 except Exception:
                     pass
-        if "muted" in self.phone_media_state:
-            self.phone_state["is_muted"] = bool(self.phone_media_state["muted"])
+        if raw is not None:
+            pass
 
     async def _bt_auto_reconnect_loop(self) -> None:
         while True:
@@ -957,36 +982,134 @@ class AllConnectServer:
             return
         pct = int(self.phone_state.get("battery_percent", 0) or 0)
         charging = bool(self.phone_state.get("is_charging", False))
+        temp_raw = self.phone_state.get("battery_temp_c")
+        temp_c = float(temp_raw) if temp_raw not in (None, "", 0) else None
         phone_name = str(self.phone_state.get("phone_name", "Phone")) or "Phone"
         if pct <= 0:
             return
+        alerts = self.adaptive_ai.evaluate_phone_battery(
+            pct,
+            charging,
+            temp_c=temp_c,
+            phone_name=phone_name,
+        )
+        for alert in alerts:
+            suppress, _ = self.adaptive_ai.should_suppress_popup(is_call=False, is_otp=False)
+            if suppress:
+                self.adaptive_ai.queue_digest_notification("Battery Alert", alert["title"], alert["body"])
+            else:
+                self.notifications.show_notification(
+                    app_name="Battery Alert",
+                    title=alert["title"],
+                    text=alert["body"],
+                    can_reply=False,
+                )
 
-        if charging:
-            self._phone_low_battery_alerted = False
-            if pct >= 90:
-                if not self._phone_high_battery_alerted:
-                    self._phone_high_battery_alerted = True
+    def _schedule_secret_clipboard_autoclear(self, secret_text: str, delay_sec: int = 60) -> None:
+        if not self.adaptive_ai.get_options().get("otp_auto_clear_60s", True):
+            return
+        if not secret_text:
+            return
+        self._otp_autoclear_secret = secret_text
+        if self._otp_autoclear_task is not None and not self._otp_autoclear_task.done():
+            self._otp_autoclear_task.cancel()
+
+        async def _clear_worker() -> None:
+            try:
+                await asyncio.sleep(max(1, int(delay_sec)))
+                ok, current = await asyncio.to_thread(get_clipboard_text)
+                if ok and current and current.strip() == secret_text.strip():
+                    await asyncio.to_thread(set_clipboard_text, "")
+                    self._last_clipboard_text = ""
+                    self.adaptive_ai.log_decision(
+                        "privacy",
+                        f"OTP / secret detected → Clipboard auto-cleared after {delay_sec}s",
+                    )
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        self._otp_autoclear_task = asyncio.create_task(_clear_worker())
+
+    def can_open_companion_panel(self) -> tuple[bool, str]:
+        """Strictly blocks Companion Side Panel when toggled OFF OR during Auto Game Mode."""
+        if not self._is_feature_enabled("companion_side_panel"):
+            return False, "Companion Side Panel is OFF (click the Phone logo to enable)"
+        if self.adaptive_ai.game_mode_active:
+            return False, "Blocked while Auto Game Mode is active"
+        return True, ""
+
+    async def _master_ai_loop(self) -> None:
+        """Silent <0.5% CPU background Master AI loop (modes, battery, digest, watchdog)."""
+        while True:
+            try:
+                wl = "vlc_cinema" if self.vlc_cinema.state == "playing" else "normal"
+                await asyncio.to_thread(self.adaptive_ai.update_runtime_metrics, wl)
+                if self.adaptive_ai.game_mode_active and self.companion_panel.is_open():
+                    self.companion_panel.hide()
+
+                # Laptop -> Phone exact battery health alerts (20% drain; 70/80/90/100% charge)
+                bat_info = await asyncio.to_thread(get_laptop_battery_info)
+                lp_chg = bool(bat_info.get("is_charging", False))
+                new_pwr_prof = self.adaptive_ai.apply_power_state_check(lp_chg)
+                if new_pwr_prof is not None and self.mirror_quality_tier == "auto" and self.connected_clients:
+                    await self._forward_to_phone(
+                        {
+                            "action": "phone_control",
+                            "command": "set_mirror_quality",
+                            "tier": str(new_pwr_prof.get("tier", "auto")),
+                        }
+                    )
+                if self._is_feature_enabled("battery_alerts"):
+                    lp_pct = bat_info.get("battery_percent")
+                    if lp_pct is not None and int(lp_pct) > 0:
+                        pc_name = str(self.security.identity.get("device_name", "Laptop") or "Laptop")
+                        alerts = self.adaptive_ai.evaluate_laptop_battery(
+                            int(lp_pct), lp_chg, pc_name=pc_name
+                        )
+                        for alert in alerts:
+                            if self.connected_clients:
+                                await self._forward_to_phone(
+                                    {
+                                        "action": "laptop_battery_alert",
+                                        "threshold": alert["threshold"],
+                                        "percent": alert["percent"],
+                                        "is_charging": alert["is_charging"],
+                                        "title": alert["title"],
+                                        "body": alert["body"],
+                                    }
+                                )
+
+                # Deliver consolidated Missed-While-Away Smart Digest when focus mode ends
+                digest = self.adaptive_ai.pop_ready_digest()
+                if digest is not None:
                     self.notifications.show_notification(
-                        app_name="Battery Alert",
-                        title=f"{phone_name} Charged ({pct}%)",
-                        text="Phone battery is nearly full — you can unplug the charger.",
+                        app_name="All Connect Digest",
+                        title=f"While You Were Focused ({digest['count']})",
+                        text=digest["summary"],
                         can_reply=False,
                     )
-            elif pct < 85:
-                self._phone_high_battery_alerted = False
-        else:
-            self._phone_high_battery_alerted = False
-            if pct <= 15:
-                if not self._phone_low_battery_alerted:
-                    self._phone_low_battery_alerted = True
-                    self.notifications.show_notification(
-                        app_name="Battery Alert",
-                        title=f"{phone_name} Battery Low ({pct}%)",
-                        text="Phone battery is running low — plug in a charger soon.",
-                        can_reply=False,
-                    )
-            elif pct > 20:
-                self._phone_low_battery_alerted = False
+
+                # Silent Self-Healing Watchdog check for core workers
+                for task_name, task_obj in (
+                    ("clipboard_watcher", self._clipboard_task),
+                    ("network_sync", self._network_sync_task),
+                ):
+                    if task_obj is not None and task_obj.done() and not task_obj.cancelled():
+                        self.adaptive_ai.record_watchdog_event(task_name, "restarting stalled task")
+                        if task_name == "clipboard_watcher":
+                            self._clipboard_task = asyncio.create_task(self._clipboard_watcher_loop())
+                        elif task_name == "network_sync":
+                            self._network_sync_task = asyncio.create_task(self._network_sync_loop())
+
+                self.adaptive_ai.ml.save()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            eff = self.adaptive_ai.get_performance_state().get("effective_mode", "balanced")
+            await asyncio.sleep(15.0 if eff == "quiet" else 10.0)
 
     def _cancel_proximity_lock(self, *, reset_samples: bool = False) -> None:
         task = self._proximity_lock_task
@@ -1079,7 +1202,7 @@ class AllConnectServer:
 
     async def _universal_input_loop(self) -> None:
         while True:
-            await asyncio.sleep(0.012)
+            await asyncio.sleep(0.012 if self.universal_input.is_active else 0.08)
             pending: list[dict] = []
             while len(pending) < 40:
                 try:
@@ -1110,10 +1233,8 @@ class AllConnectServer:
                 cmd = ev.get("cmd")
                 if cmd == "shortcut_companion_panel":
                     from companion_panel import is_foreground_fullscreen
-                    if (
-                        self._is_feature_enabled("companion_side_panel")
-                        and not is_foreground_fullscreen()
-                    ):
+                    allowed, _ = self.can_open_companion_panel()
+                    if allowed and not is_foreground_fullscreen():
                         self.companion_panel.toggle()
                     continue
                 if cmd == "shortcut_doc_scan":
@@ -1445,7 +1566,7 @@ class AllConnectServer:
     async def _vcam_watcher_loop(self) -> None:
         """Polls Global\\AllConnectVCamMem stream_active and auto-toggles phone camera."""
         while True:
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.05 if self._vcam_phone_streaming else 0.25)
             try:
                 changed, stream_active = self.vcam.poll_state()
                 if changed and stream_active:
@@ -1552,6 +1673,8 @@ class AllConnectServer:
                             )
                     continue
 
+                if not self.vlc_cinema.state in ("playing", "paused"):
+                    await asyncio.sleep(1.0)
                 await asyncio.to_thread(self.vlc_cinema.poll_vlc_sync)
                 if self.vlc_cinema.needs_vlc_restart and not last_needs_restart_logged:
                     last_needs_restart_logged = True
@@ -1620,6 +1743,14 @@ class AllConnectServer:
                 }
             elif action == "clear_notifications":
                 hist = self.notifications.get_history()
+                for entry in hist:
+                    self.adaptive_ai.ml.notif_importance.record_feedback(
+                        str(entry.get("app_name", "")),
+                        str(entry.get("title", "")),
+                        str(entry.get("text", "")),
+                        "noise",
+                    )
+                self.adaptive_ai.ml.save()
                 if self.connected_clients:
                     for entry in hist:
                         nk = str(entry.get("notif_key") or "").strip()
@@ -1632,6 +1763,18 @@ class AllConnectServer:
             elif action == "dismiss_notification":
                 notif_key = str(req.get("notif_key", "")).strip()
                 item_id = str(req.get("id", "")).strip()
+                for entry in self.notifications.get_history():
+                    if (notif_key and str(entry.get("notif_key", "")) == notif_key) or (
+                        item_id and str(entry.get("id", "")) == item_id
+                    ):
+                        self.adaptive_ai.ml.notif_importance.record_feedback(
+                            str(entry.get("app_name", "")),
+                            str(entry.get("title", "")),
+                            str(entry.get("text", "")),
+                            "noise",
+                        )
+                        self.adaptive_ai.ml.save()
+                        break
                 self.notifications.remove_by_notif_key(notif_key, item_id=item_id)
                 sent = False
                 if notif_key and self.connected_clients:
@@ -1647,12 +1790,86 @@ class AllConnectServer:
             elif action == "rescan_adaptive_profile":
                 prof = await asyncio.to_thread(self.adaptive_ai.rescan_pc)
                 resp = {"ok": True, "profile": prof}
+            elif action == "get_adaptive_ai_details":
+                resp = {"ok": True, **self.adaptive_ai.get_details()}
+            elif action == "set_performance_mode":
+                auto_arg = req.get("auto") if "auto" in req else None
+                mode_arg = str(req.get("mode", "")).strip() if "mode" in req else None
+                perf = self.adaptive_ai.set_performance_mode(
+                    auto=None if auto_arg is None else bool(auto_arg),
+                    mode=mode_arg or None,
+                )
+                if self.connected_clients:
+                    await self._forward_to_phone(
+                        {"action": "adaptive_ai_sync", "adaptive_ai": self.adaptive_ai.get_sync_summary()}
+                    )
+                resp = {"ok": True, "performance": perf, "profile": self.adaptive_ai.get_profile()}
+            elif action == "set_adaptive_ai_option":
+                opt_name = str(req.get("option", "")).strip()
+                opt_val = bool(req.get("enabled", False))
+                ok_opt, opts = self.adaptive_ai.set_option(opt_name, opt_val)
+                resp = {"ok": ok_opt, "options": opts}
+            elif action == "record_notification_feedback":
+                self.adaptive_ai.ml.notif_importance.record_feedback(
+                    str(req.get("app", "")),
+                    str(req.get("sender", "")),
+                    str(req.get("text", "")),
+                    str(req.get("label", "noise")),
+                )
+                self.adaptive_ai.ml.save(force=True)
+                resp = {"ok": True, "summary": self.adaptive_ai.ml.notif_importance.summary()}
+            elif action == "run_storage_cleanup":
+                res_cl = await asyncio.to_thread(
+                    self.adaptive_ai.run_storage_cache_cleanup,
+                    dry_run=bool(req.get("dry_run", False)),
+                    force=True,
+                )
+                resp = {"ok": True, **res_cl}
+            elif action == "open_smart_suggestion":
+                target = str(req.get("target", "") or "").strip()
+                opened = False
+                if target.startswith(("http://", "https://")):
+                    import webbrowser
+                    opened = bool(webbrowser.open(target))
+                elif target and Path(target).is_file():
+                    os.startfile(target)
+                    opened = True
+                resp = {"ok": opened, "message": f"Opened {target}" if opened else "Nothing to open"}
+            elif action == "clear_ai_timeline":
+                self.adaptive_ai.clear_timeline()
+                resp = {"ok": True, "timeline": []}
             elif action == "toggle_companion_panel":
-                if not self._is_feature_enabled("companion_side_panel"):
-                    resp = {"ok": False, "message": "Companion Side Panel is OFF in Settings"}
+                allowed, deny_msg = self.can_open_companion_panel()
+                if not allowed:
+                    resp = {"ok": False, "message": deny_msg}
                 else:
                     opened_now = self.companion_panel.toggle()
                     resp = {"ok": True, "companion_panel_open": bool(opened_now)}
+            elif action == "set_mirror_quality":
+                tier = str(req.get("tier", "auto") or "auto").strip().lower()
+                if tier not in ("auto", "4k", "2k", "1080p", "720p"):
+                    tier = "auto"
+                self.mirror_quality_tier = tier
+                sent = False
+                if self.connected_clients:
+                    sent = await self._forward_to_phone(
+                        {"action": "phone_control", "command": "set_mirror_quality", "tier": tier}
+                    )
+                resp = {"ok": True, "tier": tier, "sent": sent}
+            elif action == "open_virtual_phone":
+                if not self._is_feature_enabled("remote_phone_on_pc"):
+                    resp = {"ok": False, "message": "Phone Screen on PC is OFF in Settings"}
+                else:
+                    if self.connected_clients and not self.screen_cast_active:
+                        await self._forward_to_phone(
+                            {"action": "phone_control", "command": "start_screen_cast"}
+                        )
+                    self.multi_app.show_window(
+                        app_name=str(self.phone_state.get("phone_name") or "Phone"),
+                        mode_label="Virtual Phone",
+                        quality_tier=self.mirror_quality_tier,
+                    )
+                    resp = {"ok": True, "message": "Frameless Virtual Phone opened"}
             elif action == "send_clipboard_to_phone":
                 if not self.connected_clients:
                     resp = {"ok": False, "message": "Phone is offline"}
@@ -1688,14 +1905,20 @@ class AllConnectServer:
                 elif not self.connected_clients:
                     resp = {"ok": False, "message": "Phone is offline"}
                 else:
-                    fwd_payload: dict[str, Any] = {"action": "remote_screen_input"}
+                    fwd_payload: dict[str, Any] = {"action": "phone_screen_input"}
                     for k in ("cmd", "x", "y", "x1", "y1", "x2", "y2", "ms", "key", "text"):
                         if k in req:
                             fwd_payload[k] = req[k]
                     sent = await self._forward_to_phone(fwd_payload)
                     resp = {"ok": sent}
             elif action == "multi_app_status":
-                resp = {"ok": True, **(await asyncio.to_thread(self.multi_app.get_adb_status))}
+                adb_st = await asyncio.to_thread(self.multi_app.get_adb_status)
+                resp = {
+                    "ok": True,
+                    "multi_app_pack_installed": self.multi_app.is_pack_installed(),
+                    "active_windows_count": self.multi_app.get_active_windows_count(),
+                    **adb_st,
+                }
             elif action == "multi_app_adb_pair":
                 resp = await asyncio.to_thread(
                     self.multi_app.adb_pair_and_connect,
@@ -1716,42 +1939,52 @@ class AllConnectServer:
                 if not pkg:
                     resp = {"ok": False, "message": "Missing package name"}
                 else:
-                    vd_ok, disp_id = await asyncio.to_thread(
-                        self.multi_app.try_launch_virtual_display, pkg
+                    scrcpy_ok, scrcpy_msg = await asyncio.to_thread(
+                        self.multi_app.launch_scrcpy_virtual_display, pkg, app_name
                     )
-                    caps = self.phone_state.get("capabilities") or {}
-                    if vd_ok:
-                        await self._forward_to_phone(
-                            {"action": "phone_control", "command": "start_screen_cast"}
-                        )
-                        self.multi_app.show_window(
-                            app_name=app_name,
-                            package=pkg,
-                            mode_label=f"Virtual Display #{disp_id}",
-                        )
+                    if scrcpy_ok:
                         resp = {
                             "ok": True,
-                            "mode": "virtual_display",
-                            "message": f"Opened {app_name} on Virtual Display #{disp_id}",
+                            "mode": "scrcpy_virtual_display",
+                            "active_windows_count": self.multi_app.get_active_windows_count(),
+                            "message": scrcpy_msg,
                         }
                     else:
-                        launch_resp = await self._request_from_phone(
-                            {"action": "apps_request", "op": "launch", "package": pkg},
-                            timeout=10.0,
+                        vd_ok, disp_id = await asyncio.to_thread(
+                            self.multi_app.try_launch_virtual_display, pkg
                         )
-                        await self._forward_to_phone(
-                            {"action": "phone_control", "command": "start_screen_cast"}
-                        )
-                        self.multi_app.show_window(
-                            app_name=app_name,
-                            package=pkg,
-                            mode_label="Pop-Out Mirror",
-                        )
-                        resp = {
-                            "ok": bool(launch_resp.get("ok", True)),
-                            "mode": "pop_out_fallback",
-                            "message": f"Opened {app_name} in Pop-Out Window",
-                        }
+                        if vd_ok:
+                            await self._forward_to_phone(
+                                {"action": "phone_control", "command": "start_screen_cast"}
+                            )
+                            self.multi_app.show_window(
+                                app_name=app_name,
+                                package=pkg,
+                                mode_label=f"Virtual Display #{disp_id}",
+                            )
+                            resp = {
+                                "ok": True,
+                                "mode": "virtual_display",
+                                "message": f"Opened {app_name} on Virtual Display #{disp_id}",
+                            }
+                        else:
+                            launch_resp = await self._request_from_phone(
+                                {"action": "apps_request", "op": "launch", "package": pkg},
+                                timeout=10.0,
+                            )
+                            await self._forward_to_phone(
+                                {"action": "phone_control", "command": "start_screen_cast"}
+                            )
+                            self.multi_app.show_window(
+                                app_name=app_name,
+                                package=pkg,
+                                mode_label="Pop-Out Mirror",
+                            )
+                            resp = {
+                                "ok": bool(launch_resp.get("ok", True)),
+                                "mode": "pop_out_fallback",
+                                "message": f"Opened {app_name} in Pop-Out Window",
+                            }
             elif action == "reply_notification":
                 notif_key = str(req.get("notif_key", "")).strip()
                 reply_text = str(req.get("reply_text", "")).strip()
@@ -1768,6 +2001,10 @@ class AllConnectServer:
                         }
                     )
                     if sent:
+                        self.adaptive_ai.ml.notif_importance.record_feedback(
+                            "", "", reply_text, "important"
+                        )
+                        self.adaptive_ai.ml.save()
                         print(f"[NOTIF REPLY] Sent reply ({len(reply_text)} chars)")
                     resp = {
                         "ok": sent,
@@ -1818,7 +2055,17 @@ class AllConnectServer:
                     self.phone_state.get("bt_call_audio_ready")
                     or self.phone_state.get("bt_pc_in_range")
                 )
-                unlock_summary = self._get_unlock_status_summary()
+                now_st = time.monotonic()
+                if (now_st - getattr(self, "_status_cache_ts", 0.0)) >= 3.0 or not getattr(self, "_status_local_ip_cache", ""):
+                    self._status_local_ip_cache = get_local_ip()
+                    self._status_unlock_cache = self._get_unlock_status_summary()
+                    self._status_cache_ts = now_st
+                    try:
+                        wl = "vlc_cinema" if self.vlc_cinema.state == "playing" else "normal"
+                        self.adaptive_ai.update_runtime_metrics(workload=wl)
+                    except Exception:
+                        pass
+                unlock_summary = self._status_unlock_cache
                 gw_mode = self._current_connection_mode()
                 cf_exe = getattr(self.global_tunnel, "cloudflared_exe", None)
                 tunnel_url = self.global_tunnel.wss_url
@@ -1836,7 +2083,7 @@ class AllConnectServer:
                     "connected_devices": list(self.connected_clients.keys()),
                     "connection_mode": gw_mode,
                     "security_mode": "Cloud TLS + HMAC" if gw_mode == "global" else "LAN Strict HMAC",
-                    "local_ip": get_local_ip(),
+                    "local_ip": getattr(self, "_status_local_ip_cache", "") or get_local_ip(),
                     "local_port": self.port,
                     "global_ws_url": tunnel_url,
                     "global_tunnel_health": tunnel_health,
@@ -1858,6 +2105,9 @@ class AllConnectServer:
                     "bt_onboarding_verified": bool(self._bt_onboarding_verified),
                     "adaptive_profile": self.adaptive_ai.get_profile(),
                     "companion_panel_open": self.companion_panel.is_open(),
+                    "mirror_quality_tier": self.mirror_quality_tier,
+                    "mirror_live_fps": round(self.mirror_live_fps, 1),
+                    "mirror_live_bitrate_mbps": round(self.mirror_live_bitrate_mbps, 2),
                 }
             elif action == "reconnect_global_tunnel":
                 if getattr(self.global_tunnel, "cloudflared_exe", None):
@@ -2010,6 +2260,19 @@ class AllConnectServer:
                     }
                 else:
                     resp = {"ok": False, "message": f"Unknown call action: {cmd}"}
+            elif action == "offline_bt_hotspot":
+                from bt_audio import trigger_offline_bt_hotspot
+                shared_key = None
+                for did in list(self.security.paired_devices.keys()):
+                    shared_key = self.security.get_hmac_key(did)
+                    if shared_key:
+                        break
+                ok_hs, msg_hs = await trigger_offline_bt_hotspot(
+                    phone_name=str(self.phone_state.get("phone_name", "") or ""),
+                    phone_bt_name=str(self.phone_state.get("phone_bt_name", "") or ""),
+                    shared_key_bytes=shared_key,
+                )
+                resp = {"ok": ok_hs, "message": msg_hs}
             elif action == "phone_control":
                 cmd = str(req.get("command", "")).strip()
                 if cmd == "transfer_audio":
@@ -2034,10 +2297,28 @@ class AllConnectServer:
                         "message": "Find My Phone is OFF in Settings",
                     }
                 elif not self.connected_clients:
-                    resp = {"ok": False, "message": "Phone is offline"}
+                    if cmd == "toggle_hotspot":
+                        from bt_audio import trigger_offline_bt_hotspot
+                        shared_key = None
+                        for did in list(self.security.paired_devices.keys()):
+                            shared_key = self.security.get_hmac_key(did)
+                            if shared_key:
+                                break
+                        ok_hs, msg_hs = await trigger_offline_bt_hotspot(
+                            phone_name=str(self.phone_state.get("phone_name", "") or ""),
+                            phone_bt_name=str(self.phone_state.get("phone_bt_name", "") or ""),
+                            shared_key_bytes=shared_key,
+                        )
+                        resp = {"ok": ok_hs, "message": msg_hs, "offline_bt": True}
+                    else:
+                        resp = {"ok": False, "message": "Phone is offline"}
                 else:
                     if cmd == "set_dnd":
-                        self.phone_state["dnd_enabled"] = bool(req.get("enabled", False))
+                        en_dnd = bool(req.get("enabled", False))
+                        self.phone_state["dnd_enabled"] = en_dnd
+                        if en_dnd:
+                            # DND ON automatically turns Mute ON too.
+                            self.phone_state["is_muted"] = True
                     elif cmd == "set_mute":
                         self.phone_state["is_muted"] = bool(req.get("muted", False))
                     elif cmd == "ring_phone":
@@ -2051,7 +2332,12 @@ class AllConnectServer:
                                 self.bt_audio.try_reconnect_profile(preferred_name=phone_name, force=True)
                             )
                         if not self.call_audio.is_active:
-                            asyncio.create_task(asyncio.to_thread(self.call_audio.start, phone_name))
+                            async def _start_dial_bridge(p_name: str = phone_name) -> None:
+                                ok_b, _ = await asyncio.to_thread(self.call_audio.start, p_name)
+                                if not ok_b and self.active_call.get("state") in ("ringing", "active"):
+                                    self.active_call["audio_on_pc"] = False
+                                    self.phone_state["call_audio_on_pc"] = False
+                            asyncio.create_task(_start_dial_bridge())
 
                     forward_payload = {"action": "phone_control", "command": cmd}
                     for k in ("enabled", "muted", "ring", "number"):
@@ -2463,7 +2749,9 @@ class AllConnectServer:
                         except Exception as exc:
                             resp = {"ok": False, "message": str(exc)}
             elif action == "send_link":
-                if not self.connected_clients:
+                if not self._is_feature_enabled("link_handoff"):
+                    resp = {"ok": False, "message": "Link Handoff is turned OFF in settings."}
+                elif not self.connected_clients:
                     resp = {
                         "ok": False,
                         "message": "No phone connected. Make sure All Connect is Online on your phone.",
@@ -2484,7 +2772,9 @@ class AllConnectServer:
                             "message": "Sent link to phone." if sent else "Failed to notify connected phone.",
                         }
             elif action == "send_text":
-                if not self.connected_clients:
+                if not self._is_feature_enabled("clipboard_sync"):
+                    resp = {"ok": False, "message": "Clipboard Sync is turned OFF in settings."}
+                elif not self.connected_clients:
                     resp = {
                         "ok": False,
                         "message": "No phone connected. Make sure All Connect is Online on your phone.",
@@ -2633,10 +2923,15 @@ class AllConnectServer:
                         import mimetypes
                         ps_script = (
                             "Add-Type -AssemblyName System.Windows.Forms; "
+                            "$owner = New-Object System.Windows.Forms.Form; "
+                            "$owner.TopMost = $true; $owner.ShowInTaskbar = $false; "
+                            "$owner.StartPosition = 'Manual'; $owner.Location = New-Object System.Drawing.Point(-32000,-32000); "
+                            "$owner.Show(); $owner.Hide(); "
                             "$d = New-Object System.Windows.Forms.OpenFileDialog; "
                             "$d.Title = 'Select Image or GIF for MMS'; "
                             "$d.Filter = 'Images & GIFs|*.png;*.jpg;*.jpeg;*.gif;*.webp'; "
-                            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+                            "if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }; "
+                            "$owner.Dispose()"
                         )
                         proc = subprocess.run(
                             ["powershell.exe", "-NoProfile", "-STA", "-Command", ps_script],
@@ -2729,8 +3024,21 @@ class AllConnectServer:
             elif action == "get_additional_packs":
                 import additional_packs
 
-                packs = await asyncio.to_thread(additional_packs.list_packs)
-                resp = {"ok": True, "packs": packs}
+                force_refresh = bool(req.get("refresh", False))
+                packs = await asyncio.to_thread(additional_packs.list_packs, refresh=force_refresh)
+                mounts = await asyncio.to_thread(additional_packs.get_dynamic_mounts)
+                resp = {"ok": True, "packs": packs, "mounts": mounts}
+            elif action == "get_dynamic_mounts":
+                import additional_packs
+
+                if req.get("refresh"):
+                    await asyncio.to_thread(additional_packs.refresh_catalog, force=True)
+                mounts = await asyncio.to_thread(additional_packs.get_dynamic_mounts)
+                resp = {"ok": True, "mounts": mounts}
+            elif action == "plugin_action":
+                pack_id = str(req.get("pack_id", "")).strip()
+                op = str(req.get("op", "")).strip()
+                resp = await self.plugin_loader.dispatch_plugin_action(pack_id, op, req)
             elif action == "install_additional_pack":
                 import additional_packs
 
@@ -2807,6 +3115,9 @@ class AllConnectServer:
                 if self.connected_clients:
                     await self._forward_to_phone({"action": "vcam_control", "cmd": "stop"})
                 resp = {"ok": True, **self.vcam.status()}
+            elif self.plugin_loader.has_direct_action(action):
+                dyn_resp = await self.plugin_loader.dispatch_direct_action(action, req)
+                resp = dyn_resp if isinstance(dyn_resp, dict) else {"ok": False, "message": "Invalid plugin response"}
             else:
                 resp = {"ok": False, "message": "Invalid IPC action"}
 
@@ -2833,16 +3144,31 @@ class AllConnectServer:
         img_ok, init_hash, _ = await asyncio.to_thread(get_clipboard_image_b64)
         if img_ok and init_hash:
             self._last_clipboard_img_hash = init_hash
+        last_seq = -1
 
         while True:
             await asyncio.sleep(0.6)
             if not self.connected_clients or not self._is_feature_enabled("clipboard_sync"):
                 continue
 
+            if sys.platform == "win32":
+                try:
+                    cur_seq = int(ctypes.windll.user32.GetClipboardSequenceNumber())
+                    if cur_seq == last_seq:
+                        continue
+                    last_seq = cur_seq
+                except Exception:
+                    pass
+
             ok, current_text = await asyncio.to_thread(get_clipboard_text)
             if ok and current_text and current_text != self._last_clipboard_text:
                 if len(current_text) <= MAX_CLIPBOARD_CHARS:
                     self._last_clipboard_text = current_text
+                    cb_cls = self.adaptive_ai.ml.clipboard_intent.classify(current_text)
+                    if cb_cls.get("auto_clear_sec", 0) > 0:
+                        self._schedule_secret_clipboard_autoclear(
+                            current_text, delay_sec=int(cb_cls["auto_clear_sec"])
+                        )
                     print(f"[CLIPBOARD AUTO] PC -> Phone ({len(current_text)} chars)")
                     await self._forward_to_phone(
                         {
@@ -2876,6 +3202,12 @@ class AllConnectServer:
         self.last_seen[device_id] = int(time.time())
 
         if action == "heartbeat":
+            now_hb = time.monotonic()
+            prev_hb = self._last_heartbeat_ts.get(device_id)
+            self._last_heartbeat_ts[device_id] = now_hb
+            if prev_hb is not None:
+                gap_ms = max(0.0, (now_hb - prev_hb - 8.0) * 1000.0)
+                self.adaptive_ai.ml.network_drop.observe(gap_ms)
             pc_locked, hb_ips = await asyncio.gather(
                 asyncio.to_thread(is_windows_workstation_locked),
                 asyncio.to_thread(get_all_local_ips),
@@ -2892,9 +3224,42 @@ class AllConnectServer:
                     "local_ips": hb_ips,
                     "laptop_battery": get_laptop_battery_info(),
                     "pc_locked": pc_locked,
+                    "adaptive_ai": self.adaptive_ai.get_sync_summary(),
                     "global_ws_url": self.global_tunnel.wss_url,
                     "firebase_db_url": self.firebase_sync.db_url,
                     "server_time": int(time.time()),
+                },
+            )
+            return
+
+        if action == "set_performance_mode":
+            auto_arg = payload.get("auto") if "auto" in payload else None
+            mode_arg = str(payload.get("mode", "")).strip() if "mode" in payload else None
+            self.adaptive_ai.set_performance_mode(
+                auto=None if auto_arg is None else bool(auto_arg),
+                mode=mode_arg or None,
+            )
+            await self._send_encrypted(
+                websocket,
+                device_id,
+                {
+                    "action": "adaptive_ai_sync",
+                    "adaptive_ai": self.adaptive_ai.get_sync_summary(),
+                },
+            )
+            return
+
+        if action == "plugin_action":
+            pack_id = str(payload.get("pack_id", "")).strip()
+            op = str(payload.get("op", "")).strip()
+            plug_resp = await self.plugin_loader.dispatch_plugin_action(pack_id, op, payload)
+            await self._send_encrypted(
+                websocket,
+                device_id,
+                {
+                    "action": "plugin_action_response",
+                    "req_id": str(payload.get("req_id", "")),
+                    **plug_resp,
                 },
             )
             return
@@ -2980,7 +3345,9 @@ class AllConnectServer:
             for key in (
                 "phone_name",
                 "battery_percent",
+                "battery_temp_c",
                 "is_charging",
+                "permissions",
                 "wifi_connected",
                 "bluetooth_connected",
                 "hotspot_enabled",
@@ -3006,6 +3373,11 @@ class AllConnectServer:
             if "capabilities" in payload and isinstance(payload["capabilities"], dict):
                 self.phone_state["capabilities"] = payload["capabilities"]
                 self.adaptive_ai.update_phone_capabilities(payload["capabilities"])
+            if "phone_ai" in payload and isinstance(payload["phone_ai"], dict):
+                self.phone_state["phone_ai"] = payload["phone_ai"]
+                self.adaptive_ai.update_phone_ai_state(payload["phone_ai"])
+            if "phone_game_mode" in payload:
+                self.phone_state["phone_game_mode"] = bool(payload["phone_game_mode"])
             self._check_phone_battery_alerts()
             if (
                 self._is_feature_enabled("proximity_auto_lock")
@@ -3032,6 +3404,9 @@ class AllConnectServer:
             wp_b64 = payload.get("image_b64")
             if isinstance(wp_b64, str) and wp_b64:
                 self.phone_state["wallpaper_b64"] = wp_b64
+                self.phone_state["wallpaper_hash"] = hashlib.blake2b(
+                    wp_b64.encode("ascii", errors="ignore"), digest_size=8
+                ).hexdigest()
                 print(f"[PHONE WALLPAPER] Synced ({len(wp_b64) // 1024} KB)")
             return
 
@@ -3070,6 +3445,21 @@ class AllConnectServer:
                 print(f"[CALL LOG] Synced {len(cleaned_logs)} recent calls from phone")
             return
 
+        if action == "phone_battery_auto_shutdown":
+            pct = int(payload.get("battery_percent", 15) or 15)
+            msg = str(
+                payload.get("message")
+                or f"Phone battery hit {pct}% — All Connect shutting down automatically to save battery"
+            ).strip()
+            self.adaptive_ai.log_decision("battery", msg)
+            self.notifications.show_notification(
+                app_name="Battery Saver",
+                title=f"Phone Auto-OFF ({pct}% Battery)",
+                text=msg,
+                can_reply=False,
+            )
+            return
+
         if action == "call_state_update":
             state = str(payload.get("state", "idle")).strip().lower()
             raw_number = str(payload.get("number", "")).strip()
@@ -3081,6 +3471,13 @@ class AllConnectServer:
             resolved_name = self._resolve_caller_name(raw_name, raw_number)
 
             if state == "ringing":
+                if self.adaptive_ai.on_phone_call_state_changed("ringing") == "pause":
+                    try:
+                        from controls import send_media_command
+                        await asyncio.to_thread(send_media_command, "play_pause")
+                    except Exception:
+                        pass
+                self.call_audio.set_muted(False)
                 if time.monotonic() < self._call_end_cooldown_until:
                     return
                 prev_state = self.active_call.get("state")
@@ -3157,7 +3554,14 @@ class AllConnectServer:
                     "ignored": False,
                 }
             else:
+                if self.adaptive_ai.on_phone_call_state_changed("idle") == "resume":
+                    try:
+                        from controls import send_media_command
+                        await asyncio.to_thread(send_media_command, "play_pause")
+                    except Exception:
+                        pass
                 self.notifications.dismiss_incoming_call()
+                self.call_audio.set_muted(False)
                 if self.call_audio.is_active:
                     await asyncio.to_thread(self.call_audio.stop)
                 self.phone_state["call_audio_on_pc"] = False
@@ -3213,13 +3617,15 @@ class AllConnectServer:
 
         # --- Phone Notification Sync + Auto OTP Copy + Direct Reply ---
         if action == "phone_notification":
+            if not self._is_feature_enabled("notifications_sync"):
+                return
             app_name = str(payload.get("app_name", "Phone")).strip() or "Phone"
             package_name = str(payload.get("package_name", "")).strip()
             notif_key = str(payload.get("notif_key", "")).strip()
             can_reply = bool(payload.get("can_reply", False))
             title = str(payload.get("title", "")).strip()
             text = str(payload.get("text", "")).strip()
-            auto_copy_otp = bool(payload.get("auto_copy_otp", True))
+            auto_copy_otp = bool(payload.get("auto_copy_otp", True)) and self._is_feature_enabled("auto_otp_copy")
             notif_ts = int(payload.get("ts", int(time.time())))
             icon_b64 = str(payload.get("icon_b64", "")).strip()
 
@@ -3232,20 +3638,29 @@ class AllConnectServer:
                 cb_ok, _ = await asyncio.to_thread(set_clipboard_text, otp)
                 if cb_ok:
                     self._last_clipboard_text = otp
+                    self._schedule_secret_clipboard_autoclear(otp, delay_sec=60)
                 otp_copied = bool(cb_ok)
 
-            self.notifications.show_notification(
-                app_name=app_name,
-                title=title,
-                text=text,
-                otp=otp,
-                otp_copied=otp_copied,
-                package_name=package_name,
-                notif_key=notif_key,
-                can_reply=can_reply,
-                ts=notif_ts,
-                icon_b64=icon_b64,
+            pred = self.adaptive_ai.ml.notif_importance.predict(app_name, title, title, text)
+            suppress_popup, _ = self.adaptive_ai.should_suppress_popup(
+                is_call=("call" in app_name.lower()),
+                is_otp=bool(otp),
             )
+            if suppress_popup and pred.get("priority") != "urgent":
+                self.adaptive_ai.queue_digest_notification(app_name, title, text)
+            else:
+                self.notifications.show_notification(
+                    app_name=app_name,
+                    title=title,
+                    text=text,
+                    otp=otp,
+                    otp_copied=otp_copied,
+                    package_name=package_name,
+                    notif_key=notif_key,
+                    can_reply=can_reply,
+                    ts=notif_ts,
+                    icon_b64=icon_b64,
+                )
 
             if otp and otp_copied:
                 await self._send_encrypted(
@@ -3365,6 +3780,22 @@ class AllConnectServer:
             ok, msg = await asyncio.to_thread(set_clipboard_text, text)
             if ok:
                 self._last_clipboard_text = text
+                cb_cls = self.adaptive_ai.ml.clipboard_intent.classify(text)
+                if cb_cls.get("auto_clear_sec", 0) > 0:
+                    self._schedule_secret_clipboard_autoclear(
+                        text, delay_sec=int(cb_cls["auto_clear_sec"])
+                    )
+                else:
+                    sug = self.adaptive_ai.register_smart_suggestion(text=text)
+                    if sug is not None:
+                        sup_s, _ = self.adaptive_ai.should_suppress_popup(is_call=False, is_otp=False)
+                        if not sup_s:
+                            self.notifications.show_notification(
+                                app_name="Smart Assistant",
+                                title=sug["label"],
+                                text=sug["target"][:140],
+                                can_reply=False,
+                            )
             await self._send_encrypted(
                 websocket,
                 device_id,
@@ -3480,7 +3911,7 @@ class AllConnectServer:
                     await self._send_encrypted(
                         websocket,
                         device_id,
-                        {"action": "pc_fs_list_data", "req_id": req_id, "ok": False, "error": path_err},
+                        {"action": "pc_fs_list_data", "req_id": req_id, "ok": False, "error": path_err, "message": path_err},
                     )
                     return
                 raw_path = str(resolved_p)
@@ -3739,11 +4170,16 @@ class AllConnectServer:
                 websocket, device_id, max_width=max_w, quality=quality
             )
             if (
-                self.client_modes.get(device_id) == "local"
+                self.client_modes.get(device_id) in ("local", "global")
                 and self._is_feature_enabled("vlc_cinema_mode")
             ):
+                if not self.vlc_cinema.state in ("playing", "paused"):
+                    await asyncio.sleep(1.0)
                 await asyncio.to_thread(self.vlc_cinema.poll_vlc_sync)
-                vlc_payload = self.vlc_cinema.build_state_payload(local_ip=get_local_ip())
+                vlc_payload = self.vlc_cinema.build_state_payload(
+                    local_ip=get_local_ip(),
+                    global_ws_url=getattr(self.global_tunnel, "wss_url", ""),
+                )
                 vlc_payload["pc_locked"] = await asyncio.to_thread(
                     is_windows_workstation_locked
                 )
@@ -3780,6 +4216,8 @@ class AllConnectServer:
                 )
             elif cmd in ("play", "pause", "toggle_pause", "seek", "stop"):
                 await asyncio.to_thread(self.vlc_cinema.send_command, cmd, payload.get("val"))
+                if not self.vlc_cinema.state in ("playing", "paused"):
+                    await asyncio.sleep(1.0)
                 await asyncio.to_thread(self.vlc_cinema.poll_vlc_sync)
                 vlc_payload = self.vlc_cinema.build_state_payload(
                     local_ip=get_local_ip(),
@@ -3899,6 +4337,7 @@ class AllConnectServer:
                 cb_ok, _ = await asyncio.to_thread(set_clipboard_image_b64, cb_img_b64)
                 copied_cb = bool(cb_ok)
                 if copied_cb:
+                    self._clipboard_img_suppress_until = time.monotonic() + 1.5
                     _, init_h, _ = await asyncio.to_thread(get_clipboard_image_b64)
                     if init_h:
                         self._last_clipboard_img_hash = init_h
@@ -4045,6 +4484,22 @@ class AllConnectServer:
             ok, msg = await asyncio.to_thread(set_clipboard_text, text)
             if ok:
                 self._last_clipboard_text = text
+                cb_cls = self.adaptive_ai.ml.clipboard_intent.classify(text)
+                if cb_cls.get("auto_clear_sec", 0) > 0:
+                    self._schedule_secret_clipboard_autoclear(
+                        text, delay_sec=int(cb_cls["auto_clear_sec"])
+                    )
+                else:
+                    sug = self.adaptive_ai.register_smart_suggestion(text=text)
+                    if sug is not None:
+                        sup_s, _ = self.adaptive_ai.should_suppress_popup(is_call=False, is_otp=False)
+                        if not sup_s:
+                            self.notifications.show_notification(
+                                app_name="Smart Assistant",
+                                title=sug["label"],
+                                text=sug["target"][:140],
+                                can_reply=False,
+                            )
                 preview = text if len(text) <= 100 else text[:97] + "..."
                 self.notifications.show_notification(
                     app_name="Instant Photo OCR",
@@ -4061,6 +4516,9 @@ class AllConnectServer:
                     "message": "OCR text copied to PC clipboard!" if ok else msg,
                 },
             )
+            return
+
+        if action == "control_ack":
             return
 
         await self._send_encrypted(
@@ -4228,7 +4686,16 @@ class AllConnectServer:
 
         raw_q_name = (query.get("name") or [""])[0]
         raw_hdr_name = headers.get("x-file-name", "")
-        raw_name = raw_q_name or (urllib.parse.unquote_plus(raw_hdr_name) if raw_hdr_name else "")
+        raw_name = raw_q_name or (urllib.parse.unquote(raw_hdr_name) if raw_hdr_name else "")
+        te = headers.get("transfer-encoding", "").lower()
+        if clen <= 0 and "chunked" not in te:
+            await self._send_http_json_response(
+                write_fn,
+                400,
+                {"ok": False, "error": "Missing positive Content-Length or chunked Transfer-Encoding"},
+                keep_alive=False,
+            )
+            return False
         raw_dir = (query.get("dir") or [""])[0]
         if raw_dir:
             safe_ok, dir_path, path_err = is_safe_pc_path(raw_dir)
@@ -4247,9 +4714,8 @@ class AllConnectServer:
 
         clean_name = sanitize_filename(raw_name, 1)
         dest_path = unique_destination_path(save_dir, clean_name)
-        part_path = dest_path.with_name(dest_path.name + ".part")
+        part_path = dest_path.with_name(f"{dest_path.name}.part.{secrets.token_hex(4)}")
         written = 0
-        te = headers.get("transfer-encoding", "").lower()
         t_start = time.perf_counter()
 
         try:
@@ -4811,6 +5277,16 @@ class AllConnectServer:
                         )
                     if self.screen_viewers:
                         await self._broadcast_screen_data(msg)
+                    self._mirror_fps_count += 1
+                    self._mirror_bytes_sum += len(msg)
+                    now_m = time.monotonic()
+                    dt_m = now_m - self._mirror_fps_window_start
+                    if dt_m >= 1.0:
+                        self.mirror_live_fps = self._mirror_fps_count / dt_m
+                        self.mirror_live_bitrate_mbps = (self._mirror_bytes_sum * 8.0) / (dt_m * 1_000_000.0)
+                        self._mirror_fps_window_start = now_m
+                        self._mirror_fps_count = 0
+                        self._mirror_bytes_sum = 0
                     try:
                         await websocket.send("a")
                     except Exception:
@@ -4905,7 +5381,13 @@ class AllConnectServer:
         self.phone_state["bt_pc_in_range"] = False
         self.phone_state["phone_bt_mac"] = ""
         self.phone_state["phone_bt_name"] = ""
-        self.phone_state["wallpaper_b64"] = None
+        self.phone_state["wallpaper_b64"] = ""
+        self.phone_state["wallpaper_hash"] = ""
+        self.phone_state["wifi_connected"] = False
+        self.phone_state["hotspot_enabled"] = False
+        self.phone_state["network_bars"] = 0
+        self.phone_state["network_type"] = ""
+        self.phone_state["battery_percent"] = 0
         self.phone_state["capabilities"] = {}
         self._bt_onboarding_verified = False
         self.active_call = self._default_active_call()
@@ -4928,6 +5410,19 @@ class AllConnectServer:
                     p.unlink()
             except Exception as exc:
                 print(f"[UNPAIR] Could not remove {p}: {exc}")
+        try:
+            def _notify_unlock_unpair():
+                req = urllib.request.Request(
+                    "http://127.0.0.1:8769/internal/unpair-cleanup",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3):
+                    pass
+            await asyncio.to_thread(_notify_unlock_unpair)
+        except Exception:
+            pass
         print("[UNPAIR] Phone unpaired and pairing data cleared.")
 
     async def _connection_handler(self, websocket: websockets.ServerConnection) -> None:
@@ -5059,6 +5554,7 @@ class AllConnectServer:
                             "pc_bt_name": self._pc_bt_name,
                             "laptop_battery": get_laptop_battery_info(),
                             "pc_locked": pc_locked_now,
+                            "adaptive_ai": self.adaptive_ai.get_sync_summary(),
                             "toggles": asdict(self.settings.toggles),
                             "transfer_port": self.transfer_port,
                             "transfer_key": transfer_key,
@@ -5287,6 +5783,13 @@ class AllConnectServer:
         self._vcam_task = asyncio.create_task(self._vcam_watcher_loop())
         self._vlc_cinema_task = asyncio.create_task(self._vlc_cinema_watcher_loop())
         self._bt_reconnect_task = asyncio.create_task(self._bt_auto_reconnect_loop())
+        self._master_ai_task = asyncio.create_task(self._master_ai_loop())
+        try:
+            import additional_packs
+
+            self.plugin_loader.load_all_installed(additional_packs.load_state_map())
+        except Exception:
+            pass
 
         srv_ref = self
 
@@ -5376,19 +5879,21 @@ class AllConnectServer:
                 return super().eof_received()
 
             def connection_lost(self, exc: Exception | None) -> None:
-                if self._gw_mode == "http" and self._http_reader is not None:
-                    try:
-                        if getattr(self._http_reader, "_exception", None) is None:
-                            if exc is not None:
-                                self._http_reader.set_exception(exc)
-                            elif not getattr(self._http_reader, "_eof", False):
-                                self._http_reader.set_exception(
-                                    ConnectionResetError("Connection lost")
-                                )
-                            else:
-                                self._http_reader.feed_eof()
-                    except Exception:
-                        pass
+                if self._gw_mode == "http":
+                    if self._http_reader is not None:
+                        try:
+                            if getattr(self._http_reader, "_exception", None) is None:
+                                if exc is not None:
+                                    self._http_reader.set_exception(exc)
+                                elif not getattr(self._http_reader, "_eof", False):
+                                    self._http_reader.set_exception(
+                                        ConnectionResetError("Connection lost")
+                                    )
+                                else:
+                                    self._http_reader.feed_eof()
+                        except Exception:
+                            pass
+                    return
                 super().connection_lost(exc)
 
             async def handshake(
@@ -5523,6 +6028,8 @@ class AllConnectServer:
                 self._vcam_task,
                 self._vlc_cinema_task,
                 self._bt_reconnect_task,
+                self._master_ai_task,
+                self._otp_autoclear_task,
             ):
                 if task:
                     task.cancel()
@@ -5562,8 +6069,8 @@ async def run_self_test() -> None:
         ipc_port=test_ipc_port,
         enable_discovery=False,
         enable_global_tunnel=False,
+        adaptive_profile_path=tmp_dir / "adaptive_profile.json",
     )
-    server.adaptive_ai.profile_path = tmp_dir / "adaptive_profile.json"
     test_phone_id = "phone-self-test-01"
     try:
         qr_session = server.generate_pairing_qr(host_ip="127.0.0.1")

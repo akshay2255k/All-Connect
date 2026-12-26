@@ -389,15 +389,20 @@ class LiquidGlassCard extends StatelessWidget {
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: p.isDark
+          colors: tintOverride != null
               ? [
                   fill,
-                  const Color(0xA614161C),
+                  fill.withValues(alpha: (fill.a * 0.85).clamp(0.0, 1.0)),
                 ]
-              : [
-                  fill,
-                  const Color(0x88EDF3FC),
-                ],
+              : (p.isDark
+                  ? [
+                      fill,
+                      const Color(0xA614161C),
+                    ]
+                  : [
+                      fill,
+                      const Color(0x88EDF3FC),
+                    ]),
         ),
         border: Border.all(color: border, width: 1.2),
         boxShadow: [

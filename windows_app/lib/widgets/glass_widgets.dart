@@ -835,3 +835,118 @@ class _ThemeMiniPreviewCardState extends State<ThemeMiniPreviewCard> {
     }
   }
 }
+
+class TactileHoverScale extends StatefulWidget {
+  const TactileHoverScale({
+    super.key,
+    required this.child,
+    this.hoverScale = 1.025,
+    this.pressScale = 0.975,
+    this.duration = const Duration(milliseconds: 160),
+    this.enabled = true,
+  });
+
+  final Widget child;
+  final double hoverScale;
+  final double pressScale;
+  final Duration duration;
+  final bool enabled;
+
+  @override
+  State<TactileHoverScale> createState() => _TactileHoverScaleState();
+}
+
+class _TactileHoverScaleState extends State<TactileHoverScale> {
+  bool _hovered = false;
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) return widget.child;
+    final scale = _pressed
+        ? widget.pressScale
+        : (_hovered ? widget.hoverScale : 1.0);
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() {
+        _hovered = false;
+        _pressed = false;
+      }),
+      child: Listener(
+        onPointerDown: (_) => setState(() => _pressed = true),
+        onPointerUp: (_) => setState(() => _pressed = false),
+        onPointerCancel: (_) => setState(() => _pressed = false),
+        child: AnimatedScale(
+          scale: scale,
+          duration: widget.duration,
+          curve: Curves.easeOutCubic,
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+class AnimatedStatusPill extends StatelessWidget {
+  const AnimatedStatusPill({
+    super.key,
+    required this.label,
+    required this.active,
+    required this.activeColor,
+    required this.inactiveColor,
+    this.icon,
+    this.padding = const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+    this.fontSize = 11.5,
+  });
+
+  final String label;
+  final bool active;
+  final Color activeColor;
+  final Color inactiveColor;
+  final IconData? icon;
+  final EdgeInsetsGeometry padding;
+  final double fontSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = active ? activeColor : inactiveColor;
+    return AnimatedScale(
+      scale: active ? 1.02 : 1.0,
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutBack,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+        padding: padding,
+        decoration: BoxDecoration(
+          color: active
+              ? activeColor.withValues(alpha: 0.16)
+              : inactiveColor.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: active
+                ? activeColor.withValues(alpha: 0.5)
+                : inactiveColor.withValues(alpha: 0.25),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) ...[
+              Icon(icon, size: fontSize + 2, color: fg),
+              const SizedBox(width: 5),
+            ],
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: fontSize,
+                fontWeight: FontWeight.w700,
+                color: fg,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

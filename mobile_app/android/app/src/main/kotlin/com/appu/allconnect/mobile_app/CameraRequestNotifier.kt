@@ -222,14 +222,7 @@ object CameraRequestNotifier {
         val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         val cleanPc = pcName.ifBlank { "Windows PC" }
-        val openIntent = Intent(appCtx, MainActivity::class.java).apply {
-            putExtra("request_screen_cast", true)
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-            )
-        }
+        val openIntent = ScreenPermissionHelperActivity.createLaunchIntent(appCtx)
         val tapPi = PendingIntent.getActivity(
             appCtx,
             44121,

@@ -253,6 +253,12 @@ public:
             SelectObject(memDc, oldPen);
             DeleteObject(pen);
             SelectObject(memDc, old);
+            if (bits) {
+                uint32_t* px = static_cast<uint32_t*>(bits);
+                for (int i = 0; i < 128 * 128; ++i) {
+                    px[i] |= 0xFF000000u;
+                }
+            }
         }
         DeleteDC(memDc);
         if (screenDc) ReleaseDC(nullptr, screenDc);
@@ -298,14 +304,20 @@ public:
         HANDLE hLsa = nullptr;
         ULONG authPkg = 0;
         NTSTATUS lsaStatus = LsaConnectUntrusted(&hLsa);
+        NTSTATUS lookupStatus = -1;
         if (lsaStatus == 0 && hLsa) {
             const char* pkgName = "Negotiate";
             LSA_STRING lsaName = {};
             lsaName.Buffer = const_cast<PCHAR>(pkgName);
             lsaName.Length = (USHORT)strlen(pkgName);
             lsaName.MaximumLength = lsaName.Length;
-            LsaLookupAuthenticationPackage(hLsa, &lsaName, &authPkg);
+            lookupStatus = LsaLookupAuthenticationPackage(hLsa, &lsaName, &authPkg);
             LsaDeregisterLogonProcess(hLsa);
+        }
+        if (lsaStatus != 0 || lookupStatus != 0) {
+            LeaveCriticalSection(&m_cs);
+            *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
+            return S_OK;
         }
 
         const size_t domBytes = m_domain.size() * sizeof(wchar_t);
@@ -378,7 +390,7 @@ public:
         if (ntsStatus != 0) {
             if (ppszOptionalStatusText) {
                 DupStringCoTask(
-                    L"Unlock failed — verify Windows password in setup_unlock_admin.py",
+                    L"Unlock failed — verify Windows password in All Connect Settings",
                     ppszOptionalStatusText
                 );
             }
@@ -593,7 +605,15 @@ public:
                     DWORD nameLen = 256, domLen = 256;
                     SID_NAME_USE use = SidTypeUser;
                     if (LookupAccountSidW(nullptr, pSid, nameBuf, &nameLen, domBuf, &domLen, &use)) {
-                        if (_wcsicmp(nameBuf, m_pendingUser.c_str()) == 0) {
+                        bool matched = (_wcsicmp(nameBuf, m_pendingUser.c_str()) == 0);
+                        if (!matched) {
+                            size_t atPos = m_pendingUser.find(L'@');
+                            if (atPos != std::wstring::npos && atPos > 0) {
+                                std::wstring localPart = m_pendingUser.substr(0, atPos);
+                                matched = (_wcsicmp(nameBuf, localPart.c_str()) == 0);
+                            }
+                        }
+                        if (matched) {
                             sid = candidate;
                             LocalFree(pSid);
                             break;
@@ -604,13 +624,6 @@ public:
             }
         }
         m_cred->Initialize(m_cpus, sid, m_pendingDom, m_pendingUser, m_pendingPass, m_hasPendingUnlock);
-        if (m_hasPendingUnlock) {
-            // Transfer ownership to Credential tile & wipe provider copy immediately
-            WipeWString(m_pendingDom);
-            WipeWString(m_pendingUser);
-            WipeWString(m_pendingPass);
-            m_hasPendingUnlock = false;
-        }
         LeaveCriticalSection(&m_cs);
 
         return m_cred->QueryInterface(IID_ICredentialProviderCredential, reinterpret_cast<void**>(ppcpc));

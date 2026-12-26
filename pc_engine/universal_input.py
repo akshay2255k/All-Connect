@@ -27,6 +27,17 @@ if sys.platform == "win32":
     WM_LBUTTONDOWN = 0x0201
     WM_RBUTTONDOWN = 0x0204
     WM_MOUSEWHEEL = 0x020A
+    WM_INPUT = 0x00FF
+
+    HWND_MESSAGE = wintypes.HWND(-3)
+    HID_USAGE_PAGE_GENERIC = 0x01
+    HID_USAGE_GENERIC_MOUSE = 0x02
+    RIDEV_INPUTSINK = 0x00000100
+    RIDEV_REMOVE = 0x00000001
+    RID_INPUT = 0x10000003
+    RIM_TYPEMOUSE = 0
+    MOUSE_MOVE_ABSOLUTE = 0x0001
+    RI_MOUSE_WHEEL = 0x0400
 
     VK_SHIFT = 0x10
     VK_CONTROL = 0x11
@@ -58,6 +69,113 @@ if sys.platform == "win32":
 
     class POINT(ctypes.Structure):
         _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    class RAWINPUTDEVICE(ctypes.Structure):
+        _fields_ = [
+            ("usUsagePage", wintypes.USHORT),
+            ("usUsage", wintypes.USHORT),
+            ("dwFlags", wintypes.DWORD),
+            ("hwndTarget", wintypes.HWND),
+        ]
+
+    class RAWINPUTHEADER(ctypes.Structure):
+        _fields_ = [
+            ("dwType", wintypes.DWORD),
+            ("dwSize", wintypes.DWORD),
+            ("hDevice", wintypes.HANDLE),
+            ("wParam", wintypes.WPARAM),
+        ]
+
+    class RAWMOUSE_BUTTONS(ctypes.Structure):
+        _fields_ = [
+            ("usButtonFlags", wintypes.USHORT),
+            ("usButtonData", wintypes.USHORT),
+        ]
+
+    class RAWMOUSE_UNION(ctypes.Union):
+        _fields_ = [
+            ("ulButtons", wintypes.ULONG),
+            ("buttons", RAWMOUSE_BUTTONS),
+        ]
+
+    class RAWMOUSE(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [
+            ("usFlags", wintypes.USHORT),
+            ("u", RAWMOUSE_UNION),
+            ("ulRawButtons", wintypes.ULONG),
+            ("lLastX", ctypes.c_long),
+            ("lLastY", ctypes.c_long),
+            ("ulExtraInformation", wintypes.ULONG),
+        ]
+
+    class RAWINPUT_DATA(ctypes.Union):
+        _fields_ = [("mouse", RAWMOUSE)]
+
+    class RAWINPUT(ctypes.Structure):
+        _fields_ = [
+            ("header", RAWINPUTHEADER),
+            ("data", RAWINPUT_DATA),
+        ]
+
+    WNDPROC = ctypes.WINFUNCTYPE(
+        LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    )
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+    user32.DefWindowProcW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    user32.RegisterClassW.restype = wintypes.ATOM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.RegisterRawInputDevices.argtypes = [
+        ctypes.POINTER(RAWINPUTDEVICE),
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.RegisterRawInputDevices.restype = wintypes.BOOL
+    user32.GetRawInputData.argtypes = [
+        wintypes.HANDLE,
+        wintypes.UINT,
+        wintypes.LPVOID,
+        ctypes.POINTER(wintypes.UINT),
+        wintypes.UINT,
+    ]
+    user32.GetRawInputData.restype = wintypes.UINT
 
     class KBDLLHOOKSTRUCT(ctypes.Structure):
         _fields_ = [
@@ -170,6 +288,10 @@ class UniversalInputManager:
         self._anchor_x: int | None = None
         self._anchor_y: int | None = None
         self._last_toggle_ts: float = 0.0
+        self._last_panel_shortcut_ts: float = 0.0
+        self._scroll_accum: int = 0
+        self._raw_hwnd = None
+        self._raw_wndproc = None
         self._ctrl_down = False
         self._alt_down = False
         self._shift_down = False
@@ -267,12 +389,24 @@ class UniversalInputManager:
         return ""
 
     def _trigger_doc_scan_shortcut(self) -> None:
+        if not self._is_allowed_fn():
+            return
         now = time.monotonic()
         if now - self._last_toggle_ts > 0.35:
             self._last_toggle_ts = now
             self._push_event({"cmd": "shortcut_doc_scan"})
 
+    def _trigger_companion_panel_shortcut(self) -> None:
+        if not self._is_allowed_fn():
+            return
+        now = time.monotonic()
+        if now - self._last_panel_shortcut_ts > 0.35:
+            self._last_panel_shortcut_ts = now
+            self._push_event({"cmd": "shortcut_companion_panel"})
+
     def _trigger_universal_toggle(self, force_off: bool = False) -> None:
+        if not force_off and not self._is_allowed_fn():
+            return
         now = time.monotonic()
         if now - self._last_toggle_ts > 0.35:
             self._last_toggle_ts = now
@@ -326,14 +460,20 @@ class UniversalInputManager:
                 )
 
                 if is_down and ctrl_held and alt_held and vk == VK_C:
+                    if not self._is_allowed_fn():
+                        return user32.CallNextHookEx(self._kb_hook, nCode, wParam, lParam)
                     self._trigger_doc_scan_shortcut()
                     return 1
 
                 if is_down and ctrl_held and alt_held and vk == VK_A:
-                    self._push_event({"cmd": "shortcut_companion_panel"})
+                    if not self._is_allowed_fn():
+                        return user32.CallNextHookEx(self._kb_hook, nCode, wParam, lParam)
+                    self._trigger_companion_panel_shortcut()
                     return 1
 
                 if is_down and ctrl_held and alt_held and vk in (VK_P, VK_ESCAPE):
+                    if vk == VK_P and not self._active and not self._is_allowed_fn():
+                        return user32.CallNextHookEx(self._kb_hook, nCode, wParam, lParam)
                     self._trigger_universal_toggle(force_off=(vk == VK_ESCAPE))
                     return 1
 
@@ -378,18 +518,13 @@ class UniversalInputManager:
 
                 info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 if wParam == WM_MOUSEMOVE:
-                    x, y = int(info.pt.x), int(info.pt.y)
+                    # Keep Windows cursor pinned at center while WM_INPUT handles mouse + Precision Touchpad deltas
                     if self._anchor_x is None or self._anchor_y is None:
                         sw = int(user32.GetSystemMetrics(0)) or 1920
                         sh = int(user32.GetSystemMetrics(1)) or 1080
                         cx, cy = sw // 2, sh // 2
                         user32.SetCursorPos(cx, cy)
                         self._anchor_x, self._anchor_y = cx, cy
-                    else:
-                        dx = x - self._anchor_x
-                        dy = y - self._anchor_y
-                        if dx != 0 or dy != 0:
-                            self._push_event({"cmd": "universal_move", "dx": dx, "dy": dy})
                     return 1
                 if wParam == WM_LBUTTONDOWN:
                     self._push_event({"cmd": "universal_click", "button": "left"})
@@ -398,16 +533,99 @@ class UniversalInputManager:
                     self._push_event({"cmd": "universal_click", "button": "back"})
                     return 1
                 if wParam == WM_MOUSEWHEEL:
-                    delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                    if delta != 0:
-                        self._push_event({"cmd": "universal_scroll", "delta": int(delta)})
                     return 1
                 return 1
             return user32.CallNextHookEx(self._mouse_hook, nCode, wParam, lParam)
 
+        def raw_wnd_proc(hwnd: wintypes.HWND, msg_id: int, wparam: int, lparam: int) -> int:
+            if msg_id == WM_INPUT and self._active:
+                if not self._is_allowed_fn():
+                    self.set_active(False)
+                    return 0
+                try:
+                    sz = wintypes.UINT(0)
+                    hdr_sz = ctypes.sizeof(RAWINPUTHEADER)
+                    user32.GetRawInputData(
+                        wintypes.HANDLE(lparam),
+                        RID_INPUT,
+                        None,
+                        ctypes.byref(sz),
+                        hdr_sz,
+                    )
+                    if sz.value >= hdr_sz:
+                        buf = (ctypes.c_ubyte * sz.value)()
+                        copied = user32.GetRawInputData(
+                            wintypes.HANDLE(lparam),
+                            RID_INPUT,
+                            buf,
+                            ctypes.byref(sz),
+                            hdr_sz,
+                        )
+                        if copied > 0:
+                            raw = ctypes.cast(buf, ctypes.POINTER(RAWINPUT)).contents
+                            if raw.header.dwType == RIM_TYPEMOUSE:
+                                rm = raw.data.mouse
+                                if (rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0:
+                                    dx = int(rm.lLastX)
+                                    dy = int(rm.lLastY)
+                                    if dx != 0 or dy != 0:
+                                        self._push_event(
+                                            {"cmd": "universal_move", "dx": dx, "dy": dy}
+                                        )
+                                if rm.usButtonFlags & RI_MOUSE_WHEEL:
+                                    w_delta = ctypes.c_short(rm.usButtonData).value
+                                    if w_delta != 0:
+                                        self._scroll_accum += int(w_delta)
+                                        if abs(self._scroll_accum) >= 40:
+                                            self._push_event(
+                                                {
+                                                    "cmd": "universal_scroll",
+                                                    "delta": int(self._scroll_accum),
+                                                }
+                                            )
+                                            self._scroll_accum = 0
+                except Exception:
+                    pass
+                return 0
+            return user32.DefWindowProcW(hwnd, msg_id, wparam, lparam)
+
         self._kb_proc = HOOKPROC(kb_callback)
         self._mouse_proc = HOOKPROC(mouse_callback)
+        self._raw_wndproc = WNDPROC(raw_wnd_proc)
         h_mod = kernel32.GetModuleHandleW(None)
+
+        raw_registered = False
+        cls_name = f"AllConnectRawInput_{threading.get_ident()}"
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._raw_wndproc
+        wc.hInstance = h_mod
+        wc.lpszClassName = cls_name
+        if user32.RegisterClassW(ctypes.byref(wc)):
+            self._raw_hwnd = user32.CreateWindowExW(
+                0,
+                cls_name,
+                cls_name,
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                h_mod,
+                None,
+            )
+            if self._raw_hwnd:
+                rid = RAWINPUTDEVICE()
+                rid.usUsagePage = HID_USAGE_PAGE_GENERIC
+                rid.usUsage = HID_USAGE_GENERIC_MOUSE
+                rid.dwFlags = RIDEV_INPUTSINK
+                rid.hwndTarget = self._raw_hwnd
+                raw_registered = bool(
+                    user32.RegisterRawInputDevices(
+                        ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                    )
+                )
         self._kb_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, h_mod, 0)
         if not self._kb_hook:
             self._kb_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, 0, 0)
@@ -436,10 +654,29 @@ class UniversalInputManager:
                 elif hk_id == 3:
                     self._trigger_universal_toggle(force_off=True)
                 elif hk_id == 4:
-                    self._push_event({"cmd": "shortcut_companion_panel"})
+                    self._trigger_companion_panel_shortcut()
                 continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
+
+        if raw_registered:
+            try:
+                rid_rm = RAWINPUTDEVICE()
+                rid_rm.usUsagePage = HID_USAGE_PAGE_GENERIC
+                rid_rm.usUsage = HID_USAGE_GENERIC_MOUSE
+                rid_rm.dwFlags = RIDEV_REMOVE
+                rid_rm.hwndTarget = None
+                user32.RegisterRawInputDevices(
+                    ctypes.byref(rid_rm), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                )
+            except Exception:
+                pass
+        if self._raw_hwnd:
+            try:
+                user32.DestroyWindow(self._raw_hwnd)
+            except Exception:
+                pass
+            self._raw_hwnd = None
 
         for hk_id, ok_reg in ((1, hk_p), (2, hk_c), (3, hk_esc), (4, hk_a)):
             if ok_reg:

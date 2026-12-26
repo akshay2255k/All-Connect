@@ -58,6 +58,7 @@ object NativeBridge {
 
     private var activityRef: WeakReference<MainActivity>? = null
     private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newFixedThreadPool(2)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -67,8 +68,15 @@ object NativeBridge {
     private var pendingScreenCastOnAttach: Boolean = false
 
     @Volatile
+    private var dynamicTorchOn: Boolean = false
+
+    @Volatile
     var isActivityForeground: Boolean = false
         private set
+
+    fun clearPendingScreenCast() {
+        pendingScreenCastOnAttach = false
+    }
 
     fun setActivityForeground(activity: MainActivity, foreground: Boolean) {
         if (foreground) {
@@ -77,7 +85,7 @@ object NativeBridge {
             if (pendingScreenCastOnAttach) {
                 pendingScreenCastOnAttach = false
                 CameraRequestNotifier.cancelScreenCastApproval(activity)
-                mainHandler.post { requestScreenCastFromActivity(activity) }
+                mainHandler.post { launchScreenPermissionHelper(activity.applicationContext) }
             }
         } else if (activityRef?.get() === activity) {
             isActivityForeground = false
@@ -87,7 +95,27 @@ object NativeBridge {
     fun requestScreenCastConsentFromIntent(activity: MainActivity) {
         pendingScreenCastOnAttach = false
         CameraRequestNotifier.cancelScreenCastApproval(activity)
-        mainHandler.post { requestScreenCastFromActivity(activity) }
+        mainHandler.post { launchScreenPermissionHelper(activity.applicationContext) }
+    }
+
+    fun launchScreenPermissionHelper(context: Context): Boolean {
+        return try {
+            context.applicationContext.startActivity(
+                ScreenPermissionHelperActivity.createLaunchIntent(context.applicationContext)
+            )
+            true
+        } catch (e: Exception) {
+            methodChannel?.invokeMethod(
+                "onScreenCastStatus",
+                mapOf(
+                    "active" to false,
+                    "w" to 0,
+                    "h" to 0,
+                    "message" to "Open All Connect on phone to allow screen cast: ${e.message}"
+                )
+            )
+            false
+        }
     }
 
     fun getOrCreateEngine(context: Context): FlutterEngine {
@@ -280,12 +308,45 @@ object NativeBridge {
         } catch (_: Exception) {
             0
         }
+        val availRamMb = try {
+            val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            (mi.availMem / (1024L * 1024L)).toInt()
+        } catch (_: Exception) {
+            0
+        }
+        val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val batMgr = appCtx.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+        val batPct = batMgr?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 } ?: 100
+        val isCharging = if (sdk >= Build.VERSION_CODES.M) (batMgr?.isCharging ?: false) else false
+        val thermalStatus = if (sdk >= Build.VERSION_CODES.Q) {
+            try {
+                val pwr = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                when (pwr?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) {
+                    PowerManager.THERMAL_STATUS_NONE -> "none"
+                    PowerManager.THERMAL_STATUS_LIGHT -> "light"
+                    PowerManager.THERMAL_STATUS_MODERATE -> "moderate"
+                    else -> "severe"
+                }
+            } catch (_: Exception) {
+                "none"
+            }
+        } else {
+            "none"
+        }
         val perfTier = when {
             totalRamMb in 1..4096 -> "low"
             totalRamMb in 4097..6144 -> "mid"
             else -> "high"
         }
-        ScreenCastService.applyPerformanceTier(perfTier)
+        val phoneOptTier = when {
+            perfTier == "low" || thermalStatus == "moderate" || thermalStatus == "severe" || (!isCharging && batPct <= 15) -> "eco"
+            perfTier == "high" && thermalStatus == "none" && (isCharging || batPct > 25) -> "ultra"
+            else -> "balanced"
+        }
+        ScreenCastService.applyOptimizationTier(phoneOptTier)
+        PhoneCameraService.applyOptimizationTier(phoneOptTier)
 
         val sm = appCtx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         val hasGyro = sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null
@@ -318,7 +379,13 @@ object NativeBridge {
             "model" to model,
             "rom_family" to romFamily,
             "total_ram_mb" to totalRamMb,
+            "available_ram_mb" to availRamMb,
+            "cpu_cores" to cpuCores,
+            "battery_percent" to batPct,
+            "is_charging" to isCharging,
+            "thermal_status" to thermalStatus,
             "performance_tier" to perfTier,
+            "phone_optimization_tier" to phoneOptTier,
             "stream_profile" to when (perfTier) {
                 "low" -> "light"
                 "mid" -> "balanced"
@@ -395,6 +462,11 @@ object NativeBridge {
         } catch (_: Exception) {
         }
         try {
+            KeepAliveService.cancelRestartAlarm(appCtx)
+            PhoneAdaptiveAiEngine.stop(appCtx)
+        } catch (_: Exception) {
+        }
+        try {
             appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
         } catch (_: Exception) {
         }
@@ -414,24 +486,7 @@ object NativeBridge {
     }
 
     private fun requestScreenCastFromActivity(activity: MainActivity): Boolean {
-        return try {
-            val mpm = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val captureIntent = mpm.createScreenCaptureIntent()
-            @Suppress("DEPRECATION")
-            activity.startActivityForResult(captureIntent, REQ_SCREEN_CAST)
-            true
-        } catch (e: Exception) {
-            methodChannel?.invokeMethod(
-                "onScreenCastStatus",
-                mapOf(
-                    "active" to false,
-                    "w" to 0,
-                    "h" to 0,
-                    "message" to "Open All Connect on phone to allow screen cast: ${e.message}"
-                )
-            )
-            false
-        }
+        return launchScreenPermissionHelper(activity.applicationContext)
     }
 
     fun requestSmsPermissionsFromIntent(activity: Activity) {
@@ -1067,6 +1122,14 @@ object NativeBridge {
                 "getPhoneTelemetry" -> {
                     result.success(PhoneCompanionController.getTelemetry(appCtx))
                 }
+                "getPhoneAiState" -> {
+                    result.success(PhoneAdaptiveAiEngine.getStateMap(appCtx))
+                }
+                "setPhoneAiOption" -> {
+                    val key = call.argument<String>("key") ?: ""
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    result.success(PhoneAdaptiveAiEngine.setOption(appCtx, key, enabled))
+                }
                 "toggleQuickSetting" -> {
                     val kind = call.argument<String>("kind") ?: ""
                     bgExecutor.execute {
@@ -1432,12 +1495,34 @@ object NativeBridge {
                 "setAdaptiveStreamQuality" -> {
                     val kind = call.argument<String>("kind") ?: ""
                     val slow = call.argument<Boolean>("slow") ?: false
+                    val tier = call.argument<String>("tier")
+                    val maxDim = call.argument<Number>("maxDim")?.toInt()
+                        ?: call.argument<Number>("maxWidth")?.toInt()
+                    val quality = call.argument<Number>("quality")?.toInt()
+                    val fpsCap = call.argument<Number>("fpsCap")?.toInt() ?: 35
                     if (kind == "webcam") {
                         PhoneCameraService.adaptiveSlowMode = slow
-                    } else if (kind == "screen") {
+                    } else if (kind == "screen" || kind.isEmpty()) {
                         ScreenCastService.adaptiveSlowMode = slow
+                        if (!tier.isNullOrBlank()) {
+                            ScreenCastService.setQualityTier(tier)
+                        } else if (maxDim != null && quality != null) {
+                            ScreenCastService.applyCustomProfile(maxDim, quality, fpsCap)
+                        }
                     }
                     result.success(true)
+                }
+                "setMirrorQuality" -> {
+                    val tier = call.argument<String>("tier") ?: "auto"
+                    ScreenCastService.setQualityTier(tier)
+                    result.success(
+                        mapOf(
+                            "ok" to true,
+                            "tier" to ScreenCastService.currentTier,
+                            "maxDim" to ScreenCastService.adaptiveMaxDim,
+                            "quality" to ScreenCastService.adaptiveJpegQuality,
+                        )
+                    )
                 }
                 "cancelTransfer" -> {
                     TurboTransferEngine.cancelCurrentTransfer()
@@ -1678,7 +1763,7 @@ object NativeBridge {
                     result.success(VolumeBoosterEngine.getState(appCtx))
                 }
                 "setVolumeBooster" -> {
-                    val pct = (call.argument<Number>("boost_percent")?.toInt() ?: 100).coerceIn(100, 500)
+                    val pct = (call.argument<Number>("boost_percent")?.toInt() ?: 100).coerceIn(100, VolumeBoosterEngine.MAX_BOOST_PERCENT)
                     val clarity = call.argument<Boolean>("ai_clarity") ?: true
                     val enabledArg = call.argument<Boolean>("enabled")
                     bgExecutor.execute {
@@ -1688,6 +1773,58 @@ object NativeBridge {
                         }
                         mainHandler.post { result.success(resp) }
                     }
+                }
+                "vibrateShort" -> {
+                    val ms = (call.argument<Number>("ms")?.toLong() ?: 40L).coerceIn(10L, 400L)
+                    try {
+                        val vib = appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            vib?.vibrate(android.os.VibrationEffect.createOneShot(ms, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            vib?.vibrate(ms)
+                        }
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
+                "toggleFlashlight" -> {
+                    try {
+                        val cm = appCtx.getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
+                        val camId = cm?.cameraIdList?.firstOrNull { id ->
+                            val chars = cm.getCameraCharacteristics(id)
+                            chars.get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        }
+                        if (cm != null && camId != null) {
+                            val next = call.argument<Boolean>("enabled") ?: !dynamicTorchOn
+                            cm.setTorchMode(camId, next)
+                            dynamicTorchOn = next
+                            result.success(next)
+                        } else {
+                            result.success(false)
+                        }
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
+                "openSettingsTarget" -> {
+                    val target = (call.argument<String>("target") ?: "app").lowercase()
+                    when (target) {
+                        "wifi" -> try {
+                            appCtx.startActivity(
+                                Intent(android.provider.Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        } catch (_: Exception) {
+                            OemSettingsRouter.openAppDetailsSettings(appCtx)
+                        }
+                        "bluetooth" -> OemSettingsRouter.openBluetoothSettings(appCtx)
+                        "battery" -> OemSettingsRouter.openBatteryUnrestrictedSettings(appCtx, preferPrompt = false)
+                        "accessibility" -> OemSettingsRouter.openAccessibilitySettings(appCtx)
+                        "notifications" -> OemSettingsRouter.openNotificationSettings(appCtx)
+                        else -> OemSettingsRouter.openAppDetailsSettings(appCtx)
+                    }
+                    result.success(true)
                 }
                 "resetVolumeBooster" -> {
                     bgExecutor.execute {
@@ -1798,6 +1935,11 @@ object NativeBridge {
         result: MethodChannel.Result
     ) {
         // Stop foreground service cleanly and wait briefly off the UI thread before package replacement.
+        try {
+            KeepAliveService.cancelRestartAlarm(appCtx)
+            PhoneAdaptiveAiEngine.stop(appCtx)
+        } catch (_: Exception) {
+        }
         try {
             appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
         } catch (_: Exception) {
@@ -1937,10 +2079,13 @@ object NativeBridge {
             val pendingIntent = PendingIntent.getBroadcast(appCtx, sessionId, callbackIntent, piFlags)
 
             mainHandler.postDelayed({
-                if (responded.get()) return@postDelayed
-                safeUnregister()
-                launchApkViaFileProvider(appCtx, apkFile, result, responded)
+                if (!responded.get()) {
+                    launchApkViaFileProvider(appCtx, apkFile, result, responded)
+                }
             }, 12_000L)
+            mainHandler.postDelayed({
+                safeUnregister()
+            }, 120_000L)
 
             session.commit(pendingIntent.intentSender)
             session.close()

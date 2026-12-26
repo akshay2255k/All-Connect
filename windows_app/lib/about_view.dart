@@ -227,7 +227,7 @@ Future<void> showWindowsAboutDialog(
                             ),
                           ),
                           const Text(
-                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.2.9',
+                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.3.5',
                             style: TextStyle(
                               fontSize: 11.5,
                               color: Color(0xFF00D2B8),
@@ -281,16 +281,16 @@ Future<void> showWindowsAboutDialog(
                     _aboutNumberedNamesSection(
                       cs,
                       isMalayalam
-                          ? 'എല്ലാ ഫീച്ചറുകളും (1–33)'
-                          : 'All Features Overview (1–33)',
+                          ? 'എല്ലാ ഫീച്ചറുകളും (1–${features.length})'
+                          : 'All Features Overview (1–${features.length})',
                       features,
                     ),
                     const SizedBox(height: 14),
                     _aboutDetailedFeaturesSection(
                       cs,
                       isMalayalam
-                          ? 'വിശദമായ ഫീച്ചർ വിവരണം (1–33)'
-                          : 'Detailed Feature Guide (1–33)',
+                          ? 'വിശദമായ ഫീച്ചർ വിവരണം (1–${features.length})'
+                          : 'Detailed Feature Guide (1–${features.length})',
                       features,
                     ),
                     const SizedBox(height: 14),
@@ -449,7 +449,10 @@ const List<(String, String)> _aboutFeaturesEn = [
   ('Smart Phone & Laptop Utilities (Find My Phone, DND, Battery Alerts, Live Telemetry, Wallpaper Sync)', 'Ring your phone at max volume, toggle DND, monitor battery alerts, and view live phone status and wallpaper.'),
   ('Additional Features Store (On-Demand Cloud Packs, Zero Bloat)', 'Download optional feature packs separately from the cloud only when you want them.'),
   ('AI Clarity Ultra Pro Volume Booster (900% PC / 500% Phone + OEM Audio Protection)', 'Boost laptop audio up to 900% and phone audio up to 500% with AI Clarity Ultra Pro and automatic Acer TrueHarmony™ / OEM audio restore when OFF.'),
-  ('Adaptive AI Device Auto-Configurator, Master Power Control, Liquid Glass UI & In-App Auto-Updater', 'Automatically adapts features to your exact phone and PC hardware, provides a Master Power switch, glass UI themes, and verified in-app updates.'),
+  ('True Multi-App Virtual Display (v1.0.0 Cloud Pack)', 'Run multiple Android apps simultaneously in separate 60 FPS Windows desktop windows via ADB / Wireless Debugging with automatic Pop-Out fallback.'),
+  ('Offline Bluetooth Instant Hotspot, Animated Blue Wi-Fi & Live Dual-SIM Signal', 'Trigger phone hotspot over Bluetooth when offline, toggle animated blue Wi-Fi, use the icon-only Companion Panel pill, and view live Dual-SIM signal bars.'),
+  ('Universal Control (Ctrl + Alt + P) with Precision Touchpad + Mouse', 'Control your phone seamlessly using your laptop Precision Touchpad and mouse with zero-stuck modifier handling.'),
+  ('Adaptive AI v2 Zero-Lag Auto-Optimizer & Overhauled Setup Guide', 'Automatically tunes PC and phone streams to your hardware/GPU/RAM/thermal profile, paired with minimal micro-animations and an overhauled Setup Guide.'),
 ];
 
 const List<(String, String)> _aboutFeaturesMl = [
@@ -484,7 +487,10 @@ const List<(String, String)> _aboutFeaturesMl = [
   ('സ്മാർട്ട് ഫോൺ & ലാപ്‌ടോപ്പ് യൂട്ടിലിറ്റികൾ (Find My Phone, DND, ബാറ്ററി അലേർട്ട്, വാൾപേപ്പർ സിങ്ക്)', 'ഫോൺ റിംഗ് ചെയ്യിക്കാനും DND മാറ്റാനും ബാറ്ററി അലേർട്ടുകളും ലൈവ് സ്റ്റാറ്റസും കാണാനും സാധിക്കും.'),
   ('അഡീഷണൽ ഫീച്ചേഴ്സ് സ്റ്റോർ (ഓൺ-ഡിമാൻഡ് ക്ലൗഡ് പാക്കുകൾ)', 'ആവശ്യമുള്ളപ്പോൾ മാത്രം ക്ലൗഡിൽ നിന്ന് അധിക ഫീച്ചർ പാക്കുകൾ ഡൗൺലോഡ് ചെയ്യാം.'),
   ('AI ക്ലാരിറ്റി അൾട്രാ പ്രോ വോളിയം ബൂസ്റ്റർ (900% PC / 500% ഫോൺ + OEM ഓഡിയോ സംരക്ഷണം)', 'AI ക്ലാരിറ്റി അൾട്രാ പ്രോയോടെ ലാപ്‌ടോപ്പ് 900%-ഉം ഫോൺ 500%-ഉം വരെ ശബ്ദം കൂട്ടാം; OFF ചെയ്യുമ്പോൾ TrueHarmony / OEM ഓഡിയോ പൂർണ്ണമായി തിരികെ ലഭിക്കും.'),
-  ('അഡാപ്റ്റീവ് AI ഓട്ടോ-കോൺഫിഗറേറ്റർ, മാസ്റ്റർ പവർ കൺട്രോൾ, ലിക്വിഡ് ഗ്ലാസ് UI & ഇൻ-ആപ്പ് അപ്‌ഡേറ്റർ', 'നിങ്ങളുടെ ഫോണും ലാപ്‌ടോപ്പും സ്വയം തിരിച്ചറിഞ്ഞ് ഫീച്ചറുകൾ ക്രമീകരിക്കുകയും സുരക്ഷിതമായ ഇൻ-ആപ്പ് അപ്‌ഡേറ്റുകൾ നൽകുകയും ചെയ്യുന്നു.'),
+  ('ട്രൂ മൾട്ടി-ആപ്പ് വെർച്വൽ ഡിസ്‌പ്ലേ (v1.0.0 ക്ലൗഡ് പാക്ക്)', 'ADB / വയർലെസ് ഡീബഗ്ഗിംഗ് വഴി ഒന്നിലധികം ആൻഡ്രോയിഡ് ആപ്പുകൾ ഒരേസമയം 60 FPS Windows വിൻഡോകളിൽ ഓട്ടോ പോപ്പ്-ഔട്ട് ഫാൾബാക്കോടെ പ്രവർത്തിപ്പിക്കാം.'),
+  ('ഓഫ്‌ലൈൻ ബ്ലൂടൂത്ത് ഇൻസ്റ്റന്റ് ഹോട്ട്‌സ്‌പോട്ട്, ബ്ലൂ Wi-Fi ടോഗിൾ & ഡ്യുവൽ-സിം സിഗ്നൽ', 'ഇന്റർനെറ്റ് ഇല്ലാതെയും ബ്ലൂടൂത്ത് വഴി ഫോൺ ഹോട്ട്‌സ്‌പോട്ട് ഓണാക്കാം, ആനിമേറ്റഡ് ബ്ലൂ Wi-Fi ടോഗിൾ, ഐക്കൺ-ഒൺലി പാനൽ പിൽ, ഡ്യുവൽ-സിം സിഗ്നൽ എന്നിവയും ഉപയോഗിക്കാം.'),
+  ('യൂണിവേഴ്സൽ കൺട്രോൾ (Ctrl + Alt + P) — പ്രിസിഷൻ ടച്ച്പാഡ് & മൗസ്', 'ലാപ്‌ടോപ്പ് പ്രിസിഷൻ ടച്ച്പാഡും മൗസും ഉപയോഗിച്ച് ഫോൺ സുഗമമായി നിയന്ത്രിക്കാം.'),
+  ('അഡാപ്റ്റീവ് AI v2 സീറോ-ലാഗ് ഓട്ടോ-ഓപ്റ്റിമൈസറും പുതിയ സെറ്റപ്പ് ഗൈഡും', 'നിങ്ങളുടെ PC/ഫോൺ ഹാർഡ്‌വെയറിന് അനുസരിച്ച് തത്സമയം വേഗത ക്രമീകരിക്കുകയും പ്രോ മൈക്രോ-ആനിമേഷനുകളും പുതിയ സെറ്റപ്പ് ഗൈഡും നൽകുകയും ചെയ്യുന്നു.'),
 ];
 
 const List<(String, String)> _aboutPrivacyEn = [

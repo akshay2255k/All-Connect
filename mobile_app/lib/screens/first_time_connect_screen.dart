@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
 import '../theme/mobile_glass_theme.dart';
-import 'permissions_hub_screen.dart';
+import 'background_permissions_screen.dart';
 import 'settings_screen.dart';
 
 class FirstTimeConnectScreen extends StatelessWidget {
@@ -193,13 +193,14 @@ class FirstTimeConnectScreen extends StatelessWidget {
                     onPressed: () {
                       Navigator.of(context).push(
                         MaterialPageRoute<void>(
-                          builder: (_) =>
-                              PermissionsHubScreen(connection: connection),
+                          builder: (_) => BackgroundSyncPermissionsScreen(
+                            connection: connection,
+                          ),
                         ),
                       );
                     },
                     icon: const Icon(Icons.checklist_rtl_rounded, size: 16),
-                    label: const Text('Permissions Hub'),
+                    label: const Text('Background Sync & Permissions'),
                   ),
                 ),
               ],

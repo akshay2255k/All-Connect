@@ -14,7 +14,17 @@ object AppPowerState {
         "bg_auto_copy",
         "bg_remote_touch",
         "bg_notif_otp",
-        "bg_dnd_control"
+        "bg_dnd_control",
+        "bg_upi_auto_pause",
+        PhoneAdaptiveAiEngine.OPT_GAME_MODE,
+        PhoneAdaptiveAiEngine.OPT_BATTERY_OFF_15,
+        PhoneAdaptiveAiEngine.OPT_THERMAL_GUARD,
+        PhoneAdaptiveAiEngine.OPT_HEAVY_TASK,
+        PhoneAdaptiveAiEngine.OPT_POCKET_SAVER,
+        PhoneAdaptiveAiEngine.OPT_DATA_SAVER_4G,
+        PhoneAdaptiveAiEngine.OPT_SMART_CHARGING_SYNC,
+        PhoneAdaptiveAiEngine.OPT_CALL_CAMERA_SHIELD,
+        PhoneAdaptiveAiEngine.OPT_OVERNIGHT_SLEEP
     )
 
     fun isEnabled(context: Context): Boolean {

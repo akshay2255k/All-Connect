@@ -160,12 +160,12 @@ class _MacroDeckScreenState extends State<MacroDeckScreen> {
       final raw = await _storage.read(key: _storageKey);
       if (raw != null && raw.isNotEmpty) {
         final decoded = jsonDecode(raw);
-        if (decoded is List && decoded.isNotEmpty) {
+        if (decoded is List) {
           final loaded = decoded
               .whereType<Map>()
               .map((e) => MacroButtonItem.fromJson(Map<String, dynamic>.from(e)))
               .toList();
-          if (mounted && loaded.isNotEmpty) {
+          if (mounted) {
             setState(() => _macros = loaded);
           }
         }

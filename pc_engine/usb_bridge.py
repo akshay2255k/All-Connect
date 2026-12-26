@@ -71,6 +71,10 @@ class UsbBridgeManager:
         self._active_serials: set[str] = set()
         self._task: asyncio.Task | None = None
 
+    @property
+    def is_connected(self) -> bool:
+        return bool(self._active_serials)
+
     async def start(self) -> None:
         if not self.adb_exe:
             print("[USB TURBO] adb.exe not found — Wi-Fi only mode.")
@@ -133,4 +137,4 @@ class UsbBridgeManager:
             except Exception:
                 pass
 
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(3.0 if self._active_serials else 8.0)

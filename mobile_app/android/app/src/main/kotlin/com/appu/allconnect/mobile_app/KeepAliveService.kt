@@ -58,6 +58,7 @@ class KeepAliveService : Service() {
         const val BATTERY_ALERT_NOTIF_ID = 1004
 
         const val ACTION_START = "all_connect.ACTION_START"
+        const val ACTION_KEEP_ALIVE_RESTART = "all_connect.ACTION_KEEP_ALIVE_RESTART"
         const val ACTION_UPDATE = "all_connect.ACTION_UPDATE"
         const val ACTION_STOP = "all_connect.ACTION_STOP"
         const val ACTION_SYNC_CLIPBOARD = "all_connect.ACTION_SYNC_CLIPBOARD"
@@ -81,6 +82,48 @@ class KeepAliveService : Service() {
         private var runningInstance: KeepAliveService? = null
 
         fun currentInstance(): KeepAliveService? = runningInstance
+
+        fun scheduleRestartAlarm(context: Context, delayMs: Long = 1500L) {
+            val appCtx = context.applicationContext
+            if (!AppPowerState.isEnabled(appCtx)) return
+            try {
+                val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
+                val intent = Intent(appCtx, BootReceiver::class.java).apply {
+                    action = ACTION_KEEP_ALIVE_RESTART
+                }
+                val pi = PendingIntent.getBroadcast(
+                    appCtx,
+                    9015,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val triggerAt = System.currentTimeMillis() + delayMs.coerceAtLeast(1000L)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                } else {
+                    am.set(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        fun cancelRestartAlarm(context: Context) {
+            try {
+                val appCtx = context.applicationContext
+                val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
+                val intent = Intent(appCtx, BootReceiver::class.java).apply {
+                    action = ACTION_KEEP_ALIVE_RESTART
+                }
+                val pi = PendingIntent.getBroadcast(
+                    appCtx,
+                    9015,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                am.cancel(pi)
+            } catch (_: Exception) {
+            }
+        }
 
         @Volatile
         var onClipboardCaptured: ((String) -> Unit)? = null
@@ -388,6 +431,7 @@ class KeepAliveService : Service() {
     private var logProcess: Process? = null
     private var logThread: Thread? = null
     private val transferExecutor = Executors.newSingleThreadExecutor()
+    private val screenshotExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile
     private var isRunning = false
@@ -422,23 +466,33 @@ class KeepAliveService : Service() {
     private val directPollRunnable = object : Runnable {
         override fun run() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
-            if (NativeBridge.isActivityForeground) {
+            if (NativeBridge.isActivityForeground && !PhoneAdaptiveAiEngine.gameModeActive) {
                 tryReadClipboardDirect(this@KeepAliveService)
             }
-            mainHandler.postDelayed(this, 1200L)
+            val delay = if (PhoneAdaptiveAiEngine.shouldThrottleBackground()) 4000L else 1200L
+            mainHandler.postDelayed(this, delay)
         }
     }
 
     private val reconnectTickRunnable = object : Runnable {
         override fun run() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
-            NativeBridge.triggerBackgroundReconnect(this@KeepAliveService)
-            mainHandler.postDelayed(this, 20_000L)
+            if (!PhoneAdaptiveAiEngine.overnightDeepSleep && !PhoneAdaptiveAiEngine.gameModeActive) {
+                NativeBridge.triggerBackgroundReconnect(this@KeepAliveService)
+            }
+            val delay = when {
+                PhoneAdaptiveAiEngine.overnightDeepSleep -> 90_000L
+                PhoneAdaptiveAiEngine.pocketOrFaceDown -> 45_000L
+                PhoneAdaptiveAiEngine.gameModeActive -> 35_000L
+                else -> 20_000L
+            }
+            mainHandler.postDelayed(this, delay)
         }
     }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (!AppPowerState.isEnabled(this)) return@OnPrimaryClipChangedListener
+        if (PhoneAdaptiveAiEngine.gameModeActive) return@OnPrimaryClipChangedListener
         if (!AppPowerState.isBgPrefEnabled(this, "bg_auto_copy")) return@OnPrimaryClipChangedListener
         if (isRecentlyWrittenFromPc()) return@OnPrimaryClipChangedListener
         if (!tryReadClipboardDirect(this)) {
@@ -469,11 +523,13 @@ class KeepAliveService : Service() {
                         android.bluetooth.BluetoothAdapter.ERROR
                     )
                     if (state == android.bluetooth.BluetoothAdapter.STATE_ON) {
+                        startRfcommHotspotServer()
                         mainHandler.postDelayed({
                             PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = true)
                             NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
                         }, 1500L)
                     } else if (state == android.bluetooth.BluetoothAdapter.STATE_OFF) {
+                        stopRfcommHotspotServer()
                         NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
                     }
                 } else if (act == android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED) {
@@ -570,7 +626,10 @@ class KeepAliveService : Service() {
         createNotificationChannels()
         acquireWifiLock()
         registerNetworkWatcher()
+        registerWifiWatcher()
+        registerSignalWatcher()
         registerBluetoothWatcher()
+        startRfcommHotspotServer()
         registerVolumeWatcher()
         registerAudioSessionWatcher()
         registerScreenshotWatcher()
@@ -579,10 +638,179 @@ class KeepAliveService : Service() {
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
         PhoneCallMonitor.start(this)
+        PhoneAdaptiveAiEngine.start(this)
         mainHandler.postDelayed(directPollRunnable, 1200L)
         mainHandler.postDelayed(reconnectTickRunnable, 8_000L)
         mainHandler.postDelayed(btReconnectRunnable, 5_000L)
         startLogcatClipboardWatcher()
+    }
+
+    private var wifiReceiver: android.content.BroadcastReceiver? = null
+    private var signalCallback: Any? = null
+    private var lastSignalNotifyMs: Long = 0L
+
+    @Volatile
+    private var rfcommServerThread: Thread? = null
+    @Volatile
+    private var rfcommServerSocket: android.bluetooth.BluetoothServerSocket? = null
+    @Volatile
+    private var rfcommStopping: Boolean = false
+
+    private fun registerWifiWatcher() {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (!AppPowerState.isEnabled(this@KeepAliveService)) return
+                if (intent?.action == android.net.wifi.WifiManager.WIFI_STATE_CHANGED_ACTION) {
+                    mainHandler.post {
+                        NativeBridge.methodChannel?.invokeMethod("onNetworkChanged", null)
+                    }
+                }
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                android.content.IntentFilter(android.net.wifi.WifiManager.WIFI_STATE_CHANGED_ACTION),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            wifiReceiver = receiver
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun registerSignalWatcher() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        try {
+            val tm = getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager ?: return
+            val cb = object : android.telephony.TelephonyCallback(),
+                android.telephony.TelephonyCallback.SignalStrengthsListener {
+                override fun onSignalStrengthsChanged(signalStrength: android.telephony.SignalStrength) {
+                    if (!AppPowerState.isEnabled(this@KeepAliveService)) return
+                    val now = System.currentTimeMillis()
+                    if (now - lastSignalNotifyMs < 4000L) return
+                    lastSignalNotifyMs = now
+                    mainHandler.post {
+                        NativeBridge.methodChannel?.invokeMethod("onNetworkChanged", null)
+                    }
+                }
+            }
+            tm.registerTelephonyCallback(mainExecutor, cb)
+            signalCallback = cb
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startRfcommHotspotServer() {
+        if (rfcommServerThread?.isAlive == true) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.BLUETOOTH_CONNECT) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager ?: return
+        val adapter = bm.adapter ?: return
+        if (!adapter.isEnabled) return
+        rfcommStopping = false
+        val t = Thread({
+            val uuid = java.util.UUID.fromString("8f3e6c1d-4b2a-4d7e-9a15-7c8b9e0f1a2c")
+            try {
+                @Suppress("MissingPermission")
+                val srv = adapter.listenUsingRfcommWithServiceRecord("AllConnectHotspot", uuid)
+                rfcommServerSocket = srv
+                while (!rfcommStopping && isRunning) {
+                    val sock = try {
+                        srv.accept()
+                    } catch (_: Exception) {
+                        break
+                    } ?: break
+                    try {
+                        sock.use { s ->
+                            val br = s.inputStream.bufferedReader(Charsets.UTF_8)
+                            val line = br.readLine() ?: return@use
+                            val reply = handleRfcommHotspotCommand(line)
+                            s.outputStream.write((reply + "\n").toByteArray(Charsets.UTF_8))
+                            s.outputStream.flush()
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }, "AllConnectRfcommHotspot").apply { isDaemon = true }
+        rfcommServerThread = t
+        t.start()
+    }
+
+    private fun stopRfcommHotspotServer() {
+        rfcommStopping = true
+        try {
+            rfcommServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        rfcommServerSocket = null
+        rfcommServerThread = null
+    }
+
+    private fun handleRfcommHotspotCommand(rawLine: String): String {
+        return try {
+            val req = org.json.JSONObject(rawLine)
+            if (req.optString("cmd") != "enable_hotspot") {
+                return org.json.JSONObject(mapOf("ok" to false, "message" to "Unknown command")).toString()
+            }
+            val ts = req.optLong("ts", 0L)
+            val sig = req.optString("sig", "").trim().lowercase()
+            val nowSec = System.currentTimeMillis() / 1000L
+            if (kotlin.math.abs(nowSec - ts) > 180L) {
+                return org.json.JSONObject(mapOf("ok" to false, "message" to "Expired timestamp")).toString()
+            }
+            val cfg = TurboTransferEngine.loadConfig(this)
+                ?: return org.json.JSONObject(mapOf("ok" to false, "message" to "Not paired")).toString()
+            val keyBytes = android.util.Base64.decode(cfg.sharedKeyB64, android.util.Base64.DEFAULT)
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+                init(javax.crypto.spec.SecretKeySpec(keyBytes, "HmacSHA256"))
+            }
+            val expected = mac.doFinal("enable_hotspot\n$ts".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            if (!java.security.MessageDigest.isEqual(
+                    expected.toByteArray(Charsets.UTF_8),
+                    sig.toByteArray(Charsets.UTF_8)
+                )
+            ) {
+                return org.json.JSONObject(mapOf("ok" to false, "message" to "Invalid signature")).toString()
+            }
+
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            if (km?.isKeyguardLocked == true) {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    4412,
+                    Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                    .setContentTitle("PC requested Mobile Hotspot")
+                    .setContentText("Tap to turn ON Mobile Hotspot")
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.notify(4412, notif)
+                return org.json.JSONObject(
+                    mapOf("ok" to false, "locked" to true, "message" to "Unlock phone & tap notification to enable Hotspot")
+                ).toString()
+            }
+
+            if (!PhoneCompanionController.isHotspotEnabled(this)) {
+                PhoneCompanionController.toggleQuickSetting(this, "hotspot")
+            }
+            val ssid = PhoneCompanionController.getHotspotSsid(this)
+            org.json.JSONObject(mapOf("ok" to true, "ssid" to ssid)).toString()
+        } catch (e: Exception) {
+            org.json.JSONObject(mapOf("ok" to false, "message" to (e.message ?: "Error"))).toString()
+        }
     }
 
     private fun scheduleNetworkNotify() {
@@ -645,6 +873,7 @@ class KeepAliveService : Service() {
                 override fun onChange(selfChange: Boolean, uri: Uri?) {
                     if (!isRunning ||
                         !AppPowerState.isEnabled(this@KeepAliveService) ||
+                        PhoneAdaptiveAiEngine.shouldSuspendHeavyTasks(this@KeepAliveService) ||
                         !AppPowerState.isBgPrefEnabled(this@KeepAliveService, "bg_auto_copy")
                     ) {
                         return
@@ -653,7 +882,7 @@ class KeepAliveService : Service() {
                     // Wait 350ms for Android MediaStore to finish flushing the screenshot file
                     mainHandler.postDelayed({
                         try {
-                            transferExecutor.execute {
+                            screenshotExecutor.execute {
                                 inspectAndEmitLatestScreenshot(attempt = 1)
                             }
                         } catch (_: Exception) {
@@ -720,7 +949,7 @@ class KeepAliveService : Service() {
                     if (attempt < 2) {
                         mainHandler.postDelayed({
                             try {
-                                transferExecutor.execute { inspectAndEmitLatestScreenshot(attempt = 2) }
+                                screenshotExecutor.execute { inspectAndEmitLatestScreenshot(attempt = 2) }
                             } catch (_: Exception) {
                             }
                         }, 400L)
@@ -833,6 +1062,7 @@ class KeepAliveService : Service() {
     }
 
     private fun stopForegroundAndClean() {
+        cancelRestartAlarm(applicationContext)
         TurboTransferEngine.cancelCurrentTransfer()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1310,7 +1540,8 @@ class KeepAliveService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
- // 
+        // Keep background link alive unconditionally when user swipes All Connect out of Recents.
+        // Service only stops on explicit Master OFF or Phone AI 15% battery auto Master-OFF.
         if (AppPowerState.isEnabled(applicationContext)) {
             NativeBridge.getOrCreateEngine(applicationContext)
             startAsForeground(currentStatus)
@@ -1322,8 +1553,14 @@ class KeepAliveService : Service() {
                 ContextCompat.startForegroundService(applicationContext, restartIntent)
             } catch (_: Exception) {
             }
+            scheduleRestartAlarm(applicationContext, 1500L)
         }
         super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        PhoneAdaptiveAiEngine.onTrimMemory(applicationContext, level)
     }
 
     override fun onDestroy() {
@@ -1332,6 +1569,7 @@ class KeepAliveService : Service() {
         }
         isRunning = false
         isForegroundStarted = false
+        PhoneAdaptiveAiEngine.stop(this)
         PhoneCallMonitor.stop(this)
         TurboTransferEngine.cancelCurrentTransfer()
         mainHandler.removeCallbacks(directPollRunnable)
@@ -1353,6 +1591,24 @@ class KeepAliveService : Service() {
         }
         screenshotObserver = null
         VolumeBoosterEngine.releaseHandlesOnly(this)
+        stopRfcommHotspotServer()
+        wifiReceiver?.let { wr ->
+            try {
+                unregisterReceiver(wr)
+            } catch (_: Exception) {
+            }
+        }
+        wifiReceiver = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            signalCallback?.let { cb ->
+                try {
+                    val tm = getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+                    tm?.unregisterTelephonyCallback(cb as android.telephony.TelephonyCallback)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        signalCallback = null
         bluetoothReceiver?.let { br ->
             try {
                 unregisterReceiver(br)
@@ -1376,6 +1632,7 @@ class KeepAliveService : Service() {
         }
         networkCallback = null
         transferExecutor.shutdownNow()
+        screenshotExecutor.shutdownNow()
         try {
             clipboardManager?.removePrimaryClipChangedListener(clipListener)
         } catch (_: Exception) {

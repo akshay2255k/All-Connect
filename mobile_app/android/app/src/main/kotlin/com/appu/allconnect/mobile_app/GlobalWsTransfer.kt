@@ -60,6 +60,11 @@ internal class SimpleWebSocketClient(
                 val ssl = factory.createSocket(plainSock, host, port, true) as SSLSocket
                 ssl.soTimeout = 45_000
                 ssl.startHandshake()
+                val hv = javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                if (!hv.verify(host, ssl.session)) {
+                    try { ssl.close() } catch (_: Exception) {}
+                    throw javax.net.ssl.SSLPeerUnverifiedException("Hostname verification failed for $host")
+                }
                 ssl
             } else {
                 plainSock.soTimeout = 45_000
@@ -437,7 +442,7 @@ internal object GlobalWsTransfer {
                         } catch (_: Exception) {
                             ""
                         }
-                        if (code == 401 || code == 403 || code == 429) {
+                        if (code == 401 || code == 403 || code == 429 || (code >= 500 && batchBytesSent > 0L)) {
                             throw IOException("HTTP $code $errBody".trim())
                         }
                         return false

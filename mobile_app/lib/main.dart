@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:media_kit/media_kit.dart';
 
+import 'dynamic_packs/dynamic_slot_host.dart';
 import 'screens/control_sheets.dart';
 import 'screens/file_transfer_screen.dart';
 import 'screens/first_time_connect_screen.dart';
@@ -19,6 +20,7 @@ import 'screens/qr_scanner_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/touchpad_screen.dart';
 import 'services/connection_service.dart';
+import 'services/mobile_pack_store.dart';
 import 'services/security_service.dart';
 import 'theme/mobile_glass_theme.dart';
 
@@ -155,6 +157,7 @@ const List<_QuickActionItem> _quickActions = [
   ),
 ];
 
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -180,6 +183,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _loadWallpaperPrefs();
     _loadQuickActionsOrder();
     _connection.init();
+    unawaited(MobilePackStore.refreshCatalog(force: false));
     _feedbackSub = _connection.feedbackStream.listen((msg) {
       if (!mounted || msg.isEmpty) return;
       ScaffoldMessenger.of(context)
@@ -221,9 +225,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       final raw = await _storage.read(key: 'quick_controls_order');
       if (raw == null || raw.isEmpty) return;
+      final byId = {for (final item in _quickActions) item.id: item};
       final decoded = jsonDecode(raw);
       if (decoded is! List) return;
-      final byId = {for (final item in _quickActions) item.id: item};
       final next = <_QuickActionItem>[];
       final seen = <String>{};
       var filteredRemoved = false;
@@ -370,6 +374,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     if (item.actionId == 'photo_ocr') {
+      if (_connection.toggles['photo_ocr'] == false) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Photo OCR is turned OFF in Feature Controller'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+        return;
+      }
       Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => PhotoOcrScreen(connection: _connection),
@@ -379,6 +392,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     if (item.actionId == 'presentation_remote') {
+      if (_connection.toggles['presentation_remote'] == false) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Presentation Remote is turned OFF in Feature Controller'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+        return;
+      }
       Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => PresentationRemoteScreen(connection: _connection),
@@ -680,6 +702,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       .map((item) => _buildDraggableQuickActionCard(item, isOnline))
                       .toList(),
                 ),
+                const SizedBox(height: 12),
+                MobileDynamicSlotHost(
+                  slot: MobileMountSlots.quickControls,
+                  connection: _connection,
+                  nativeBuilders: {
+                    'self_boost_tile': (ctx, entry) => _SelfBoostQuickTile(
+                          title: entry.label.isNotEmpty ? entry.label : 'Self Boost',
+                          subtitle: entry.subtitle.isNotEmpty
+                              ? entry.subtitle
+                              : 'Phone audio boost & AI clarity',
+                        ),
+                  },
+                ),
+                const SizedBox(height: 10),
+                MobileDynamicSlotHost(
+                  slot: MobileMountSlots.homeCards,
+                  connection: _connection,
+                ),
               ],
             ),
           );
@@ -881,6 +921,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 wallpaperBytes,
                                 fit: BoxFit.cover,
                                 gaplessPlayback: true,
+                                errorBuilder: (_, _, _) => const SizedBox.shrink(),
                               ),
                             ),
                           ),
@@ -895,6 +936,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 ? BoxFit.contain
                                 : BoxFit.cover,
                             gaplessPlayback: true,
+                            errorBuilder: (_, _, _) => Image.asset(
+                              'assets/images/bg-2.jpg',
+                              fit: BoxFit.cover,
+                            ),
                           ),
                         ),
                       ),
@@ -1445,6 +1490,118 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SelfBoostQuickTile extends StatefulWidget {
+  final String title;
+  final String subtitle;
+
+  const _SelfBoostQuickTile({
+    required this.title,
+    required this.subtitle,
+  });
+
+  @override
+  State<_SelfBoostQuickTile> createState() => _SelfBoostQuickTileState();
+}
+
+class _SelfBoostQuickTileState extends State<_SelfBoostQuickTile> {
+  static const MethodChannel _ch = MethodChannel('all_connect/native');
+  bool _enabled = true;
+  int _boostPct = 100;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh() async {
+    try {
+      final res = await _ch.invokeMethod<dynamic>('getVolumeBoosterState');
+      if (res is Map && mounted) {
+        setState(() {
+          _enabled = res['enabled'] != false;
+          _boostPct = ((res['boost_percent'] as num?)?.toInt() ?? 100).clamp(100, 900);
+        });
+      }
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
+    final active = _enabled && _boostPct > 100;
+    final accent = active ? const Color(0xFF00D2B8) : p.primary;
+    return AnimatedLiquidButton(
+      onTap: () async {
+        await showPhoneSelfBoostSheet(context);
+        await _refresh();
+      },
+      borderRadius: 22,
+      enableBlur: false,
+      tintOverride: p.glassFill,
+      borderOverride: accent.withValues(alpha: active ? 0.65 : 0.35),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.16),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(Icons.graphic_eq_rounded, color: accent, size: 22),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  widget.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _enabled
+                      ? (active
+                          ? '$_boostPct% Active • AI Clarity & Bass'
+                          : '${widget.subtitle} • 100%')
+                      : 'Boost OFF • Tap to adjust',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11.5, color: p.textSecondary),
+                ),
+              ],
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.16),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              _enabled ? '$_boostPct%' : 'OFF',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w800,
+                color: accent,
+              ),
+            ),
           ),
         ],
       ),

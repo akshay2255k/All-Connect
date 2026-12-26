@@ -223,6 +223,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onResume() {
         super.onResume()
         NativeBridge.setActivityForeground(this, true)
+        PhoneCallMonitor.start(this)
         if (AppPowerState.isEnabled(this)) {
             val svcIntent = Intent(this, KeepAliveService::class.java).apply {
                 action = KeepAliveService.ACTION_START
@@ -239,6 +240,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onPause() {
+        updateLaserSensor(false, recenter = false, useSensor = false)
         NativeBridge.setActivityForeground(this, false)
         super.onPause()
     }
@@ -366,6 +368,11 @@ class MainActivity : FlutterFragmentActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         NativeBridge.handleRequestPermissionsResult(this, requestCode, grantResults)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        PhoneAdaptiveAiEngine.onTrimMemory(applicationContext, level)
     }
 
     override fun onDestroy() {

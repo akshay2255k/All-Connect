@@ -1,6 +1,6 @@
 ; Inno Setup 6 Script for All Connect (Windows 11)
 #define MyAppName "All Connect"
-#define MyAppVersion "1.2.9"
+#define MyAppVersion "1.3.5"
 #define MyAppPublisher "Across"
 #define MyAppURL "https://github.com/akshay2255k/All-Connect"
 #define MyAppExeName "AllConnect.exe"
@@ -66,8 +66,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode system-setup --apply-all"; StatusMsg: "Configuring Windows Firewall, Auto-Start, and Biometric Unlock Service..."; Flags: runhidden waituntilterminated
 Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode system-setup --register-user-share"; StatusMsg: "Registering Windows 11 Share Sheet target..."; Flags: runasoriginaluser runhidden waituntilterminated
-Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode server"; Flags: runhidden nowait
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode server"; Flags: runasoriginaluser runhidden nowait
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: runasoriginaluser nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\engine\AllConnectEngine.exe"; Parameters: "--mode system-setup --uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "AllConnectCleanUninstall"

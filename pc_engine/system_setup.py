@@ -758,7 +758,12 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
             ]
         )
         _run_cmd(["sc", "start", UNLOCK_SERVICE_NAME])
-        _, running = _check_unlock_service_status()
+        running = False
+        for _ in range(10):
+            _, running = _check_unlock_service_status()
+            if running:
+                break
+            time.sleep(0.5)
         if not running:
             return False, "AllConnectUnlockService installed but failed to reach RUNNING state"
         notes.append("UnlockService RUNNING")
@@ -803,7 +808,7 @@ def _apply_unlock_service_and_cp() -> tuple[bool, str]:
             cfg_cur = UNLOCK_DIR / "unlock_config.json"
             vault_present = (UNLOCK_DIR / "unlock_vault.bin").is_file()
             settings_explicit_off = False
-            settings_file = DATA_DIR / "settings.json"
+            settings_file = DATA_DIR / "all_connect_settings.json"
             if settings_file.is_file():
                 try:
                     raw_set = json.loads(settings_file.read_text(encoding="utf-8"))
@@ -1006,6 +1011,12 @@ def run_uninstall() -> dict:
     # Always stop and delete the SYSTEM service BEFORE sweeping user-space processes
     _stop_unlock_service_and_host(wait_seconds=4.0)
     rc_del, _, err_del = _run_cmd(["sc", "delete", UNLOCK_SERVICE_NAME], timeout=15)
+    if rc_del == 0:
+        for _ in range(10):
+            exists_svc, _ = _check_unlock_service_status()
+            if not exists_svc:
+                break
+            time.sleep(0.5)
     steps["unlock_service"] = "removed" if rc_del == 0 else (err_del or "not installed")
 
     try:

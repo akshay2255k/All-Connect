@@ -186,6 +186,21 @@ class DiscoveryService:
         await self.aiozc.async_register_service(self.service_info)
         return self.service_info
 
+    async def async_refresh_if_ip_changed(self) -> bool:
+        if not self.aiozc or not self.service_info:
+            return False
+        cur_ip = get_local_ip()
+        if cur_ip == self.local_ip:
+            return False
+        new_info = self._build_service_info()
+        try:
+            await self.aiozc.async_unregister_service(self.service_info)
+        except Exception:
+            pass
+        self.service_info = new_info
+        await self.aiozc.async_register_service(self.service_info)
+        return True
+
     async def async_stop(self) -> None:
         if self.aiozc and self.service_info:
             try:

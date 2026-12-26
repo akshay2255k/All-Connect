@@ -219,16 +219,26 @@ class VlcCinemaManager:
         except OSError:
             return None
 
-    @staticmethod
-    def is_vlc_process_running() -> bool:
+    _vlc_proc_cache_ts: float = 0.0
+    _vlc_proc_cache_val: bool = False
+
+    @classmethod
+    def is_vlc_process_running(cls) -> bool:
+        now = time.monotonic()
+        if (now - cls._vlc_proc_cache_ts) < 6.0:
+            return cls._vlc_proc_cache_val
+        running = False
         try:
             for proc in psutil.process_iter(["name"]):
                 name = (proc.info.get("name") or "").lower()
                 if name in ("vlc.exe", "vlc"):
-                    return True
+                    running = True
+                    break
         except Exception:
             pass
-        return False
+        cls._vlc_proc_cache_ts = now
+        cls._vlc_proc_cache_val = running
+        return running
 
     def ensure_vlcrc_configured(self, vlcrc_path: Optional[Path] = None) -> bool:
         """
@@ -237,6 +247,13 @@ class VlcCinemaManager:
         """
         try:
             path = vlcrc_path or self._explicit_vlcrc_path or self.get_vlcrc_path()
+            if path is None:
+                appdata = os.environ.get("APPDATA", "")
+                if appdata:
+                    vlc_dir = Path(appdata) / "vlc"
+                    if vlc_dir.is_dir():
+                        path = vlc_dir / "vlcrc"
+                        path.write_text("", encoding="utf-8")
             if path is None or not path.exists():
                 return False
             original = path.read_text(encoding="utf-8", errors="ignore")

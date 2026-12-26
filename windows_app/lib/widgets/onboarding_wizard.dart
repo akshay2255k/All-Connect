@@ -107,8 +107,9 @@ class _OnboardingWizardState extends State<OnboardingWizard>
         widget.phoneConnected &&
         !_celebratingConnect) {
       setState(() => _celebratingConnect = true);
-      Future<void>.delayed(const Duration(milliseconds: 900), () {
-        if (!mounted) return;
+      _autoAdvanceTimer?.cancel();
+      _autoAdvanceTimer = Timer(const Duration(milliseconds: 900), () {
+        if (!mounted || _page != 6) return;
         _goTo(7);
         _triggerBtConnect();
       });
@@ -120,8 +121,9 @@ class _OnboardingWizardState extends State<OnboardingWizard>
         !_celebratingBtComplete) {
       setState(() => _celebratingBtComplete = true);
       widget.sendIpc({'action': 'mark_bt_onboarding_verified'});
-      Future<void>.delayed(const Duration(milliseconds: 1200), () {
-        if (mounted) widget.onCompleted();
+      _autoAdvanceTimer?.cancel();
+      _autoAdvanceTimer = Timer(const Duration(milliseconds: 1200), () {
+        if (mounted && _page == 7) widget.onCompleted();
       });
     }
   }
@@ -153,6 +155,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
   void dispose() {
     _qrTick?.cancel();
     _qrRetryTimer?.cancel();
+    _autoAdvanceTimer?.cancel();
     _ambientCtrl.dispose();
     super.dispose();
   }
@@ -255,7 +258,15 @@ class _OnboardingWizardState extends State<OnboardingWizard>
     } else if (target == 7) {
       _triggerBtConnect();
     }
+    if (nextPage < _page) {
+      _autoAdvanceTimer?.cancel();
+      _autoAdvanceTimer = null;
+      _celebratingConnect = false;
+      _celebratingBtComplete = false;
+    }
   }
+
+  Timer? _autoAdvanceTimer;
 
   static final WindowsGlassThemeData _obsidianTheme =
       WindowsGlassThemeData.forPreset(AppThemePreset.obsidianMinimal);
@@ -370,20 +381,33 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                       switchOutCurve: Curves.easeInCubic,
                       transitionBuilder: (child, anim) {
                         final forward = _page >= _lastPage;
+                        final mode = _page % 3;
+                        if (mode == 1) {
+                          final scale = Tween<double>(
+                            begin: 0.96,
+                            end: 1.0,
+                          ).animate(anim);
+                          return FadeTransition(
+                            opacity: anim,
+                            child: ScaleTransition(scale: scale, child: child),
+                          );
+                        } else if (mode == 2) {
+                          final lift = Tween<Offset>(
+                            begin: Offset(0, forward ? 0.04 : -0.04),
+                            end: Offset.zero,
+                          ).animate(anim);
+                          return FadeTransition(
+                            opacity: anim,
+                            child: SlideTransition(position: lift, child: child),
+                          );
+                        }
                         final offset = Tween<Offset>(
                           begin: Offset(forward ? 0.05 : -0.05, 0),
                           end: Offset.zero,
                         ).animate(anim);
-                        final scale = Tween<double>(
-                          begin: 0.985,
-                          end: 1.0,
-                        ).animate(anim);
                         return FadeTransition(
                           opacity: anim,
-                          child: SlideTransition(
-                            position: offset,
-                            child: ScaleTransition(scale: scale, child: child),
-                          ),
+                          child: SlideTransition(position: offset, child: child),
                         );
                       },
                       child: KeyedSubtree(
@@ -534,7 +558,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
           highlights: const [
             (Icons.call_rounded, 'Answer, Decline, Ignore & Transfer mid-call cleanly'),
             (Icons.headphones_rounded, 'Automatic Bluetooth Headset / Earbuds WASAPI duplex routing'),
-            (Icons.content_paste_rounded, 'Instant WhatsApp/SMS replies, Auto-OTP copy & 2-way Clipboard'),
+            (Icons.dock_rounded, 'Companion Side Panel (Ctrl+Alt+A), Auto-OTP & 2-Way Clipboard'),
           ],
           visual: _visualCallsAndNotifs(cs),
         );
@@ -546,8 +570,8 @@ class _OnboardingWizardState extends State<OnboardingWizard>
           subtitle:
               'Send large videos at full LAN + USB Turbo speed, mirror & control your phone screen, use your phone as a native Windows 11 Virtual Camera in Zoom/Meet, and control PC keyboard/mouse across devices.',
           highlights: const [
-            (Icons.bolt_rounded, 'Dual-Channel Wi-Fi + USB Turbo File Transfer'),
-            (Icons.videocam_rounded, 'Native Windows 11 Virtual Camera (with phone Allow/Reject gate)'),
+            (Icons.bolt_rounded, 'Dual-Channel Wi-Fi + USB Turbo File Transfer & Multi-App Streaming'),
+            (Icons.mouse_rounded, 'Precision Touchpad Universal Input (Ctrl+Alt+P) & Offline BT Hotspot'),
             (Icons.cloud_done_rounded, 'Encrypted Cloudflare Global Tunnel when away on 5G'),
           ],
           visual: _visualTurboAndWebcam(cs),
@@ -605,7 +629,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                   fontWeight: FontWeight.w800,
                   height: 1.15,
                   letterSpacing: -0.4,
-                  color: cs.onSurface,
+                  color: _obsidianTheme.textPrimary,
                 ),
               ),
               const SizedBox(height: 12),
@@ -613,7 +637,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                 subtitle,
                 style: TextStyle(
                   fontSize: 13.5,
-                  color: cs.onSurfaceVariant,
+                  color: _obsidianTheme.textSecondary,
                   height: 1.48,
                 ),
               ),
@@ -643,7 +667,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w600,
-                            color: cs.onSurface,
+                            color: _obsidianTheme.textPrimary,
                           ),
                         ),
                       ),
@@ -703,7 +727,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w600,
-                                    color: cs.onSurface,
+                                    color: _obsidianTheme.textPrimary,
                                     height: 1.35,
                                   ),
                                 ),
@@ -1017,13 +1041,13 @@ class _OnboardingWizardState extends State<OnboardingWizard>
             style: TextStyle(
               fontSize: 24,
               fontWeight: FontWeight.w800,
-              color: cs.onSurface,
+              color: _obsidianTheme.textPrimary,
             ),
           ),
           const SizedBox(height: 6),
           Text(
             'Configure Windows Firewall ports, Task Scheduler Auto-Start, Biometric Unlock Service, and Global Cloud in one click — or skip and configure anytime inside Settings.',
-            style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+            style: TextStyle(fontSize: 13, color: _obsidianTheme.textSecondary),
           ),
           const SizedBox(height: 18),
           if (_loadingSys)
@@ -1068,7 +1092,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
           const SizedBox(height: 12),
           Text(
             'Tip: You can also save your Windows login password for Fingerprint Boot/Lock Unlock in Settings → Security & System Setup.',
-            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            style: TextStyle(fontSize: 12, color: _obsidianTheme.textSecondary),
           ),
         ],
       ),
@@ -1155,7 +1179,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                   style: TextStyle(
                     fontSize: 26,
                     fontWeight: FontWeight.w800,
-                    color: cs.onSurface,
+                    color: _obsidianTheme.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -1173,7 +1197,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 13,
-                    color: cs.onSurfaceVariant,
+                    color: _obsidianTheme.textSecondary,
                     height: 1.48,
                   ),
                 ),
@@ -1208,13 +1232,13 @@ class _OnboardingWizardState extends State<OnboardingWizard>
               style: TextStyle(
                 fontSize: 24,
                 fontWeight: FontWeight.w800,
-                color: cs.onSurface,
+                color: _obsidianTheme.textPrimary,
               ),
             ),
             const SizedBox(height: 6),
             Text(
               '${widget.connectedPhoneName} connected. Advancing to Bluetooth setup...',
-              style: TextStyle(fontSize: 13.5, color: cs.onSurfaceVariant),
+              style: TextStyle(fontSize: 13.5, color: _obsidianTheme.textSecondary),
             ),
           ],
         ),
@@ -1372,7 +1396,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                 style: TextStyle(
                   fontSize: 22,
                   fontWeight: FontWeight.w800,
-                  color: cs.onSurface,
+                  color: _obsidianTheme.textPrimary,
                 ),
               ),
               const SizedBox(height: 12),
@@ -1458,7 +1482,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
           Expanded(
             child: Text(
               text,
-              style: TextStyle(fontSize: 13, color: cs.onSurface),
+              style: TextStyle(fontSize: 13, color: _obsidianTheme.textPrimary),
             ),
           ),
         ],
@@ -1470,13 +1494,13 @@ class _OnboardingWizardState extends State<OnboardingWizard>
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(k, style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+        Text(k, style: TextStyle(fontSize: 12, color: _obsidianTheme.textSecondary)),
         Text(
           v,
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w700,
-            color: cs.onSurface,
+            color: _obsidianTheme.textPrimary,
           ),
         ),
       ],
@@ -1506,13 +1530,13 @@ class _OnboardingWizardState extends State<OnboardingWizard>
               style: TextStyle(
                 fontSize: 24,
                 fontWeight: FontWeight.w800,
-                color: cs.onSurface,
+                color: _obsidianTheme.textPrimary,
               ),
             ),
             const SizedBox(height: 6),
             Text(
               '${widget.connectedPhoneName} is fully linked. Opening All Connect Dashboard...',
-              style: TextStyle(fontSize: 13.5, color: cs.onSurfaceVariant),
+              style: TextStyle(fontSize: 13.5, color: _obsidianTheme.textSecondary),
             ),
           ],
         ),
@@ -1549,7 +1573,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                 style: TextStyle(
                   fontSize: 24,
                   fontWeight: FontWeight.w800,
-                  color: cs.onSurface,
+                  color: _obsidianTheme.textPrimary,
                 ),
               ),
               const SizedBox(height: 8),
@@ -1558,7 +1582,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13,
-                  color: cs.onSurfaceVariant,
+                  color: _obsidianTheme.textSecondary,
                   height: 1.45,
                 ),
               ),
@@ -1642,7 +1666,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
               Text(
                 'Confirm any Bluetooth Pair prompt on your phone and Windows notification.',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                style: TextStyle(fontSize: 11.5, color: _obsidianTheme.textSecondary),
               ),
             ],
           ),

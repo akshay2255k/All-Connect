@@ -22,7 +22,10 @@ class _UpdatesScreenState extends State<UpdatesScreen>
     WidgetsBinding.instance.addObserver(this);
     _checkInstallPerm();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.updateService.checkForUpdates();
+      final st = widget.updateService.stage;
+      if (st != UpdateStage.downloaded && st != UpdateStage.downloading) {
+        widget.updateService.checkForUpdates();
+      }
     });
   }
 

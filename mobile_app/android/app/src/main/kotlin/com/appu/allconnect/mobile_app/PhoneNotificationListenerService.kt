@@ -66,6 +66,12 @@ class PhoneNotificationListenerService : NotificationListenerService() {
         private val replyActionsCache = LinkedHashMap<String, ReplyActionHolder>()
         private val sentIconPackages = HashSet<String>()
 
+        fun clearSentIconCache() {
+            synchronized(dedupLock) {
+                sentIconPackages.clear()
+            }
+        }
+
         fun cancelNotificationByKey(context: Context, notifKey: String): Boolean {
             if (!AppPowerState.isEnabled(context)) return false
             val cleanKey = notifKey.trim()

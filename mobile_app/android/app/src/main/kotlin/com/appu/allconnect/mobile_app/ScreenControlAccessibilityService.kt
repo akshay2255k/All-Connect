@@ -162,35 +162,42 @@ class ScreenControlAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
-            // UPI / Banking app Screen Mirroring 
-            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && ScreenCastService.isCasting) {
+            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 val pkg = event.packageName?.toString()?.lowercase() ?: return
-                val isUpiOrBank = pkg == "com.google.android.apps.nbu.paisa.user" ||
-                    pkg == "com.phonepe.app" ||
-                    pkg == "net.one97.paytm" ||
-                    pkg == "in.org.npci.upiapp" ||
-                    pkg == "com.dreamplug.androidapp" ||
-                    pkg == "com.csam.icici.bank.imobile" ||
-                    pkg == "com.sbi.lotusintouch" ||
-                    pkg == "com.axis.mobile" ||
-                    pkg == "com.snapwork.hdfc"
-                if (isUpiOrBank) {
-                    try {
-                        startService(
-                            android.content.Intent(this, ScreenCastService::class.java).apply {
-                                action = ScreenCastService.ACTION_STOP
-                            }
-                        )
-                        NativeBridge.methodChannel?.invokeMethod(
-                            "onScreenCastStatus",
-                            mapOf(
-                                "active" to false,
-                                "w" to 0,
-                                "h" to 0,
-                                "message" to "Screen mirroring paused for UPI/Banking privacy"
+                PhoneAdaptiveAiEngine.onForegroundPackageChanged(this, pkg)
+
+                // Auto-pause Screen Mirroring on UPI / Banking apps when enabled
+                if (ScreenCastService.isCasting &&
+                    AppPowerState.isBgPrefEnabled(this, "bg_upi_auto_pause")
+                ) {
+                    val isUpiOrBank = pkg == "com.google.android.apps.nbu.paisa.user" ||
+                        pkg == "com.phonepe.app" ||
+                        pkg == "net.one97.paytm" ||
+                        pkg == "in.org.npci.upiapp" ||
+                        pkg == "in.amazon.mshop.android.shopping" ||
+                        pkg == "com.dreamplug.androidapp" ||
+                        pkg == "com.csam.icici.bank.imobile" ||
+                        pkg == "com.sbi.lotusintouch" ||
+                        pkg == "com.axis.mobile" ||
+                        pkg == "com.snapwork.hdfc"
+                    if (isUpiOrBank) {
+                        try {
+                            startService(
+                                android.content.Intent(this, ScreenCastService::class.java).apply {
+                                    action = ScreenCastService.ACTION_STOP
+                                }
                             )
-                        )
-                    } catch (_: Exception) {
+                            NativeBridge.methodChannel?.invokeMethod(
+                                "onScreenCastStatus",
+                                mapOf(
+                                    "active" to false,
+                                    "w" to 0,
+                                    "h" to 0,
+                                    "message" to "Screen mirroring paused for UPI/Banking privacy"
+                                )
+                            )
+                        } catch (_: Exception) {
+                        }
                     }
                 }
             }
@@ -222,6 +229,10 @@ class ScreenControlAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        try {
+            qsExecutor.shutdownNow()
+        } catch (_: Throwable) {
+        }
         try {
             uiHandler.removeCallbacks(hideCursorRunnable)
             removeCursorOverlay()
@@ -707,6 +718,13 @@ class ScreenControlAccessibilityService : AccessibilityService() {
         depth: Int = 0
     ): AccessibilityNodeInfo? {
         if (node == null || depth > 10) return null
+        val viewId = (node.viewIdResourceName ?: "").lowercase()
+        if (viewId.contains("notification") ||
+            viewId.contains("expandable_notification_row") ||
+            viewId.contains("status_bar_latest_event_content")
+        ) {
+            return null
+        }
         val text = (node.text?.toString() ?: "").lowercase()
         val desc = (node.contentDescription?.toString() ?: "").lowercase()
         val matches = keywords.any { kw -> text.contains(kw) || desc.contains(kw) }

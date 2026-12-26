@@ -44,7 +44,7 @@ class WindowsUpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.2.9';
+  static const String currentVersion = '1.3.5';
   static const int _minExeBytes = 5 * 1024 * 1024;
 
   /// Strips raw Markdown/HTML formatting so release notes look native inside Flutter UI.
@@ -204,6 +204,14 @@ class WindowsUpdateService extends ChangeNotifier {
       if (jsonMap is! Map) {
         _stage = WindowsUpdateStage.error;
         _statusMessage = 'Unexpected release response format.';
+        notifyListeners();
+        return;
+      }
+
+      if (jsonMap['draft'] == true || jsonMap['prerelease'] == true) {
+        _latestRelease = null;
+        _stage = WindowsUpdateStage.upToDate;
+        _statusMessage = 'You\'re on the latest stable version ($currentVersion).';
         notifyListeners();
         return;
       }
@@ -398,7 +406,7 @@ class WindowsUpdateService extends ChangeNotifier {
       var windowBytes = 0;
       var lastSampleTime = DateTime.now();
 
-      await for (final chunk in resp) {
+      await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
         if (_cancelRequested) {
           throw const _WinDownloadCancelled();
         }
@@ -503,12 +511,18 @@ class WindowsUpdateService extends ChangeNotifier {
       return 'Installer file is missing. Please re-download.';
     }
     try {
-      await Process.start(
-        _downloadedFilePath,
-        const [],
-        mode: ProcessStartMode.detached,
-        runInShell: true,
+      final escaped = _downloadedFilePath.replaceAll("'", "''");
+      final res = await Process.run(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          "Start-Process -FilePath '$escaped' -Verb RunAs",
+        ],
       );
+      if (res.exitCode != 0) {
+        return 'Could not launch installer (cancelled or elevation failed).';
+      }
       exit(0);
     } catch (e) {
       return 'Could not launch installer: $e';

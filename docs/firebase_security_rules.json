@@ -14,6 +14,15 @@
           ".validate": "newData.hasChildren(['packet', 'updated_at']) && newData.child('updated_at').isNumber() && newData.child('packet').hasChildren()"
         }
       }
+    },
+    "devices": {
+      ".read": false,
+      ".write": false,
+      "$pcId": {
+        ".read": true,
+        ".write": true,
+        ".validate": "newData.hasChildren(['updated_at']) && newData.child('updated_at').isNumber()"
+      }
     }
   }
 }

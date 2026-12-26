@@ -1,5 +1,9 @@
+from __future__ import annotations
+
+import base64
+import json
 import os
-import queue
+import subprocess
 import sys
 import threading
 import time
@@ -31,26 +35,70 @@ def _format_speed(speed_mbs: float) -> str:
     return f"{mbps:.0f} Mbps ({speed_mbs:.1f} MB/s)"
 
 
+def encode_pipe_payload(payload: dict) -> bytes:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return b"B64:" + base64.b64encode(raw) + b"\n"
+
+
+def decode_pipe_line(raw_line: bytes | str) -> dict | None:
+    if isinstance(raw_line, bytes):
+        text = raw_line.decode("utf-8", errors="replace").strip()
+    else:
+        text = str(raw_line).strip()
+    if not text:
+        return None
+    if text.startswith("B64:"):
+        try:
+            raw_json = base64.b64decode(text[4:].encode("ascii")).decode("utf-8", errors="replace")
+            obj = json.loads(raw_json)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
 class TransferPopupManager:
-    """Windows- 2- - (Live Time + Channel + Mbps)."""
+    """Isolated PyQt6 Turbo Transfer popup (Live Time + Channel + Mbps, zero tkinter)."""
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[dict] = queue.Queue()
-        self._started = False
         self._lock = threading.Lock()
-        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
 
-    def _ensure_started(self) -> None:
+    def _ensure_started(self) -> subprocess.Popen[bytes] | None:
         with self._lock:
-            if self._started:
-                return
-            self._started = True
-            self._thread = threading.Thread(
-                target=self._run_tk_loop,
-                name="AllConnectTransferPopup",
-                daemon=True,
-            )
-            self._thread.start()
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--mode", "transfer-popup"]
+            else:
+                cmd = [sys.executable, str(Path(__file__).resolve()), "--ui-worker"]
+            kw: dict = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32":
+                kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+            try:
+                self._proc = subprocess.Popen(cmd, **kw)
+            except Exception:
+                self._proc = None
+            return self._proc
+
+    def _send(self, payload: dict) -> None:
+        proc = self._ensure_started()
+        if proc is None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(encode_pipe_payload(payload))
+            proc.stdin.flush()
+        except Exception:
+            with self._lock:
+                self._proc = None
 
     def start_batch(
         self,
@@ -60,8 +108,7 @@ class TransferPopupManager:
         direction: str = "receive",
         channel_mode: str = "Single Channel (Local Wi-Fi)",
     ) -> None:
-        self._ensure_started()
-        self._queue.put(
+        self._send(
             {
                 "event": "batch_start",
                 "batch_id": batch_id,
@@ -85,8 +132,7 @@ class TransferPopupManager:
         channel_mode: str = "Single Channel (Local Wi-Fi)",
         elapsed_sec: float = 0.0,
     ) -> None:
-        self._ensure_started()
-        self._queue.put(
+        self._send(
             {
                 "event": "progress",
                 "batch_id": batch_id,
@@ -113,8 +159,7 @@ class TransferPopupManager:
         channel_mode: str = "Single Channel (Local Wi-Fi)",
         elapsed_sec: float = 0.0,
     ) -> None:
-        self._ensure_started()
-        self._queue.put(
+        self._send(
             {
                 "event": "batch_done",
                 "batch_id": batch_id,
@@ -129,8 +174,7 @@ class TransferPopupManager:
         )
 
     def show_error(self, batch_id: str, message: str) -> None:
-        self._ensure_started()
-        self._queue.put(
+        self._send(
             {
                 "event": "error",
                 "batch_id": batch_id,
@@ -139,319 +183,279 @@ class TransferPopupManager:
         )
 
     def stop(self) -> None:
-        if self._started:
-            self._queue.put({"event": "shutdown"})
-
-    def _run_tk_loop(self) -> None:
-        try:
-            import tkinter as tk
-        except Exception:
-            return
-
-        try:
-            root = tk.Tk()
-        except Exception:
-            return
-
-        root.title("All Connect Transfer")
-        root.overrideredirect(True)
-        root.attributes("-topmost", True)
-        root.configure(bg="#00D2B8")
-        root.withdraw()
-
-        win_w = 404
-        win_h = 180
-        screen_w = root.winfo_screenwidth()
-        screen_h = root.winfo_screenheight()
-        pos_x = max(12, screen_w - win_w - 18)
-        pos_y = max(12, screen_h - win_h - 62)
-        root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
-
-        card = tk.Frame(root, bg="#131B2E", padx=14, pady=12)
-        card.pack(fill="both", expand=True, padx=1, pady=1)
-
-        header_row = tk.Frame(card, bg="#131B2E")
-        header_row.pack(fill="x")
-
-        title_var = tk.StringVar(value="All Connect • Turbo Transfer")
-        title_lbl = tk.Label(
-            header_row,
-            textvariable=title_var,
-            bg="#131B2E",
-            fg="#00D2B8",
-            font=("Segoe UI", 10, "bold"),
-            anchor="w",
-        )
-        title_lbl.pack(side="left", fill="x", expand=True)
-
-        state = {
-            "batch_id": "",
-            "hidden_for_batch": False,
-            "save_dir": "",
-            "auto_hide_job": None,
-            "active": False,
-            "start_perf": 0.0,
-        }
-
-        def cancel_auto_hide() -> None:
-            job = state["auto_hide_job"]
-            if job is not None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(encode_pipe_payload({"event": "shutdown"}))
+                    proc.stdin.flush()
+                proc.wait(timeout=1.5)
+            except Exception:
                 try:
-                    root.after_cancel(job)
+                    proc.terminate()
                 except Exception:
                     pass
-                state["auto_hide_job"] = None
 
-        def hide_popup() -> None:
-            cancel_auto_hide()
-            state["hidden_for_batch"] = True
-            root.withdraw()
 
-        def open_save_folder() -> None:
-            folder = state["save_dir"]
-            if folder and Path(folder).exists() and sys.platform == "win32":
-                try:
-                    os.startfile(folder)
-                except OSError:
-                    pass
-
-        hide_btn = tk.Button(
-            header_row,
-            text="Hide",
-            command=hide_popup,
-            bg="#1E293B",
-            fg="#E2E8F0",
-            activebackground="#334155",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            padx=10,
-            pady=2,
-            cursor="hand2",
-            font=("Segoe UI", 8, "bold"),
+def run_transfer_popup_ui_main() -> int:
+    try:
+        from PyQt6.QtCore import QTimer, Qt
+        from PyQt6.QtGui import QFont
+        from PyQt6.QtWidgets import (
+            QApplication,
+            QFrame,
+            QHBoxLayout,
+            QLabel,
+            QProgressBar,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
         )
-        hide_btn.pack(side="right")
+    except Exception:
+        return 1
 
-        # Channel Badge + Live Elapsed Time Row
-        meta_row = tk.Frame(card, bg="#131B2E")
-        meta_row.pack(fill="x", pady=(6, 4))
+    import queue
 
-        channel_var = tk.StringVar(value="Single Channel (Local Wi-Fi)")
-        channel_lbl = tk.Label(
-            meta_row,
-            textvariable=channel_var,
-            bg="#1E293B",
-            fg="#93C5FD",
-            font=("Segoe UI", 8, "bold"),
-            padx=8,
-            pady=2,
-            anchor="w",
-        )
-        channel_lbl.pack(side="left")
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
 
-        time_var = tk.StringVar(value="Time: 00:00")
-        time_lbl = tk.Label(
-            meta_row,
-            textvariable=time_var,
-            bg="#131B2E",
-            fg="#F8FAFC",
-            font=("Segoe UI", 8, "bold"),
-            anchor="e",
-        )
-        time_lbl.pack(side="right")
+    win = QWidget()
+    win.setWindowTitle("All Connect Transfer")
+    win.setWindowFlags(
+        Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.WindowStaysOnTopHint
+        | Qt.WindowType.Tool
+    )
+    win.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+    win.setFixedSize(412, 186)
 
-        file_var = tk.StringVar(value="Preparing turbo transfer...")
-        file_lbl = tk.Label(
-            card,
-            textvariable=file_var,
-            bg="#131B2E",
-            fg="#F8FAFC",
-            font=("Segoe UI", 9, "bold"),
-            anchor="w",
-        )
-        file_lbl.pack(fill="x", pady=(4, 6))
+    outer = QVBoxLayout(win)
+    outer.setContentsMargins(0, 0, 0, 0)
 
-        bar_canvas = tk.Canvas(
-            card,
-            height=10,
-            bg="#0B101B",
-            highlightthickness=0,
-            bd=0,
-        )
-        bar_canvas.pack(fill="x", pady=(0, 8))
-        bar_rect = bar_canvas.create_rectangle(0, 0, 0, 10, fill="#00D2B8", width=0)
+    card = QFrame()
+    card.setObjectName("card")
+    card.setStyleSheet(
+        "#card { background-color: #131B2E; border: 1px solid #00D2B8; border-radius: 12px; }"
+    )
+    outer.addWidget(card)
 
-        bottom_row = tk.Frame(card, bg="#131B2E")
-        bottom_row.pack(fill="x")
+    vbox = QVBoxLayout(card)
+    vbox.setContentsMargins(14, 12, 14, 12)
+    vbox.setSpacing(6)
 
-        stats_var = tk.StringVar(value="0% • 0 Mbps (0.0 MB/s)")
-        stats_lbl = tk.Label(
-            bottom_row,
-            textvariable=stats_var,
-            bg="#131B2E",
-            fg="#94A3B8",
-            font=("Segoe UI", 8),
-            anchor="w",
-        )
-        stats_lbl.pack(side="left", fill="x", expand=True)
+    header = QHBoxLayout()
+    title_lbl = QLabel("All Connect • Turbo Transfer")
+    title_lbl.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+    title_lbl.setStyleSheet("color: #00D2B8; background: transparent;")
+    title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+    header.addWidget(title_lbl, 1)
 
-        open_btn = tk.Button(
-            bottom_row,
-            text="Open Folder",
-            command=open_save_folder,
-            bg="#00D2B8",
-            fg="#0B101B",
-            activebackground="#14B8A6",
-            activeforeground="#0B101B",
-            relief="flat",
-            bd=0,
-            padx=10,
-            pady=2,
-            cursor="hand2",
-            font=("Segoe UI", 8, "bold"),
-        )
+    close_btn = QPushButton("✕")
+    close_btn.setFixedSize(24, 22)
+    close_btn.setStyleSheet(
+        "QPushButton { background: transparent; color: #94A3B8; border: none; font-weight: bold; }"
+        "QPushButton:hover { color: #FFFFFF; }"
+    )
+    header.addWidget(close_btn)
+    vbox.addLayout(header)
 
-        def apply_channel_badge(mode_text: str) -> None:
-            channel_var.set(mode_text)
-            if "dual" in mode_text.lower():
-                channel_lbl.config(bg="#0F2E32", fg="#00D2B8")
-            else:
-                channel_lbl.config(bg="#1E293B", fg="#93C5FD")
+    file_lbl = QLabel("Preparing transfer...")
+    file_lbl.setFont(QFont("Segoe UI", 9))
+    file_lbl.setStyleSheet("color: #E2E8F0; background: transparent;")
+    file_lbl.setTextFormat(Qt.TextFormat.PlainText)
+    vbox.addWidget(file_lbl)
 
-        def set_bar(percent: float, color: str = "#00D2B8") -> None:
-            clamped = max(0.0, min(100.0, percent))
-            width = bar_canvas.winfo_width()
-            if width <= 1:
-                width = win_w - 30
-            fill_w = int((width * clamped) / 100.0)
-            bar_canvas.coords(bar_rect, 0, 0, fill_w, 10)
-            bar_canvas.itemconfig(bar_rect, fill=color)
+    bar = QProgressBar()
+    bar.setRange(0, 100)
+    bar.setValue(0)
+    bar.setTextVisible(False)
+    bar.setFixedHeight(8)
+    bar.setStyleSheet(
+        "QProgressBar { background-color: #1E293B; border-radius: 4px; border: none; }"
+        "QProgressBar::chunk { background-color: #00D2B8; border-radius: 4px; }"
+    )
+    vbox.addWidget(bar)
 
-        def show_window() -> None:
-            root.deiconify()
-            root.attributes("-topmost", True)
-            root.lift()
+    stats_lbl = QLabel("0 B / 0 B • 0 Mbps")
+    stats_lbl.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+    stats_lbl.setStyleSheet("color: #38BDF8; background: transparent;")
+    stats_lbl.setTextFormat(Qt.TextFormat.PlainText)
+    vbox.addWidget(stats_lbl)
 
-        def poll_queue() -> None:
+    meta_lbl = QLabel("Channel: Local Wi-Fi • Elapsed: 00:00")
+    meta_lbl.setFont(QFont("Segoe UI", 8))
+    meta_lbl.setStyleSheet("color: #94A3B8; background: transparent;")
+    meta_lbl.setTextFormat(Qt.TextFormat.PlainText)
+    vbox.addWidget(meta_lbl)
+
+    btn_row = QHBoxLayout()
+    btn_row.addStretch(1)
+    open_btn = QPushButton("Open Folder")
+    open_btn.setVisible(False)
+    open_btn.setStyleSheet(
+        "QPushButton { background-color: #00D2B8; color: #0B101B; border-radius: 6px; padding: 4px 12px; font-weight: bold; }"
+        "QPushButton:hover { background-color: #14E6CC; }"
+    )
+    btn_row.addWidget(open_btn)
+    vbox.addLayout(btn_row)
+
+    state = {
+        "batch_id": "",
+        "hidden_for_batch": False,
+        "save_dir": "",
+        "active": False,
+        "start_perf": 0.0,
+    }
+
+    auto_hide_timer = QTimer()
+    auto_hide_timer.setSingleShot(True)
+
+    def place_bottom_right() -> None:
+        screen = app.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            win.move(max(12, geo.right() - win.width() - 16), max(12, geo.bottom() - win.height() - 18))
+
+    def hide_popup() -> None:
+        auto_hide_timer.stop()
+        state["hidden_for_batch"] = True
+        win.hide()
+
+    def open_save_folder() -> None:
+        save_dir = state["save_dir"]
+        if save_dir and os.path.isdir(save_dir):
             try:
-                while True:
-                    msg = self._queue.get_nowait()
-                    ev = msg.get("event")
-
-                    if ev == "shutdown":
-                        root.destroy()
-                        return
-
-                    if ev == "batch_start":
-                        cancel_auto_hide()
-                        direction = str(msg.get("direction", "receive"))
-                        mode_text = str(
-                            msg.get("channel_mode", "Single Channel (Local Wi-Fi)")
-                        )
-                        state["batch_id"] = str(msg.get("batch_id", ""))
-                        state["hidden_for_batch"] = False
-                        state["active"] = True
-                        state["start_perf"] = time.perf_counter()
-                        open_btn.pack_forget()
-                        hide_btn.config(text="Hide")
-                        total_files = int(msg.get("total_files", 1))
-                        total_bytes = int(msg.get("total_bytes", 0))
-                        if direction == "send":
-                            title_var.set("All Connect • Turbo Sending to Phone")
-                            file_var.set(f"Sending {total_files} file(s)...")
-                        else:
-                            title_var.set("All Connect • Turbo Receiving")
-                            file_var.set(f"Receiving {total_files} file(s)...")
-                        title_lbl.config(fg="#00D2B8")
-                        apply_channel_badge(mode_text)
-                        time_var.set("Time: 00:00")
-                        stats_var.set(f"0% • 0 B / {_format_bytes(total_bytes)}")
-                        set_bar(0.0, "#00D2B8")
-                        show_window()
-
-                    elif ev == "progress":
-                        if state["hidden_for_batch"]:
-                            continue
-                        cur = int(msg.get("current_index", 1))
-                        total_files = int(msg.get("total_files", 1))
-                        fname = str(msg.get("file_name", "file"))
-                        if len(fname) > 36:
-                            fname = fname[:33] + "..."
-                        rec = int(msg.get("batch_received", 0))
-                        tot = int(msg.get("batch_total", 0))
-                        speed_mbs = float(msg.get("speed_mbs", 0.0))
-                        mode_text = str(
-                            msg.get("channel_mode", "Single Channel (Local Wi-Fi)")
-                        )
-                        elapsed = float(msg.get("elapsed_sec", 0.0))
-                        pct = (rec * 100.0 / tot) if tot > 0 else 0.0
-
-                        apply_channel_badge(mode_text)
-                        time_var.set(f"Time: {_format_duration(elapsed)}")
-                        file_var.set(f"File {cur}/{total_files} • {fname}")
-                        stats_var.set(
-                            f"{pct:.0f}% • {_format_speed(speed_mbs)} • {_format_bytes(rec)} / {_format_bytes(tot)}"
-                        )
-                        set_bar(pct, "#00D2B8")
-
-                    elif ev == "batch_done":
-                        cancel_auto_hide()
-                        state["active"] = False
-                        direction = str(msg.get("direction", "receive"))
-                        count = int(msg.get("files_received", 0))
-                        tot = int(msg.get("total_bytes", 0))
-                        avg_mbs = float(msg.get("avg_speed_mbs", 0.0))
-                        elapsed = float(msg.get("elapsed_sec", 0.0))
-                        mode_text = str(
-                            msg.get("channel_mode", "Single Channel (Local Wi-Fi)")
-                        )
-                        state["save_dir"] = str(msg.get("save_dir", ""))
-
-                        if not state["hidden_for_batch"]:
-                            label = "1 file" if count == 1 else f"{count} files"
-                            title_lbl.config(fg="#22C55E")
-                            apply_channel_badge(mode_text)
-                            time_var.set(f"Done in {_format_duration(elapsed)}")
-                            if direction == "send":
-                                title_var.set("All Connect • Sent to Phone")
-                                file_var.set(f"{label} sent successfully!")
-                                open_btn.pack_forget()
-                            else:
-                                title_var.set("All Connect • Transfer Complete")
-                                file_var.set(f"{label} received successfully!")
-                                if state["save_dir"]:
-                                    open_btn.pack(side="right")
-                            stats_var.set(
-                                f"{_format_bytes(tot)} • Avg {_format_speed(avg_mbs)}"
-                            )
-                            set_bar(100.0, "#22C55E")
-                            hide_btn.config(text="Close")
-                            show_window()
-                            state["auto_hide_job"] = root.after(8000, hide_popup)
-
-                    elif ev == "error":
-                        cancel_auto_hide()
-                        state["active"] = False
-                        err_msg = str(msg.get("message", "Transfer interrupted"))
-                        if not state["hidden_for_batch"]:
-                            title_var.set("All Connect • Transfer Stopped")
-                            title_lbl.config(fg="#F59E0B")
-                            file_var.set(err_msg)
-                            stats_var.set("Check connection and try again")
-                            set_bar(100.0, "#F59E0B")
-                            hide_btn.config(text="Close")
-                            open_btn.pack_forget()
-                            show_window()
-                            state["auto_hide_job"] = root.after(4000, hide_popup)
-
-            except queue.Empty:
+                if sys.platform == "win32":
+                    os.startfile(save_dir)
+                else:
+                    subprocess.Popen(["xdg-open", save_dir])
+            except Exception:
                 pass
 
-            if state["active"] and not state["hidden_for_batch"]:
-                live_elapsed = time.perf_counter() - state["start_perf"]
-                time_var.set(f"Time: {_format_duration(live_elapsed)}")
+    auto_hide_timer.timeout.connect(hide_popup)
+    close_btn.clicked.connect(hide_popup)
+    open_btn.clicked.connect(open_save_folder)
 
-            root.after(100, poll_queue)
+    ev_q: queue.Queue[dict] = queue.Queue()
 
-        root.after(100, poll_queue)
-        root.mainloop()
+    def stdin_reader() -> None:
+        buf_in = getattr(sys.stdin, "buffer", None)
+        if buf_in is None:
+            return
+        while True:
+            raw = buf_in.readline()
+            if not raw:
+                ev_q.put({"event": "shutdown"})
+                break
+            msg = decode_pipe_line(raw)
+            if msg is not None:
+                ev_q.put(msg)
+
+    threading.Thread(target=stdin_reader, daemon=True).start()
+
+    def poll_events() -> None:
+        while True:
+            try:
+                item = ev_q.get_nowait()
+            except queue.Empty:
+                break
+            ev = item.get("event")
+            if ev == "shutdown":
+                app.quit()
+                return
+
+            bid = str(item.get("batch_id", ""))
+            if ev == "batch_start":
+                state["batch_id"] = bid
+                state["hidden_for_batch"] = False
+                state["save_dir"] = ""
+                state["active"] = True
+                state["start_perf"] = time.perf_counter()
+                auto_hide_timer.stop()
+                open_btn.setVisible(False)
+                direction = item.get("direction", "receive")
+                ch = item.get("channel_mode", "Local Wi-Fi")
+                tot_f = int(item.get("total_files", 1))
+                tot_b = int(item.get("total_bytes", 0))
+                title_lbl.setText(
+                    "All Connect • Sending to Phone" if direction == "send" else "All Connect • Receiving Files"
+                )
+                file_lbl.setText(f"Starting {tot_f} file(s) ({_format_bytes(tot_b)})...")
+                bar.setValue(0)
+                stats_lbl.setText(f"0 B / {_format_bytes(tot_b)} • 0 Mbps")
+                meta_lbl.setText(f"{ch} • Elapsed: 00:00")
+                place_bottom_right()
+                win.show()
+                win.raise_()
+            elif ev == "progress":
+                if bid != state["batch_id"]:
+                    state["batch_id"] = bid
+                    state["hidden_for_batch"] = False
+                    state["start_perf"] = time.perf_counter()
+                if state["hidden_for_batch"]:
+                    continue
+                state["active"] = True
+                auto_hide_timer.stop()
+                open_btn.setVisible(False)
+                fname = str(item.get("file_name", ""))
+                if len(fname) > 40:
+                    fname = fname[:37] + "..."
+                cur_i = int(item.get("current_index", 1))
+                tot_f = int(item.get("total_files", 1))
+                recv_b = int(item.get("batch_received", 0))
+                tot_b = max(1, int(item.get("batch_total", 1)))
+                spd = float(item.get("speed_mbs", 0.0))
+                el = float(item.get("elapsed_sec", 0.0))
+                if el <= 0 and state["start_perf"] > 0:
+                    el = time.perf_counter() - state["start_perf"]
+                pct = min(100, max(0, int((recv_b * 100) / tot_b)))
+                bar.setValue(pct)
+                file_lbl.setText(f"({cur_i}/{tot_f}) {fname}")
+                stats_lbl.setText(f"{_format_bytes(recv_b)} / {_format_bytes(tot_b)} • {_format_speed(spd)}")
+                meta_lbl.setText(f"{item.get('channel_mode', 'Local Wi-Fi')} • Elapsed: {_format_duration(el)}")
+                if not win.isVisible():
+                    place_bottom_right()
+                    win.show()
+            elif ev == "batch_done":
+                state["active"] = False
+                state["save_dir"] = str(item.get("save_dir", ""))
+                files_n = int(item.get("files_received", 0))
+                tot_b = int(item.get("total_bytes", 0))
+                spd = float(item.get("avg_speed_mbs", 0.0))
+                el = float(item.get("elapsed_sec", 0.0))
+                if el <= 0 and state["start_perf"] > 0:
+                    el = time.perf_counter() - state["start_perf"]
+                bar.setValue(100)
+                title_lbl.setText("All Connect • Transfer Complete")
+                file_lbl.setText(f"{files_n} file(s) • {_format_bytes(tot_b)}")
+                stats_lbl.setText(f"Avg: {_format_speed(spd)}")
+                meta_lbl.setText(f"{item.get('channel_mode', 'Local Wi-Fi')} • Time: {_format_duration(el)}")
+                open_btn.setVisible(bool(state["save_dir"] and os.path.isdir(state["save_dir"])))
+                if not state["hidden_for_batch"]:
+                    place_bottom_right()
+                    win.show()
+                    win.raise_()
+                auto_hide_timer.start(4500)
+            elif ev == "error":
+                state["active"] = False
+                bar.setValue(0)
+                title_lbl.setText("All Connect • Transfer Error")
+                file_lbl.setText(str(item.get("message", "Transfer failed"))[:72])
+                stats_lbl.setText("Check connection and retry")
+                open_btn.setVisible(False)
+                place_bottom_right()
+                win.show()
+                win.raise_()
+                auto_hide_timer.start(4500)
+
+    timer = QTimer()
+    timer.timeout.connect(poll_events)
+    timer.start(40)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    if "--ui-worker" in sys.argv:
+        raise SystemExit(run_transfer_popup_ui_main())

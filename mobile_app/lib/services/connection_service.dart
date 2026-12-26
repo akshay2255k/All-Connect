@@ -1,10 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show CompressionOptions, HttpClient, HttpHeaders, Socket, WebSocket;
-import 'dart:ui' show AppLifecycleState;
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -153,7 +152,8 @@ class ConnectionService extends ChangeNotifier {
   bool _isConnecting = false;
   DateTime? _connectingStartedAt;
   bool _checkingClipboard = false;
-  bool _isAppInForeground = true;
+  bool _isAppInForeground =
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
   bool _handlingNetworkSwitch = false;
   DateTime? _networkSwitchStartedAt;
   bool _syncingCallsData = false;
@@ -214,8 +214,17 @@ class ConnectionService extends ChangeNotifier {
   Uint8List? _laptopWallpaperBytes;
   int? _laptopBatteryPercent;
   bool _laptopIsCharging = false;
-  bool _laptopHighBatteryAlerted = false;
-  bool _laptopLowBatteryAlerted = false;
+  final Set<int> _laptopFiredChargeThresholds = {};
+  final Set<int> _laptopFiredDischargeThresholds = {};
+  bool? _laptopLastChargingState;
+  int _lastServerLaptopAlertTs = 0;
+
+  // Performance controller & Adaptive AI sync state
+  bool _performanceAuto = true;
+  String _manualPerformanceMode = 'balanced';
+  String _effectivePerformanceMode = 'balanced';
+  Map<String, dynamic> _adaptiveAiSummary = {};
+  Map<String, dynamic> _phoneAiState = {};
   String _lastSyncedClipboardText = '';
   Uint8List? _lastSyncedClipboardImageBytes;
   String _lastSyncDirection = '';
@@ -316,6 +325,42 @@ class ConnectionService extends ChangeNotifier {
   Uint8List? get laptopWallpaperBytes => _laptopWallpaperBytes;
   int? get batteryPercent => _laptopBatteryPercent;
   bool get isCharging => _laptopIsCharging;
+  bool get performanceAuto => _performanceAuto;
+  String get manualPerformanceMode => _manualPerformanceMode;
+  String get effectivePerformanceMode => _effectivePerformanceMode;
+  Map<String, dynamic> get adaptiveAiSummary =>
+      Map<String, dynamic>.unmodifiable(_adaptiveAiSummary);
+  Map<String, dynamic> get phoneAiState =>
+      Map<String, dynamic>.unmodifiable(_phoneAiState);
+
+  Future<Map<String, dynamic>> refreshPhoneAiState() async {
+    try {
+      final raw = await _nativeChannel.invokeMethod<dynamic>('getPhoneAiState');
+      if (raw is Map) {
+        final next = <String, dynamic>{};
+        raw.forEach((k, v) => next[k.toString()] = v);
+        _phoneAiState = next;
+        notifyListeners();
+      }
+    } catch (_) {}
+    return _phoneAiState;
+  }
+
+  Future<void> setPhoneAiOption(String key, bool enabled) async {
+    try {
+      final raw = await _nativeChannel.invokeMethod<dynamic>('setPhoneAiOption', {
+        'key': key,
+        'enabled': enabled,
+      });
+      if (raw is Map) {
+        final next = <String, dynamic>{};
+        raw.forEach((k, v) => next[k.toString()] = v);
+        _phoneAiState = next;
+        notifyListeners();
+        unawaited(_sendPhoneTelemetry());
+      }
+    } catch (_) {}
+  }
   String get pcClipboardText => _lastSyncedClipboardText;
   Uint8List? get pcClipboardImageBytes => _lastSyncedClipboardImageBytes;
   bool getBgPref(String key) => _bgPrefs[key] ?? true;
@@ -624,9 +669,22 @@ class ConnectionService extends ChangeNotifier {
         raw.forEach((key, value) {
           payload[key.toString()] = value;
         });
+        if (raw['phone_ai'] is Map) {
+          final aiNext = <String, dynamic>{};
+          (raw['phone_ai'] as Map).forEach((k, v) => aiNext[k.toString()] = v);
+          _phoneAiState = aiNext;
+          payload['phone_ai'] = aiNext;
+          payload['phone_game_mode'] = aiNext['phone_game_mode'] == true;
+        }
         if (caps.isNotEmpty) {
           payload['capabilities'] = caps;
         }
+        try {
+          final perms = await getPermissionsStatus();
+          if (perms.isNotEmpty) {
+            payload['permissions'] = perms;
+          }
+        } catch (_) {}
         await _sendEncrypted(payload);
       }
     } catch (_) {}
@@ -638,6 +696,11 @@ class ConnectionService extends ChangeNotifier {
 
   Future<void> _sendPhoneWallpaper({bool force = false}) async {
     if (!isOnline || !_appServiceEnabled || !getBgPref('bg_wallpaper_sync')) {
+      return;
+    }
+    if (!force &&
+        (_phoneAiState['phone_game_mode'] == true ||
+            _phoneAiState['pocket_power_saver_active'] == true)) {
       return;
     }
     try {
@@ -736,6 +799,16 @@ class ConnectionService extends ChangeNotifier {
     if (!_appServiceEnabled) return;
     final command = (payload['command'] as String?) ?? '';
     if (command.isEmpty) return;
+
+    if (command == 'set_mirror_quality') {
+      final tier = (payload['tier'] ?? 'auto').toString();
+      try {
+        await _nativeChannel.invokeMethod<dynamic>('setMirrorQuality', {
+          'tier': tier,
+        });
+      } catch (_) {}
+      return;
+    }
 
     if (command == 'start_screen_cast') {
       try {
@@ -978,6 +1051,20 @@ class ConnectionService extends ChangeNotifier {
       final enrolledPref =
           await _prefsStorage.read(key: 'biometric_unlock_enrolled');
       _unlockEnrolled = enrolledPref == 'true';
+
+      final perfAutoPref = await _prefsStorage.read(key: 'performance_auto');
+      _performanceAuto = perfAutoPref != 'false';
+      final perfModePref =
+          ((await _prefsStorage.read(key: 'performance_mode')) ?? 'balanced')
+              .trim()
+              .toLowerCase();
+      if (perfModePref == 'quiet' ||
+          perfModePref == 'balanced' ||
+          perfModePref == 'performance') {
+        _manualPerformanceMode = perfModePref;
+      }
+      _effectivePerformanceMode =
+          _performanceAuto ? 'balanced' : _manualPerformanceMode;
 
       final savedTogglesRaw = await _prefsStorage.read(key: 'cached_toggles');
       if (savedTogglesRaw != null && savedTogglesRaw.isNotEmpty) {
@@ -1731,8 +1818,9 @@ class ConnectionService extends ChangeNotifier {
         }
       } catch (_) {}
 
-      // 2. Legacy encrypted sync node fallback
-      try {
+      // 2. Legacy encrypted sync node fallback (only if newer devices node did not return data)
+      if (!gotEndpoint) {
+        try {
         final uri = Uri.parse(
           '$_firebaseDbUrl/allconnect_sync/$safePc/$safeDev.json',
         );
@@ -1786,6 +1874,7 @@ class ConnectionService extends ChangeNotifier {
           }
         }
       } catch (_) {}
+      }
 
       if (gotEndpoint) {
         await _syncNativeTransferConfig();
@@ -1992,6 +2081,50 @@ class ConnectionService extends ChangeNotifier {
             'reason': reason,
           });
         }
+      }
+    } else if (call.method == 'onPhoneAiStateChanged') {
+      final args = call.arguments;
+      if (args is Map) {
+        final next = <String, dynamic>{};
+        args.forEach((k, v) => next[k.toString()] = v);
+        _phoneAiState = next;
+        notifyListeners();
+        if (isOnline && _appServiceEnabled) {
+          unawaited(_sendEncrypted({
+            'action': 'phone_telemetry',
+            'phone_ai': next,
+            'phone_game_mode': next['phone_game_mode'] == true,
+            if (next['battery_percent'] is num && (next['battery_percent'] as num) > 0)
+              'battery_percent': (next['battery_percent'] as num).toInt(),
+            if (next['is_charging'] is bool) 'is_charging': next['is_charging'],
+            if (next['battery_temp_c'] is num && (next['battery_temp_c'] as num) > 0)
+              'battery_temp_c': (next['battery_temp_c'] as num).toDouble(),
+          }));
+        }
+      }
+    } else if (call.method == 'onPhoneAiBatteryShutdown') {
+      final args = call.arguments;
+      final pct = args is Map ? ((args['battery_percent'] as num?)?.toInt() ?? 15) : 15;
+      final msg = args is Map
+          ? (args['message'] ?? 'Phone battery hit $pct% — All Connect shutting down automatically to save battery').toString()
+          : 'Phone battery hit $pct% — All Connect shutting down automatically to save battery';
+      if (isOnline) {
+        await _sendEncrypted({
+          'action': 'phone_battery_auto_shutdown',
+          'battery_percent': pct,
+          'message': msg,
+        });
+      }
+      _appServiceEnabled = false;
+      _manualDisconnect = true;
+      _statusMessage = 'Auto-OFF at $pct% battery (charge to resume)';
+      try {
+        await _prefsStorage.write(key: 'app_service_enabled', value: 'false');
+      } catch (_) {}
+      _closeSocketOnly(notify: true);
+    } else if (call.method == 'onSmartChargingSyncReady') {
+      if (isOnline && _appServiceEnabled && getBgPref('bg_wallpaper_sync')) {
+        unawaited(_sendPhoneWallpaper(force: false));
       }
     } else if (call.method == 'onNativeClipboardImage') {
       final args = call.arguments;
@@ -3104,6 +3237,7 @@ class ConnectionService extends ChangeNotifier {
     if (userInitiated) {
       _manualDisconnect = false;
       _reconnectAttempts = 0;
+      supersede = true;
     }
 
     _recoverStuckLocks();
@@ -4336,11 +4470,16 @@ class ConnectionService extends ChangeNotifier {
       final comp = Completer<JsonMap>();
       _unlockEnrollCompleter = comp;
 
-      final phoneDevName = (_deviceCapabilities['device_model'] ??
-              _deviceCapabilities['device_name'] ??
-              '')
-          .toString()
-          .trim();
+      final mfg = (_deviceCapabilities['manufacturer'] ?? '').toString().trim();
+      final mdl = (_deviceCapabilities['model'] ?? '').toString().trim();
+      final combinedName = [mfg, mdl].where((s) => s.isNotEmpty).join(' ').trim();
+      final phoneDevName = combinedName.isNotEmpty
+          ? combinedName
+          : (_deviceCapabilities['device_model'] ??
+                  _deviceCapabilities['device_name'] ??
+                  '')
+              .toString()
+              .trim();
       await _sendEncrypted({
         'action': 'enroll_unlock_device',
         'public_key_spki_b64': spkiB64,
@@ -4597,13 +4736,14 @@ class ConnectionService extends ChangeNotifier {
     if (lanIps.isNotEmpty && !anyCandidateResponded) {
       for (final ip in lanIps.take(4)) {
         Socket? sock;
+        StreamIterator<String>? lineIter;
         try {
           sock = await Socket.connect(
             ip,
             8769,
             timeout: const Duration(seconds: 2),
           );
-          final lineIter = StreamIterator<String>(
+          lineIter = StreamIterator<String>(
             utf8.decoder.bind(sock).transform(const LineSplitter()),
           );
           sock.write('${jsonEncode({'type': 'unlock_hello', 'device_id': devId})}\n');
@@ -4644,6 +4784,9 @@ class ConnectionService extends ChangeNotifier {
           }
         } catch (_) {
         } finally {
+          try {
+            await lineIter?.cancel();
+          } catch (_) {}
           try {
             sock?.destroy();
           } catch (_) {}
@@ -4703,8 +4846,8 @@ class ConnectionService extends ChangeNotifier {
     await _sendEncrypted(payload);
   }
 
-  Future<void> unpair() async {
-    if (isOnline) {
+  Future<void> unpair({bool notifyPc = true}) async {
+    if (notifyPc && isOnline) {
       try {
         await _sendEncrypted({'action': 'phone_unpaired'});
         await Future<void>.delayed(const Duration(milliseconds: 80));
@@ -4746,8 +4889,9 @@ class ConnectionService extends ChangeNotifier {
     _laptopWallpaperBytes = null;
     _laptopBatteryPercent = null;
     _laptopIsCharging = false;
-    _laptopHighBatteryAlerted = false;
-    _laptopLowBatteryAlerted = false;
+    _laptopFiredChargeThresholds.clear();
+    _laptopFiredDischargeThresholds.clear();
+    _laptopLastChargingState = null;
     _lastSyncedClipboardText = '';
     _lastSyncedClipboardImageBytes = null;
     _lastSyncDirection = '';
@@ -5001,6 +5145,7 @@ class ConnectionService extends ChangeNotifier {
       _clearPending();
       _applyToggles(welcome['toggles']);
       _applyLaptopBattery(welcome['laptop_battery']);
+      _applyAdaptiveAiSync(welcome['adaptive_ai']);
       if (welcome.containsKey('pc_locked')) {
         _pcLocked = welcome['pc_locked'] == true;
       }
@@ -5056,6 +5201,7 @@ class ConnectionService extends ChangeNotifier {
       _finishHandshake(false);
       _closeSocketOnly(notify: true, stopActiveMedia: false);
       if (errMsg.toLowerCase().contains('unauthorized device')) {
+        _manualDisconnect = true;
         _reconnectTimer?.cancel();
         _reconnectTimer = null;
         _rateLimitedUntil = null;
@@ -5095,6 +5241,7 @@ class ConnectionService extends ChangeNotifier {
       );
       _applyToggles(ack['toggles']);
       _applyLaptopBattery(ack['laptop_battery']);
+      _applyAdaptiveAiSync(ack['adaptive_ai']);
       if (ack.containsKey('pc_locked')) {
         _pcLocked = ack['pc_locked'] == true;
       }
@@ -5181,6 +5328,10 @@ class ConnectionService extends ChangeNotifier {
         final prevChg = _laptopIsCharging;
         _applyLaptopBattery(payload['laptop_battery']);
         if (prevBatt != _laptopBatteryPercent || prevChg != _laptopIsCharging) {
+          changed = true;
+        }
+        if (payload['adaptive_ai'] is Map) {
+          _applyAdaptiveAiSync(payload['adaptive_ai']);
           changed = true;
         }
         if (payload.containsKey('pc_locked')) {
@@ -5323,7 +5474,7 @@ class ConnectionService extends ChangeNotifier {
       } else if (action == 'phone_control') {
         await _handlePhoneControlFromPc(payload);
       } else if (action == 'unpaired') {
-        unawaited(unpair());
+        unawaited(unpair(notifyPc: false));
       } else if (action == 'trigger_bt_connect') {
         await _applyPcBluetoothFromHandshake(payload);
         final (_, msg) = await pairPcBluetooth();
@@ -5519,6 +5670,25 @@ class ConnectionService extends ChangeNotifier {
             (payload['message'] as String?) ?? 'Clipboard pull failed',
           );
         }
+      } else if (action == 'adaptive_ai_sync') {
+        _applyAdaptiveAiSync(payload['adaptive_ai']);
+        notifyListeners();
+      } else if (action == 'laptop_battery_alert') {
+        if (_appServiceEnabled && _toggles['battery_alerts'] != false) {
+          _lastServerLaptopAlertTs = DateTime.now().millisecondsSinceEpoch;
+          final th = (payload['threshold'] as num?)?.toInt();
+          if (th != null) {
+            if (payload['is_charging'] == true) {
+              _laptopFiredChargeThresholds.add(th);
+            } else {
+              _laptopFiredDischargeThresholds.add(th);
+            }
+          }
+          _showLocalBatteryAlert(
+            (payload['title'] ?? 'Laptop Battery Alert').toString(),
+            (payload['body'] ?? '').toString(),
+          );
+        }
       } else if (action == 'pc_lock_state') {
         final locked = payload['pc_locked'] == true;
         if (locked != _pcLocked) {
@@ -5628,6 +5798,90 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
+  void _applyAdaptiveAiSync(Object? raw) {
+    if (raw is! Map) return;
+    final next = <String, dynamic>{};
+    raw.forEach((k, v) => next[k.toString()] = v);
+    _adaptiveAiSummary = next;
+    final autoVal = next['auto'];
+    if (autoVal is bool) {
+      _performanceAuto = autoVal;
+      unawaited(_prefsStorage.write(key: 'performance_auto', value: '$autoVal'));
+    }
+    final manVal = (next['manual_mode'] ?? '').toString().trim().toLowerCase();
+    if (manVal == 'quiet' || manVal == 'balanced' || manVal == 'performance') {
+      _manualPerformanceMode = manVal;
+      unawaited(_prefsStorage.write(key: 'performance_mode', value: manVal));
+    }
+    final effVal =
+        (next['effective_mode'] ?? '').toString().trim().toLowerCase();
+    if (effVal == 'quiet' || effVal == 'balanced' || effVal == 'performance') {
+      _effectivePerformanceMode = effVal;
+    } else if (!_performanceAuto) {
+      _effectivePerformanceMode = _manualPerformanceMode;
+    }
+    unawaited(_applyLocalPerformanceBudget());
+  }
+
+  Future<void> _applyLocalPerformanceBudget() async {
+    try {
+      final mode = _effectivePerformanceMode;
+      final quality = mode == 'quiet' ? 58 : (mode == 'performance' ? 84 : 72);
+      final maxWidth = mode == 'quiet' ? 720 : (mode == 'performance' ? 1280 : 1024);
+      await _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+        'quality': quality,
+        'maxWidth': maxWidth,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> setPerformanceMode({bool? auto, String? mode}) async {
+    if (auto != null) {
+      _performanceAuto = auto;
+      await _prefsStorage.write(key: 'performance_auto', value: '$auto');
+    }
+    if (mode != null) {
+      final clean = mode.trim().toLowerCase();
+      if (clean == 'quiet' || clean == 'balanced' || clean == 'performance') {
+        _manualPerformanceMode = clean;
+        await _prefsStorage.write(key: 'performance_mode', value: clean);
+        if (auto == null) {
+          _performanceAuto = false;
+          await _prefsStorage.write(key: 'performance_auto', value: 'false');
+        }
+      }
+    }
+    _effectivePerformanceMode = _performanceAuto
+        ? ((_adaptiveAiSummary['effective_mode'] ?? _manualPerformanceMode).toString())
+        : _manualPerformanceMode;
+    unawaited(_applyLocalPerformanceBudget());
+    notifyListeners();
+    if (isOnline) {
+      await _sendEncrypted({
+        'action': 'set_performance_mode',
+        'auto': _performanceAuto,
+        'mode': _manualPerformanceMode,
+      });
+    }
+  }
+
+  Future<void> sendPluginAction(
+    String packId,
+    String op,
+    Map<String, dynamic> params,
+  ) async {
+    if (!isOnline) {
+      _emitFeedback('Connect to your laptop to run $op');
+      return;
+    }
+    await _sendEncrypted({
+      'action': 'plugin_action',
+      'pack_id': packId,
+      'op': op,
+      ...params,
+    });
+  }
+
   void _applyLaptopBattery(Object? raw) {
     if (raw is! Map) return;
     final bat = raw['battery_percent'];
@@ -5636,36 +5890,62 @@ class ConnectionService extends ChangeNotifier {
     _laptopBatteryPercent = pct;
     _laptopIsCharging = charging;
 
-    if (pct == null || !_appServiceEnabled || _toggles['battery_alerts'] == false) {
+    if (pct == null ||
+        pct <= 0 ||
+        !_appServiceEnabled ||
+        _toggles['battery_alerts'] == false) {
       return;
     }
 
+    // If server already delivered a real-time alert in the last 12s, avoid duplicate local alert.
+    if (DateTime.now().millisecondsSinceEpoch - _lastServerLaptopAlertTs < 12000) {
+      return;
+    }
+
+    if (_laptopLastChargingState != null && _laptopLastChargingState != charging) {
+      if (charging) {
+        _laptopFiredDischargeThresholds.clear();
+      } else {
+        _laptopFiredChargeThresholds.clear();
+      }
+    }
+    _laptopLastChargingState = charging;
+
     final pcLabel = _pairedPc?.pcName ?? 'Laptop';
     if (charging) {
-      _laptopLowBatteryAlerted = false;
-      if (pct >= 95) {
-        if (!_laptopHighBatteryAlerted) {
-          _laptopHighBatteryAlerted = true;
-          _showLocalBatteryAlert(
-            '$pcLabel Charged ($pct%)',
-            'Laptop battery is full — you can unplug the charger.',
-          );
+      const chargeThresholds = [70, 80, 90, 100];
+      _laptopFiredChargeThresholds.removeWhere((th) => pct <= (th - 3));
+      final crossed = chargeThresholds
+          .where((th) => pct >= th && !_laptopFiredChargeThresholds.contains(th))
+          .toList();
+      if (crossed.isNotEmpty) {
+        for (final th in crossed) {
+          _laptopFiredChargeThresholds.add(th);
         }
-      } else if (pct < 88) {
-        _laptopHighBatteryAlerted = false;
+        final th = crossed.last;
+        _showLocalBatteryAlert(
+          th >= 100
+              ? '$pcLabel Fully Charged (100%)'
+              : '$pcLabel Reached $th%',
+          th >= 100
+              ? 'Laptop fully charged (100%) — unplug charger to protect battery health.'
+              : 'Laptop reached $th% — unplug to protect battery health.',
+        );
       }
     } else {
-      _laptopHighBatteryAlerted = false;
-      if (pct > 0 && pct <= 20) {
-        if (!_laptopLowBatteryAlerted) {
-          _laptopLowBatteryAlerted = true;
-          _showLocalBatteryAlert(
-            '$pcLabel Battery Low ($pct%)',
-            'Laptop battery is running low — plug in the charger soon.',
-          );
+      const dischargeThresholds = [20];
+      _laptopFiredDischargeThresholds.removeWhere((th) => pct >= (th + 3));
+      final crossed = dischargeThresholds
+          .where((th) => pct <= th && !_laptopFiredDischargeThresholds.contains(th))
+          .toList();
+      if (crossed.isNotEmpty) {
+        for (final th in crossed) {
+          _laptopFiredDischargeThresholds.add(th);
         }
-      } else if (pct > 25) {
-        _laptopLowBatteryAlerted = false;
+        _showLocalBatteryAlert(
+          '$pcLabel Battery Low ($pct%)',
+          'Laptop battery low ($pct%) — plug in charger.',
+        );
       }
     }
   }

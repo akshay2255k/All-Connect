@@ -358,10 +358,32 @@ class LaserOverlayManager:
         class_name = f"AllConnectLaserClass_{threading.get_ident()}"
 
         def place_window(hwnd: wintypes.HWND, nx: float, ny: float, show: bool) -> None:
+            left = 0
+            top = 0
             sw = int(user32.GetSystemMetrics(SM_CXSCREEN)) or 1920
             sh = int(user32.GetSystemMetrics(SM_CYSCREEN)) or 1080
-            px = int(round(nx * sw)) - DOT_SIZE // 2
-            py = int(round(ny * sh)) - DOT_SIZE // 2
+            try:
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", wintypes.DWORD),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD),
+                    ]
+                fg = user32.GetForegroundWindow()
+                hmon = user32.MonitorFromWindow(fg, 2) if fg else user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
+                if hmon:
+                    mi = MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(MONITORINFO)
+                    if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                        left = int(mi.rcMonitor.left)
+                        top = int(mi.rcMonitor.top)
+                        sw = max(1, int(mi.rcMonitor.right - mi.rcMonitor.left))
+                        sh = max(1, int(mi.rcMonitor.bottom - mi.rcMonitor.top))
+            except Exception:
+                pass
+            px = left + int(round(nx * sw)) - DOT_SIZE // 2
+            py = top + int(round(ny * sh)) - DOT_SIZE // 2
             flags = SWP_NOSIZE | SWP_NOACTIVATE
             if show:
                 flags |= SWP_SHOWWINDOW
@@ -383,9 +405,11 @@ class LaserOverlayManager:
                     self._cur_nx = tnx
                     self._cur_ny = tny
                     place_window(hwnd, self._cur_nx, self._cur_ny, show=first_show)
+                    user32.SetTimer(hwnd, 1, 8, None)
                 return 0
 
             if msg == WM_APP_HIDE:
+                user32.KillTimer(hwnd, 1)
                 if self._visible:
                     user32.ShowWindow(hwnd, SW_HIDE)
                     self._visible = False
@@ -398,10 +422,12 @@ class LaserOverlayManager:
                     tnx = self._target_nx
                     tny = self._target_ny
                 if not active:
+                    user32.KillTimer(hwnd, 1)
                     return 0
                 if (time.monotonic() - last_t) > 2.2:
                     with self._lock:
                         self._active = False
+                    user32.KillTimer(hwnd, 1)
                     if self._visible:
                         user32.ShowWindow(hwnd, SW_HIDE)
                         self._visible = False
@@ -480,8 +506,6 @@ class LaserOverlayManager:
                 ctypes.byref(blend),
                 ULW_ALPHA,
             )
-
-        user32.SetTimer(hwnd, 1, 8, None)
 
         with self._lock:
             self._hwnd = hwnd

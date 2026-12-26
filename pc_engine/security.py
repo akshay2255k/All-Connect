@@ -32,6 +32,10 @@ _FORBIDDEN_FILENAMES = {
     "paired_devices.json",
     "transfer_keys.json",
     "vlc_cinema_config.json",
+    "global_tunnel_config.json",
+    "server.log",
+    "all_connect_settings.json",
+    "favorite_apps.json",
     "unlock_vault.bin",
     "unlock_devices.json",
     "unlock_hmac_devices.json",
@@ -49,11 +53,12 @@ def effective_client_ip(peer_ip: str, headers: dict[str, str] | None = None) -> 
     cf_ip = str(hdrs.get("cf-connecting-ip", "")).strip()
     if cf_ip:
         return cf_ip
-    xff = str(hdrs.get("x-forwarded-for", "")).strip()
-    if xff:
-        first = xff.split(",", 1)[0].strip()
-        if first:
-            return first
+    if str(hdrs.get("cf-ray", "")).strip():
+        xff = str(hdrs.get("x-forwarded-for", "")).strip()
+        if xff:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return first
     return ""
 
 
@@ -162,6 +167,10 @@ def verify_hmac_signature(
         return False, "Invalid HMAC signature"
 
     if seen_nonces is not None:
+        if len(seen_nonces) >= 10000:
+            overflow = len(seen_nonces) - 9000
+            for old_k in list(seen_nonces.keys())[:overflow]:
+                seen_nonces.pop(old_k, None)
         seen_nonces[(dev, nc)] = now
     return True, "OK"
 
@@ -199,6 +208,10 @@ class AuthRateLimiter:
         cutoff = now - self.window_sec
         bucket = [t for t in self._failures.get(key, []) if t >= cutoff]
         bucket.append(now)
+        if key not in self._failures and len(self._failures) >= 2000:
+            for old_k in list(self._failures.keys())[:250]:
+                self._failures.pop(old_k, None)
+                self._blocked_until.pop(old_k, None)
         self._failures[key] = bucket
         if len(bucket) >= self.max_failures:
             exponent = min(6, len(bucket) - self.max_failures)
@@ -233,10 +246,30 @@ def is_safe_pc_path(raw_path: str) -> tuple[bool, Path | None, str]:
     if resolved.name.lower() in _FORBIDDEN_FILENAMES:
         return False, None, "Access to protected config/vault file denied"
 
-    unlock_dir = str(get_programdata_dir() / "unlock").lower().replace("/", "\\")
+    progdata = get_programdata_dir()
+    unlock_dir = str(progdata / "unlock").lower().replace("/", "\\")
+    apo_dir = str(progdata / "audio_apo").lower().replace("/", "\\")
+    local_packs_dir = str(get_data_dir() / "additional_packs").lower().replace("/", "\\")
+    localappdata_packs_dir = str(
+        Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        / "AllConnect" / "additional_packs"
+    ).lower().replace("/", "\\")
+    appdata_startup = str(
+        Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+        / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    ).lower().replace("/", "\\")
+    progdata_startup = str(
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+        / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    ).lower().replace("/", "\\")
     win_dir = os.environ.get("WINDIR", r"C:\Windows").lower().replace("/", "\\")
     forbidden_prefixes = [
         unlock_dir,
+        apo_dir,
+        local_packs_dir,
+        localappdata_packs_dir,
+        appdata_startup,
+        progdata_startup,
         f"{win_dir}\\system32",
         f"{win_dir}\\syswow64",
         f"{win_dir}\\ntds",
@@ -265,21 +298,31 @@ class SecurityManager:
         self.identity = self._load_or_create_identity()
         self.paired_devices = self._load_paired_devices()
 
+    def _atomic_write_json(self, path: Path, payload: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=4)
+        os.replace(tmp, path)
+
     def _load_or_create_identity(self) -> dict:
         if self.identity_path.exists():
-            with open(self.identity_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            changed = False
-            if not str(data.get("device_id", "")).strip():
-                data["device_id"] = f"pc-{uuid.uuid4().hex[:12]}"
-                changed = True
-            if not str(data.get("media_hmac_secret", "")).strip():
-                data["media_hmac_secret"] = b64e(os.urandom(32))
-                changed = True
-            if changed:
-                with open(self.identity_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=4)
-            return data
+            try:
+                with open(self.identity_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and data.get("private_key") and data.get("public_key"):
+                    changed = False
+                    if not str(data.get("device_id", "")).strip():
+                        data["device_id"] = f"pc-{uuid.uuid4().hex[:12]}"
+                        changed = True
+                    if not str(data.get("media_hmac_secret", "")).strip():
+                        data["media_hmac_secret"] = b64e(os.urandom(32))
+                        changed = True
+                    if changed:
+                        self._atomic_write_json(self.identity_path, data)
+                    return data
+            except Exception:
+                pass
 
         private_key = X25519PrivateKey.generate()
         private_raw = private_key.private_bytes(
@@ -299,8 +342,7 @@ class SecurityManager:
             "fingerprint": make_fingerprint(public_raw),
             "media_hmac_secret": b64e(os.urandom(32)),
         }
-        with open(self.identity_path, "w", encoding="utf-8") as f:
-            json.dump(identity, f, indent=4)
+        self._atomic_write_json(self.identity_path, identity)
         return identity
 
     def get_pc_id(self) -> str:
@@ -323,12 +365,15 @@ class SecurityManager:
     def _load_paired_devices(self) -> dict:
         if not self.paired_path.exists():
             return {}
-        with open(self.paired_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(self.paired_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
     def _save_paired_devices(self) -> None:
-        with open(self.paired_path, "w", encoding="utf-8") as f:
-            json.dump(self.paired_devices, f, indent=4)
+        self._atomic_write_json(self.paired_path, self.paired_devices)
 
     def _prune_pairing_tokens(self, now_ts: float | None = None) -> None:
         now_val = now_ts if now_ts is not None else time.time()

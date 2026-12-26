@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -8,11 +9,15 @@ import 'package:flutter/services.dart';
 
 import 'about_view.dart';
 import 'additional_features_view.dart';
+import 'dynamic_packs/dynamic_pack_models.dart';
+import 'dynamic_packs/dynamic_pack_store.dart';
+import 'dynamic_packs/dynamic_slot_host.dart';
 import 'system_setup_cards.dart';
 import 'theme/windows_glass_theme.dart';
 import 'update_service.dart';
 import 'widgets/glass_widgets.dart';
 import 'widgets/onboarding_wizard.dart';
+import 'widgets/settings_detail_dialogs.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 
@@ -198,7 +203,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   String _connectionMode = 'offline';
   String _pcName = Platform.localHostname;
   String _phoneName = 'Android Phone';
-  bool _engineLaunchAttempted = false;
+  DateTime? _lastEngineLaunchAttempt;
+  int _consecutivePollFailures = 0;
+  String _wallpaperHash = '';
   bool _hasPairedDevices = false;
   bool _btOnboardingVerified = false;
   bool _initialStatusReceived = false;
@@ -292,14 +299,28 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   bool _draggingMediaSlider = false;
   bool _draggingRingSlider = false;
   bool _mediaBusy = false;
-  Timer? _volumeDebounce;
+  Timer? _mediaVolDebounce;
+  Timer? _ringVolDebounce;
   bool _mmsSupported = false;
   bool _companionPanelEnabled = true;
   bool _companionPanelOpen = false;
   Map<String, dynamic> _adaptiveProfile = const {};
+  Map<String, dynamic> _phoneStateMap = const {};
+  Map<String, dynamic> _phonePermissionsMap = const {};
+  String _mirrorQualityTier = 'auto';
+  double _mirrorLiveFps = 0.0;
+  double _mirrorLiveBitrateMbps = 0.0;
+  bool _perfAuto = true;
+  String _perfManualMode = 'balanced';
+  String _perfEffectiveMode = 'balanced';
+  int _pcSelfBoostPct = 100;
+  bool _pcSelfBoostEnabled = true;
   String _mmsImageB64 = '';
+  Uint8List? _mmsImageBytes;
   String _mmsImageMime = 'image/jpeg';
   String _mmsImageName = '';
+  final Map<String, Uint8List> _mmsMediaCache = {};
+  final Map<String, bool> _iconFileExistsCache = {};
   final ValueNotifier<int> _mediaUiTick = ValueNotifier<int>(0);
   final ValueNotifier<int> _packsUiTick = ValueNotifier<int>(0);
 
@@ -309,6 +330,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   List<JsonMap> _phoneFsShortcuts = const [];
   List<JsonMap> _phoneFsEntries = const [];
   final Map<String, Uint8List> _phoneFsThumbs = {};
+  int _phoneFsGen = 0;
   String _phoneFsPath = '';
   String _phoneFsParent = '';
   String _phoneFsError = '';
@@ -362,6 +384,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   void initState() {
     super.initState();
     unawaited(_ensurePcEngineRunning());
+    unawaited(DynamicPackStore.instance.refreshFromIpc(_sendIpc));
+    unawaited(_refreshPcSelfBoostBadge());
     _pollServer();
     _pollCallsData();
     _ensureScreenViewerSocket();
@@ -396,7 +420,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     _callsPollTimer?.cancel();
     _clockTimer?.cancel();
     _callDurationTimer?.cancel();
-    _volumeDebounce?.cancel();
+    _mediaVolDebounce?.cancel();
+    _ringVolDebounce?.cancel();
     _mediaUiTick.dispose();
     _packsUiTick.dispose();
     _updateService.dispose();
@@ -625,8 +650,12 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   // ==================== IPC POLLING ====================
 
   Future<void> _ensurePcEngineRunning() async {
-    if (_engineLaunchAttempted) return;
-    _engineLaunchAttempted = true;
+    final now = DateTime.now();
+    if (_lastEngineLaunchAttempt != null &&
+        now.difference(_lastEngineLaunchAttempt!).inSeconds < 15) {
+      return;
+    }
+    _lastEngineLaunchAttempt = now;
     try {
       final probe = await Socket.connect(
         _ipcHost,
@@ -685,7 +714,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
   Future<dynamic> _sendIpc(
     JsonMap payload, {
-    Duration timeout = const Duration(milliseconds: 2500),
+    Duration timeout = const Duration(milliseconds: 4000),
   }) async {
     Socket? socket;
     try {
@@ -693,14 +722,15 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
       socket.write('${jsonEncode(payload)}\n');
       await socket.flush();
 
-      final buffer = StringBuffer();
+      final rawBytes = BytesBuilder(copy: false);
       await for (final chunk in socket.timeout(timeout)) {
-        buffer.write(utf8.decode(chunk, allowMalformed: true));
-        if (buffer.toString().contains('\n')) {
+        rawBytes.add(chunk);
+        if (chunk.contains(0x0A)) {
           break;
         }
       }
-      final line = buffer.toString().trim().split('\n').first.trim();
+      final text = utf8.decode(rawBytes.takeBytes(), allowMalformed: true);
+      final line = text.trim().split('\n').first.trim();
       if (line.isEmpty) {
         return {'ok': false, 'message': 'Empty response from server'};
       }
@@ -722,33 +752,49 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     if (_polling) return;
     _polling = true;
     try {
-      final status = await _sendIpc({'action': 'get_status'});
+      var status = await _sendIpc({'action': 'get_status', 'omit_wallpaper': true});
       if (!mounted) return;
 
       if (status is! Map || status['ok'] != true) {
-        setState(() {
-          _serverOnline = false;
-          _phoneConnected = false;
-          _connectionMode = 'offline';
-          _callState = 'idle';
-          _callName = '';
-          _callNumber = '';
-          _callAudioOnPc = false;
-          _callMuted = false;
-          _callOutputDevice = '';
-          _callInputDevice = '';
-          _callStartedTs = 0;
-        });
-        _syncCallDurationTimer();
+        _consecutivePollFailures++;
+        if (_consecutivePollFailures >= 3) {
+          unawaited(_ensurePcEngineRunning());
+          if (_serverOnline) {
+            setState(() {
+              _serverOnline = false;
+              _phoneConnected = false;
+              _connectionMode = 'offline';
+              _callState = 'idle';
+              _callName = '';
+              _callNumber = '';
+              _callAudioOnPc = false;
+              _callMuted = false;
+              _callOutputDevice = '';
+              _callInputDevice = '';
+              _callStartedTs = 0;
+            });
+            _syncCallDurationTimer();
+          }
+        }
         return;
       }
+      _consecutivePollFailures = 0;
 
       if (_screenSocket == null) {
         unawaited(_ensureScreenViewerSocket());
       }
 
+      var phoneState = (status['phone_state'] as Map?) ?? const {};
+      final nextWpHash = (phoneState['wallpaper_hash'] ?? '').toString();
+      if (nextWpHash.isNotEmpty && nextWpHash != _wallpaperHash) {
+        final fullStatus = await _sendIpc({'action': 'get_status'});
+        if (!mounted) return;
+        if (fullStatus is Map && fullStatus['ok'] == true) {
+          status = fullStatus;
+          phoneState = (status['phone_state'] as Map?) ?? const {};
+        }
+      }
       final devices = (status['connected_devices'] as List?) ?? const [];
-      final phoneState = (status['phone_state'] as Map?) ?? const {};
       final notifsResp = await _sendIpc({'action': 'get_notifications'});
       if (!mounted) return;
 
@@ -757,7 +803,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
       if (wpB64 is String && wpB64.isNotEmpty) {
         try {
           nextWallpaper = base64Decode(wpB64);
+          _wallpaperHash = nextWpHash;
         } catch (_) {}
+      } else if (nextWpHash.isEmpty && _wallpaperHash.isNotEmpty) {
+        _wallpaperHash = '';
+        nextWallpaper = null;
       }
 
       final rawNotifs =
@@ -797,6 +847,15 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         _securityMode =
             (status['security_mode'] ?? 'LAN Strict HMAC').toString();
         _phoneConnected = devices.isNotEmpty;
+        if (!_phoneConnected) {
+          _batteryPercent = 0;
+          _isCharging = false;
+          _wifiConnected = false;
+          _bluetoothConnected = false;
+          _hotspotEnabled = false;
+          _networkBars = 0;
+          _networkLabel = '';
+        }
         _connectionMode = (status['connection_mode'] ?? 'offline').toString();
         _pcName = (status['pc_name'] ?? _pcName).toString();
         _localIp = (status['local_ip'] ?? '--').toString();
@@ -958,6 +1017,34 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
           _adaptiveProfile = Map<String, dynamic>.from(
             status['adaptive_profile'] as Map,
           );
+          final perf = _adaptiveProfile['performance'];
+          if (perf is Map) {
+            _perfAuto = perf['auto'] != false;
+            final mm = (perf['manual_mode'] ?? 'balanced').toString().toLowerCase();
+            if (mm == 'quiet' || mm == 'balanced' || mm == 'performance') {
+              _perfManualMode = mm;
+            }
+            final em = (perf['effective_mode'] ?? _perfManualMode).toString().toLowerCase();
+            if (em == 'quiet' || em == 'balanced' || em == 'performance') {
+              _perfEffectiveMode = em;
+            }
+          }
+        }
+        _phoneStateMap = Map<String, dynamic>.from(phoneState);
+        if (phoneState['permissions'] is Map) {
+          _phonePermissionsMap = Map<String, dynamic>.from(
+            phoneState['permissions'] as Map,
+          );
+        }
+        if (status['mirror_quality_tier'] is String) {
+          _mirrorQualityTier = status['mirror_quality_tier'].toString();
+        }
+        if (status['mirror_live_fps'] is num) {
+          _mirrorLiveFps = (status['mirror_live_fps'] as num).toDouble();
+        }
+        if (status['mirror_live_bitrate_mbps'] is num) {
+          _mirrorLiveBitrateMbps =
+              (status['mirror_live_bitrate_mbps'] as num).toDouble();
         }
         _companionPanelOpen = status['companion_panel_open'] == true;
 
@@ -989,6 +1076,16 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
         _phoneWallpaperBytes = nextWallpaper;
         _notifications = parsedNotifs;
+        final activeKeys = parsedNotifs
+            .map((n) => n.id.isNotEmpty ? n.id : n.notifKey)
+            .where((k) => k.isNotEmpty)
+            .toSet();
+        final staleKeys = _replyControllers.keys
+            .where((k) => !activeKeys.contains(k))
+            .toList(growable: false);
+        for (final k in staleKeys) {
+          _replyControllers.remove(k)?.dispose();
+        }
       });
       _syncCallDurationTimer();
     } finally {
@@ -1079,8 +1176,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     final resp = await _sendPhoneControl('set_dnd', extra: {'enabled': next});
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
-      setState(() => _dndEnabled = next);
-      _showBanner(next ? 'Do Not Disturb enabled' : 'Do Not Disturb disabled');
+      setState(() {
+        _dndEnabled = next;
+        if (next) _isMuted = true;
+      });
+      _showBanner(next ? 'Do Not Disturb ON (Mute enabled)' : 'Do Not Disturb disabled');
     } else {
       final msg =
           (resp is Map ? resp['message'] : null) ?? 'Could not change DND';
@@ -1288,7 +1388,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     try {
       final resp = await _sendIpc(
         {'action': 'call_action', 'command': command},
-        timeout: const Duration(seconds: 5),
+        timeout: const Duration(seconds: 12),
       );
       if (!mounted) return;
       if (resp is Map) {
@@ -1343,16 +1443,16 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     });
   }
 
-  DateTime? _lastStatusToggleAt;
+  final Map<String, DateTime> _lastToggleAtByCmd = {};
 
   void _sendDebouncedPhoneToggle(String cmd) {
     if (!_phoneConnected) return;
     final now = DateTime.now();
-    if (_lastStatusToggleAt != null &&
-        now.difference(_lastStatusToggleAt!).inMilliseconds < 1500) {
+    final prev = _lastToggleAtByCmd[cmd];
+    if (prev != null && now.difference(prev).inMilliseconds < 1500) {
       return;
     }
-    _lastStatusToggleAt = now;
+    _lastToggleAtByCmd[cmd] = now;
     unawaited(_sendPhoneControl(cmd));
   }
 
@@ -1444,7 +1544,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
   void _setPhoneVolume(String stream, int pct, {bool immediate = false}) {
     if (!_phoneConnected) return;
-    _volumeDebounce?.cancel();
+    if (stream == 'ring') {
+      _ringVolDebounce?.cancel();
+    } else {
+      _mediaVolDebounce?.cancel();
+    }
     Future<void> run() async {
       final resp = await _sendIpc(
         {'action': 'phone_volume_set', 'stream': stream, 'percent': pct},
@@ -1461,9 +1565,14 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     if (immediate) {
       unawaited(run());
     } else {
-      _volumeDebounce = Timer(const Duration(milliseconds: 90), () {
+      final timer = Timer(const Duration(milliseconds: 90), () {
         unawaited(run());
       });
+      if (stream == 'ring') {
+        _ringVolDebounce = timer;
+      } else {
+        _mediaVolDebounce = timer;
+      }
     }
   }
 
@@ -1524,13 +1633,90 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                 strong: true,
                 borderRadius: 20,
                 padding: const EdgeInsets.all(16),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 620),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              'Phone Media & Volume',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w800,
+                                color: cs.onSurface,
+                              ),
+                            ),
+                            const Spacer(),
+                            IconButton(
+                              icon: const Icon(Icons.close_rounded, size: 18),
+                              onPressed: () => Navigator.of(ctx).pop(),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        ValueListenableBuilder<int>(
+                          valueListenable: _mediaUiTick,
+                          builder: (_, _, _) => _buildPhoneMediaVolumeCard(
+                            cs,
+                            isDark,
+                            onLocalChange: () => setDlgState(() {}),
+                          ),
+                        ),
+                        DynamicSlotHost(
+                          slot: WindowsMountSlots.mediaPopup,
+                          sendIpc: _sendIpc,
+                          onBanner: _showBanner,
+                          axis: Axis.vertical,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _refreshPcSelfBoostBadge() async {
+    final resp = await _sendIpc({'action': 'get_volume_booster_state'});
+    if (!mounted || resp is! Map || resp['ok'] != true) return;
+    setState(() {
+      _pcSelfBoostEnabled = resp['enabled'] != false;
+      _pcSelfBoostPct =
+          ((resp['boost_percent'] as num?)?.toInt() ?? 100).clamp(100, 900);
+    });
+  }
+
+  Future<void> _showSelfBoostDialog() async {
+    final cs = Theme.of(context).colorScheme;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          child: SizedBox(
+            width: 460,
+            child: GlassContainer(
+              theme: widget.themeController.theme,
+              strong: true,
+              borderRadius: 20,
+              padding: const EdgeInsets.all(16),
+              child: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Row(
                       children: [
+                        const Icon(Icons.graphic_eq_rounded, size: 18),
+                        const SizedBox(width: 8),
                         Text(
-                          'Phone Media & Volume',
+                          'Self Boost',
                           style: TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w800,
@@ -1543,15 +1729,6 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                           onPressed: () => Navigator.of(ctx).pop(),
                         ),
                       ],
-                    ),
-                    const SizedBox(height: 8),
-                    ValueListenableBuilder<int>(
-                      valueListenable: _mediaUiTick,
-                      builder: (_, _, _) => _buildPhoneMediaVolumeCard(
-                        cs,
-                        isDark,
-                        onLocalChange: () => setDlgState(() {}),
-                      ),
                     ),
                     WindowsSelfVolumeBoostCard(
                       packsTick: _packsUiTick,
@@ -1566,6 +1743,27 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         );
       },
     );
+    await _refreshPcSelfBoostBadge();
+  }
+
+  Future<void> _setPerformanceMode({bool? auto, String? mode}) async {
+    final resp = await _sendIpc({
+      'action': 'set_performance_mode',
+      if (auto != null) 'auto': auto,
+      if (mode != null) 'mode': mode,
+    });
+    if (!mounted || resp is! Map || resp['ok'] != true) return;
+    setState(() {
+      if (resp['profile'] is Map) {
+        _adaptiveProfile = Map<String, dynamic>.from(resp['profile'] as Map);
+      }
+      if (resp['performance'] is Map) {
+        final perf = resp['performance'] as Map;
+        _perfAuto = perf['auto'] != false;
+        _perfManualMode = (perf['manual_mode'] ?? _perfManualMode).toString();
+        _perfEffectiveMode = (perf['effective_mode'] ?? _perfManualMode).toString();
+      }
+    });
   }
 
   String _formatCallDuration() {
@@ -2902,6 +3100,25 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
           accent: glassTheme.primary,
           onTap: _showMediaVolumeDialog,
         ),
+        DynamicSlotHost(
+          slot: WindowsMountSlots.bottomBar,
+          sendIpc: _sendIpc,
+          onBanner: _showBanner,
+          nativeBuilders: {
+            'self_volume_boost_button': (ctx, entry) {
+              final active = _pcSelfBoostEnabled && _pcSelfBoostPct > 100;
+              return chip(
+                icon: Icons.graphic_eq_rounded,
+                label: active
+                    ? '${entry.label.isNotEmpty ? entry.label : "Self Boost"} ($_pcSelfBoostPct%)'
+                    : (entry.label.isNotEmpty ? entry.label : 'Self Boost'),
+                active: active,
+                accent: const Color(0xFF00D2B8),
+                onTap: _showSelfBoostDialog,
+              );
+            },
+          },
+        ),
         if (includeWebcam) ...[
           Container(
             width: 1,
@@ -3008,20 +3225,49 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         children: [
           Row(
             children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainer,
+              Tooltip(
+                message: 'Companion Side Panel: ${_companionPanelEnabled ? (_companionPanelOpen ? "ON • Open" : "ON") : "OFF"} (Ctrl+Alt+A)',
+                child: InkWell(
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: cs.outlineVariant.withValues(alpha: 0.5),
+                  onTap: () async {
+                    final next = !_companionPanelEnabled;
+                    setState(() => _companionPanelEnabled = next);
+                    await _sendIpc({
+                      'action': 'set_toggle',
+                      'feature': 'companion_side_panel',
+                      'enabled': next,
+                    });
+                    if (mounted) {
+                      _showBanner(
+                        next
+                            ? 'Companion Side Panel ON (Ctrl+Alt+A)'
+                            : 'Companion Side Panel OFF (Ctrl+Alt+A blocked)',
+                      );
+                    }
+                  },
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 220),
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: _companionPanelEnabled
+                          ? cs.primary.withValues(alpha: 0.16)
+                          : cs.surfaceContainer,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: _companionPanelEnabled
+                            ? cs.primary.withValues(alpha: 0.65)
+                            : cs.outlineVariant.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.phone_android_rounded,
+                      size: 19,
+                      color: _companionPanelEnabled
+                          ? cs.primary
+                          : cs.onSurfaceVariant,
+                    ),
                   ),
-                ),
-                child: Icon(
-                  Icons.phone_android_rounded,
-                  size: 19,
-                  color: _phoneConnected ? cs.primary : cs.onSurfaceVariant,
                 ),
               ),
               const SizedBox(width: 11),
@@ -3052,92 +3298,6 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                       ),
                     ),
                   ],
-                ),
-              ),
-              Tooltip(
-                message: !_companionPanelEnabled
-                    ? 'Companion Side Panel Disabled in Settings'
-                    : (_companionPanelOpen
-                        ? 'Companion Side Panel ON — Click to hide (Ctrl+Alt+A)'
-                        : 'Companion Side Panel OFF — Click to show (Ctrl+Alt+A)'),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: !_companionPanelEnabled
-                      ? null
-                      : () async {
-                          final resp = await _sendIpc(
-                            {'action': 'toggle_companion_panel'},
-                          );
-                          if (!mounted) return;
-                          if (resp is Map && resp['companion_panel_open'] is bool) {
-                            setState(
-                              () => _companionPanelOpen = resp['companion_panel_open'] == true,
-                            );
-                          }
-                        },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: !_companionPanelEnabled
-                          ? cs.surfaceContainerHighest.withValues(alpha: 0.4)
-                          : (_companionPanelOpen
-                              ? const Color(0xFF10B981).withValues(alpha: 0.16)
-                              : cs.surfaceContainerLow),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: !_companionPanelEnabled
-                            ? cs.outlineVariant.withValues(alpha: 0.35)
-                            : (_companionPanelOpen
-                                ? const Color(0xFF10B981).withValues(alpha: 0.55)
-                                : cs.outlineVariant.withValues(alpha: 0.45)),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: !_companionPanelEnabled
-                                ? cs.onSurfaceVariant.withValues(alpha: 0.45)
-                                : (_companionPanelOpen
-                                    ? const Color(0xFF10B981)
-                                    : cs.onSurfaceVariant.withValues(alpha: 0.5)),
-                          ),
-                        ),
-                        const SizedBox(width: 5),
-                        Icon(
-                          Icons.dock_rounded,
-                          size: 14,
-                          color: !_companionPanelEnabled
-                              ? cs.onSurfaceVariant.withValues(alpha: 0.5)
-                              : (_companionPanelOpen
-                                  ? const Color(0xFF10B981)
-                                  : cs.onSurfaceVariant),
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          !_companionPanelEnabled
-                              ? 'Panel'
-                              : (_companionPanelOpen ? 'Panel ON' : 'Panel OFF'),
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            color: !_companionPanelEnabled
-                                ? cs.onSurfaceVariant.withValues(alpha: 0.5)
-                                : (_companionPanelOpen
-                                    ? const Color(0xFF10B981)
-                                    : cs.onSurfaceVariant),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
                 ),
               ),
             ],
@@ -3181,30 +3341,59 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                   onTap: _phoneConnected
                       ? () => _sendDebouncedPhoneToggle('toggle_wifi')
                       : null,
-                  child: _buildTelemetryIcon(
-                    icon: _wifiConnected
-                        ? Icons.wifi_rounded
-                        : Icons.wifi_off_rounded,
-                    active: _wifiConnected,
-                    activeColor: cs.primary,
-                    tooltip: !_phoneConnected
-                        ? 'Connect phone to toggle Wi-Fi'
-                        : (_wifiConnected
-                            ? 'Wi-Fi Connected (Click to toggle)'
-                            : 'Wi-Fi Off (Click to toggle)'),
-                    cs: cs,
+                  child: AnimatedScale(
+                    scale: _wifiConnected ? 1.06 : 1.0,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutBack,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 220),
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: _wifiConnected
+                            ? const Color(0xFF3B82F6).withValues(alpha: 0.16)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: _buildTelemetryIcon(
+                        icon: _wifiConnected
+                            ? Icons.wifi_rounded
+                            : Icons.wifi_off_rounded,
+                        active: _wifiConnected,
+                        activeColor: const Color(0xFF3B82F6),
+                        tooltip: !_phoneConnected
+                            ? 'Connect phone to toggle Wi-Fi'
+                            : (_wifiConnected
+                                ? 'Wi-Fi ON (Click to toggle)'
+                                : 'Wi-Fi Off (Click to toggle)'),
+                        cs: cs,
+                      ),
+                    ),
                   ),
                 ),
-                if (_phoneConnected && _hotspotEnabled) ...[
+                if (_phoneConnected || _btConnected) ...[
                   const SizedBox(width: 8),
                   InkWell(
                     borderRadius: BorderRadius.circular(10),
-                    onTap: () => _sendPhoneControl('toggle_hotspot'),
+                    onTap: () async {
+                      if (_phoneConnected) {
+                        _sendDebouncedPhoneToggle('toggle_hotspot');
+                      } else {
+                        final resp = await _sendIpc({'action': 'offline_bt_hotspot'});
+                        if (!mounted) return;
+                        if (resp is Map && resp['message'] != null) {
+                          _showBanner(resp['message'].toString());
+                        }
+                      }
+                    },
                     child: _buildTelemetryIcon(
                       icon: Icons.wifi_tethering_rounded,
-                      active: true,
+                      active: _hotspotEnabled,
                       activeColor: const Color(0xFFF59E0B),
-                      tooltip: 'Hotspot ON (Click to turn OFF)',
+                      tooltip: _phoneConnected
+                          ? (_hotspotEnabled
+                              ? 'Hotspot ON (Click to turn OFF)'
+                              : 'Hotspot OFF (Click to turn ON)')
+                          : 'Bluetooth Instant Hotspot (Click to enable phone hotspot)',
                       cs: cs,
                     ),
                   ),
@@ -3652,7 +3841,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     final subtitleText = !_phoneCameraToggleEnabled
         ? 'Disabled on Phone App'
         : (!_vcamDllRegistered
-            ? 'Run install_vcam_admin.bat as Admin once'
+            ? 'Register Virtual Camera in Settings > System Setup'
             : (rejected
                 ? 'Rejected on Phone'
                 : (live
@@ -3877,7 +4066,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         ),
         const SizedBox(width: 2),
         Text(
-          '$_batteryPercent%',
+          (!_phoneConnected || _batteryPercent <= 0) ? '--%' : '$_batteryPercent%',
           style: TextStyle(
             fontSize: 11.5,
             fontWeight: FontWeight.w800,
@@ -3993,6 +4182,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         onBanner: _showBanner,
         onPacksChanged: () {
           _packsUiTick.value++;
+          unawaited(DynamicPackStore.instance.refreshFromIpc(_sendIpc));
+          unawaited(_refreshPcSelfBoostBadge());
         },
       ),
       _ => _buildSettingsWorkspace(cs, isDark),
@@ -4593,7 +4784,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                               borderRadius: BorderRadius.circular(11),
                             ),
                             child: (item.iconPath.isNotEmpty &&
-                                    File(item.iconPath).existsSync())
+                                    _iconFileExistsCache.putIfAbsent(
+                                      item.iconPath,
+                                      () => File(item.iconPath).existsSync(),
+                                    ))
                                 ? ClipRRect(
                                     borderRadius: BorderRadius.circular(11),
                                     child: Image.file(
@@ -4776,6 +4970,12 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                                   style: TextStyle(
                                                     fontSize: 12.5,
                                                     color: cs.onSurface,
+                                                    fontFamilyFallback: const [
+                                                      'Segoe UI',
+                                                      'Nirmala UI',
+                                                      'Segoe UI Emoji',
+                                                      'Segoe UI Symbol',
+                                                    ],
                                                   ),
                                                   decoration: InputDecoration(
                                                     isDense: true,
@@ -4919,6 +5119,56 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               ],
             ),
             const Spacer(),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+              ),
+              child: DropdownButton<String>(
+                value: const {'auto', '4k', '2k', '1080p', '720p'}.contains(_mirrorQualityTier)
+                    ? _mirrorQualityTier
+                    : 'auto',
+                underline: const SizedBox.shrink(),
+                isDense: true,
+                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: cs.onSurface),
+                items: const [
+                  DropdownMenuItem(value: 'auto', child: Text('Auto AI')),
+                  DropdownMenuItem(value: '4k', child: Text('4K Ultra (2160p)')),
+                  DropdownMenuItem(value: '2k', child: Text('2K QHD (1440p)')),
+                  DropdownMenuItem(value: '1080p', child: Text('1080p Crisp')),
+                  DropdownMenuItem(value: '720p', child: Text('720p Eco')),
+                ],
+                onChanged: (val) async {
+                  if (val == null) return;
+                  setState(() => _mirrorQualityTier = val);
+                  await _sendIpc({'action': 'set_mirror_quality', 'tier': val});
+                  if (mounted) {
+                    _showBanner('Mirror quality set to ${val.toUpperCase()}');
+                  }
+                },
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              onPressed: () async {
+                final resp = await _sendIpc({'action': 'open_virtual_phone'});
+                if (mounted && resp is Map && resp['message'] != null) {
+                  _showBanner(resp['message'].toString());
+                }
+              },
+              icon: const Icon(Icons.smartphone_rounded, size: 16),
+              label: const Text(
+                'Virtual Phone',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+              ),
+            ),
+            const SizedBox(width: 8),
             Tooltip(
               message: _btCallAudioReady
                   ? 'Call audio & microphone are routed through Bluetooth Hands-Free'
@@ -5586,7 +5836,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                             ),
                             const SizedBox(width: 5),
                             Text(
-                              'LIVE • ${_screenWidth}x$_screenHeight',
+                              'LIVE • ${_screenWidth}x$_screenHeight'
+                              '${_mirrorLiveFps > 0 ? ' • ${_mirrorLiveFps.round()} FPS' : ''}'
+                              '${_mirrorLiveBitrateMbps > 0 ? ' • ${_mirrorLiveBitrateMbps.toStringAsFixed(1)} Mbps' : ''}'
+                              ' • ${_mirrorQualityTier.toUpperCase()}',
                               style: const TextStyle(
                                 fontSize: 10.5,
                                 fontWeight: FontWeight.w800,
@@ -5607,6 +5860,56 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               ],
             ),
             const Spacer(),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+              ),
+              child: DropdownButton<String>(
+                value: const {'auto', '4k', '2k', '1080p', '720p'}.contains(_mirrorQualityTier)
+                    ? _mirrorQualityTier
+                    : 'auto',
+                underline: const SizedBox.shrink(),
+                isDense: true,
+                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: cs.onSurface),
+                items: const [
+                  DropdownMenuItem(value: 'auto', child: Text('Auto AI')),
+                  DropdownMenuItem(value: '4k', child: Text('4K Ultra (2160p)')),
+                  DropdownMenuItem(value: '2k', child: Text('2K QHD (1440p)')),
+                  DropdownMenuItem(value: '1080p', child: Text('1080p Crisp')),
+                  DropdownMenuItem(value: '720p', child: Text('720p Eco')),
+                ],
+                onChanged: (val) async {
+                  if (val == null) return;
+                  setState(() => _mirrorQualityTier = val);
+                  await _sendIpc({'action': 'set_mirror_quality', 'tier': val});
+                  if (mounted) {
+                    _showBanner('Mirror quality set to ${val.toUpperCase()}');
+                  }
+                },
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              onPressed: () async {
+                final resp = await _sendIpc({'action': 'open_virtual_phone'});
+                if (mounted && resp is Map && resp['message'] != null) {
+                  _showBanner(resp['message'].toString());
+                }
+              },
+              icon: const Icon(Icons.smartphone_rounded, size: 16),
+              label: const Text(
+                'Virtual Phone',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+              ),
+            ),
+            const SizedBox(width: 8),
             Tooltip(
               message: _audioOnLaptop
                   ? 'Audio Route: This PC (Click to switch to Phone)'
@@ -5743,7 +6046,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                           _screenFrameBytes!,
                                           fit: BoxFit.contain,
                                           gaplessPlayback: true,
-                                          filterQuality: FilterQuality.medium,
+                                          filterQuality: FilterQuality.high,
                                         ),
                                       ),
                                     );
@@ -6033,6 +6336,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
   Future<void> _loadPhoneDirectory([String path = '']) async {
     if (_phoneFsLoading) return;
+    final gen = ++_phoneFsGen;
     setState(() {
       _phoneFsLoading = true;
       _phoneFsError = '';
@@ -6066,7 +6370,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         _phoneFsParent = (resp['parent_path'] ?? '').toString();
         _phoneFsLoading = false;
       });
-      unawaited(_loadThumbnailsForVisibleImages(entries));
+      unawaited(_loadThumbnailsForVisibleImages(entries, gen));
     } else {
       final rawShortcuts = resp is Map ? resp['shortcuts'] : null;
       final shortcuts = <JsonMap>[];
@@ -6084,10 +6388,13 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     }
   }
 
-  Future<void> _loadThumbnailsForVisibleImages(List<JsonMap> entries) async {
+  Future<void> _loadThumbnailsForVisibleImages(
+    List<JsonMap> entries,
+    int gen,
+  ) async {
     int fetched = 0;
     for (final entry in entries) {
-      if (!mounted || fetched >= 24) break;
+      if (!mounted || gen != _phoneFsGen || fetched >= 24) break;
       final isMedia = entry['is_image'] == true || entry['is_video'] == true;
       final path = (entry['path'] ?? '').toString();
       if (!isMedia || path.isEmpty || _phoneFsThumbs.containsKey(path)) {
@@ -6098,12 +6405,15 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         {'action': 'phone_fs_thumb', 'path': path},
         timeout: const Duration(seconds: 8),
       );
-      if (!mounted) return;
+      if (!mounted || gen != _phoneFsGen) return;
       if (resp is Map && resp['ok'] == true) {
         final b64 = resp['image_b64']?.toString() ?? '';
         if (b64.isNotEmpty) {
           try {
             setState(() {
+              if (_phoneFsThumbs.length >= 120) {
+                _phoneFsThumbs.remove(_phoneFsThumbs.keys.first);
+              }
               _phoneFsThumbs[path] = base64Decode(b64);
             });
           } catch (_) {}
@@ -6748,8 +7058,16 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     );
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
+      final b64 = (resp['b64'] ?? '').toString();
+      Uint8List? bytes;
+      if (b64.isNotEmpty) {
+        try {
+          bytes = base64Decode(b64);
+        } catch (_) {}
+      }
       setState(() {
-        _mmsImageB64 = (resp['b64'] ?? '').toString();
+        _mmsImageB64 = b64;
+        _mmsImageBytes = bytes;
         _mmsImageMime = (resp['mime'] ?? 'image/jpeg').toString();
         _mmsImageName = (resp['name'] ?? 'image').toString();
       });
@@ -6833,6 +7151,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
       _smsReplyCtrl.clear();
       setState(() {
         _mmsImageB64 = '';
+        _mmsImageBytes = null;
         _mmsImageName = '';
       });
       _showBanner(imgB64.isNotEmpty
@@ -6870,44 +7189,63 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   Future<void> _showNewSmsDialog() async {
     final numCtrl = TextEditingController();
     final msgCtrl = TextEditingController();
+    String? errText;
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('New SMS Message'),
-        content: SizedBox(
-          width: 360,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: numCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Phone Number',
-                  hintText: '+91...',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('New SMS Message'),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: numCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Phone Number',
+                    hintText: '+91...',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: msgCtrl,
-                maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: 'Message',
-                  hintText: 'Type SMS text...',
+                const SizedBox(height: 12),
+                TextField(
+                  controller: msgCtrl,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'Message',
+                    hintText: 'Type SMS text...',
+                  ),
                 ),
-              ),
-            ],
+                if (errText != null) ...[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      errText!,
+                      style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (numCtrl.text.trim().isEmpty || msgCtrl.text.trim().isEmpty) {
+                  setDlg(() => errText = 'Enter both a phone number and message.');
+                  return;
+                }
+                Navigator.of(ctx).pop(true);
+              },
+              child: const Text('Send'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Send'),
-          ),
-        ],
       ),
     );
     final addr = numCtrl.text.trim();
@@ -6951,10 +7289,13 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
       _appsError = '';
     });
     final favFut = _sendIpc({'action': 'get_favorite_apps'});
-    final resp = await _sendIpc({
-      'action': 'get_phone_apps',
-      'refresh': refresh,
-    });
+    final resp = await _sendIpc(
+      {
+        'action': 'get_phone_apps',
+        'refresh': refresh,
+      },
+      timeout: const Duration(seconds: 20),
+    );
     final favResp = await favFut;
     if (!mounted) return;
     if (favResp is Map && favResp['ok'] == true && favResp['favorites'] is List) {
@@ -7181,12 +7522,23 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                       ],
                                     ),
                                   )
-                                : ListView.separated(
-                                itemCount: _smsThreads.length,
-                                separatorBuilder: (_, _) =>
-                                    const SizedBox(height: 4),
-                                itemBuilder: (_, i) {
-                                  final t = _smsThreads[i];
+                                : Builder(
+                                    builder: (context) {
+                                      final q = _smsSearchCtrl.text.trim().toLowerCase();
+                                      final visibleThreads = q.isEmpty
+                                          ? _smsThreads
+                                          : _smsThreads.where((t) {
+                                              final n = (t['name'] ?? '').toString().toLowerCase();
+                                              final a = (t['address'] ?? '').toString().toLowerCase();
+                                              final s = (t['snippet'] ?? '').toString().toLowerCase();
+                                              return n.contains(q) || a.contains(q) || s.contains(q);
+                                            }).toList(growable: false);
+                                      return ListView.separated(
+                                        itemCount: visibleThreads.length,
+                                        separatorBuilder: (_, _) =>
+                                            const SizedBox(height: 4),
+                                        itemBuilder: (_, i) {
+                                          final t = visibleThreads[i];
                                   final tid = (t['thread_id'] ?? '').toString();
                                   final addr = (t['address'] ?? '').toString();
                                   final name = (t['name'] ?? addr).toString();
@@ -7255,7 +7607,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                     ),
                                   );
                                 },
-                              ),
+                              );
+                            },
+                          ),
                       ),
                     ],
                   ),
@@ -7393,9 +7747,13 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                                           BorderRadius.circular(
                                                               10),
                                                       child: Image.memory(
-                                                        base64Decode(mediaB64),
+                                                        _mmsMediaCache.putIfAbsent(
+                                                          mediaB64,
+                                                          () => base64Decode(mediaB64),
+                                                        ),
                                                         width: 220,
                                                         fit: BoxFit.cover,
+                                                        gaplessPlayback: true,
                                                         errorBuilder:
                                                             (_, _, _) =>
                                                                 const Icon(
@@ -7459,10 +7817,16 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                       ClipRRect(
                                         borderRadius: BorderRadius.circular(6),
                                         child: Image.memory(
-                                          base64Decode(_mmsImageB64),
+                                          _mmsImageBytes ??=
+                                              base64Decode(_mmsImageB64),
                                           width: 32,
                                           height: 32,
                                           fit: BoxFit.cover,
+                                          gaplessPlayback: true,
+                                          errorBuilder: (_, _, _) => const Icon(
+                                            Icons.broken_image_outlined,
+                                            size: 18,
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(width: 8),
@@ -7477,6 +7841,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                       IconButton(
                                         onPressed: () => setState(() {
                                           _mmsImageB64 = '';
+                                          _mmsImageBytes = null;
                                           _mmsImageName = '';
                                         }),
                                         icon: const Icon(
@@ -7573,84 +7938,6 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     _showBanner(msg);
   }
 
-  Future<void> _showWirelessDebugDialog() async {
-    final pairAddrCtrl = TextEditingController();
-    final pairCodeCtrl = TextEditingController();
-    final connAddrCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Wireless Debugging (Optional)'),
-        content: SizedBox(
-          width: 340,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Optional: Pair ADB Wireless Debugging (Android 11+) for Virtual Display mode. Without ADB, apps automatically open in Pop-Out Window mode.',
-                style: TextStyle(fontSize: 12),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: pairAddrCtrl,
-                decoration: const InputDecoration(
-                  isDense: true,
-                  labelText: 'Pairing IP:Port (e.g. 192.168.1.5:37123)',
-                ),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: pairCodeCtrl,
-                decoration: const InputDecoration(
-                  isDense: true,
-                  labelText: '6-digit Pairing Code',
-                ),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: connAddrCtrl,
-                decoration: const InputDecoration(
-                  isDense: true,
-                  labelText: 'Connect IP:Port (from Wireless debugging screen)',
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Pair & Connect'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true && mounted) {
-      final resp = await _sendIpc(
-        {
-          'action': 'multi_app_adb_pair',
-          'pair_addr': pairAddrCtrl.text.trim(),
-          'pair_code': pairCodeCtrl.text.trim(),
-          'connect_addr': connAddrCtrl.text.trim(),
-        },
-        timeout: const Duration(seconds: 15),
-      );
-      if (mounted) {
-        final msg = (resp is Map ? resp['message'] : null)?.toString() ??
-            'ADB pairing finished';
-        _showBanner(msg);
-      }
-    }
-    pairAddrCtrl.dispose();
-    pairCodeCtrl.dispose();
-    connAddrCtrl.dispose();
-  }
-
   Widget _buildAppsWorkspace(ColorScheme cs, bool isDark) {
     final q = _appsSearch.trim().toLowerCase();
     final filtered = q.isEmpty
@@ -7712,12 +7999,6 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               ),
             ),
             const SizedBox(width: 8),
-            IconButton(
-              tooltip: 'Connect Wireless Debugging (Optional Virtual Display)',
-              onPressed: _showWirelessDebugDialog,
-              icon: const Icon(Icons.developer_mode_rounded),
-            ),
-            const SizedBox(width: 4),
             IconButton(
               tooltip: 'Reload Apps',
               onPressed: _appsLoading
@@ -7928,7 +8209,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                                       minWidth: 28,
                                       minHeight: 28,
                                     ),
-                                    onPressed: () => _openAppInWindow(pkg, name),
+                                    onPressed: _phoneConnected
+                                        ? () => _openAppInWindow(pkg, name)
+                                        : null,
                                     icon: Icon(
                                       Icons.open_in_new_rounded,
                                       size: 16,
@@ -7976,30 +8259,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
   // -------------------- TAB 6: SETTINGS --------------------
 
-  Widget _buildAdaptiveAiCard(ColorScheme cs) {
-    final pc = _adaptiveProfile['pc'] is Map
-        ? Map<String, dynamic>.from(_adaptiveProfile['pc'] as Map)
-        : const <String, dynamic>{};
-    final phone = _adaptiveProfile['phone'] is Map
-        ? Map<String, dynamic>.from(_adaptiveProfile['phone'] as Map)
-        : const <String, dynamic>{};
-    final fallbacks = (_adaptiveProfile['fallbacks'] as List?)
-            ?.map((e) => e.toString())
-            .toList() ??
-        const <String>[];
-    final autoCount = (_adaptiveProfile['auto_enabled_count'] as num?)?.toInt() ?? 0;
-    final pcLabel = [
-      (pc['manufacturer'] ?? 'Windows PC').toString(),
-      (pc['model'] ?? '').toString(),
-    ].where((s) => s.isNotEmpty).join(' ');
-    final osLabel = (pc['os_label'] ?? '').toString();
-    final oemAudio = (pc['oem_audio_stacks'] as List?)?.join(', ') ?? '';
-    final phoneLabel = [
-      (phone['manufacturer'] ?? '').toString(),
-      (phone['model'] ?? '').toString(),
-    ].where((s) => s.isNotEmpty).join(' ');
-    final rom = (phone['rom_family'] ?? '').toString();
-
+  Widget _buildPerformanceCard(ColorScheme cs) {
+    final activeSelection = _perfAuto ? _perfEffectiveMode : _perfManualMode;
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -8012,10 +8273,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         children: [
           Row(
             children: [
-              Icon(Icons.auto_awesome_rounded, size: 18, color: cs.primary),
+              Icon(Icons.speed_rounded, size: 18, color: cs.primary),
               const SizedBox(width: 8),
               Text(
-                'Adaptive AI Auto-Configurator',
+                'Performance',
                 style: TextStyle(
                   fontSize: 13.5,
                   fontWeight: FontWeight.w800,
@@ -8030,7 +8291,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                   borderRadius: BorderRadius.circular(20),
                 ),
                 child: Text(
-                  '$autoCount auto-enabled',
+                  _perfAuto
+                      ? 'AI Active: ${_perfEffectiveMode.toUpperCase()}'
+                      : 'Manual: ${_perfManualMode.toUpperCase()}',
                   style: TextStyle(
                     fontSize: 10.5,
                     fontWeight: FontWeight.w700,
@@ -8039,42 +8302,40 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                 ),
               ),
               const Spacer(),
-              TextButton.icon(
-                onPressed: () async {
-                  final resp = await _sendIpc({'action': 'rescan_adaptive_profile'});
-                  if (mounted && resp is Map && resp['profile'] is Map) {
-                    setState(() {
-                      _adaptiveProfile =
-                          Map<String, dynamic>.from(resp['profile'] as Map);
-                    });
-                    _showBanner('Adaptive AI device scan updated');
-                  }
-                },
-                icon: const Icon(Icons.refresh_rounded, size: 15),
-                label: const Text('Re-Scan Device'),
+              Text('AI Auto', style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+              const SizedBox(width: 6),
+              Switch.adaptive(
+                value: _perfAuto,
+                onChanged: (val) => unawaited(_setPerformanceMode(auto: val)),
               ),
             ],
           ),
-          const SizedBox(height: 6),
-          Text(
-            'PC: $pcLabel${osLabel.isNotEmpty ? " • $osLabel" : ""}'
-            '${oemAudio.isNotEmpty ? " • Audio: $oemAudio" : ""}',
-            style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+          const SizedBox(height: 10),
+          SegmentedButton<String>(
+            segments: const [
+              ButtonSegment(
+                value: 'quiet',
+                label: Text('Quiet'),
+                icon: Icon(Icons.eco_rounded, size: 16),
+              ),
+              ButtonSegment(
+                value: 'balanced',
+                label: Text('Balanced'),
+                icon: Icon(Icons.balance_rounded, size: 16),
+              ),
+              ButtonSegment(
+                value: 'performance',
+                label: Text('Performance'),
+                icon: Icon(Icons.bolt_rounded, size: 16),
+              ),
+            ],
+            selected: {activeSelection},
+            onSelectionChanged: (sel) {
+              if (sel.isNotEmpty) {
+                unawaited(_setPerformanceMode(auto: false, mode: sel.first));
+              }
+            },
           ),
-          if (phoneLabel.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            Text(
-              'Phone: $phoneLabel${rom.isNotEmpty ? " ($rom)" : ""}',
-              style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
-            ),
-          ],
-          if (fallbacks.isNotEmpty) ...[
-            const SizedBox(height: 4),
-            Text(
-              'Smart Fallbacks: ${fallbacks.join(" • ")}',
-              style: TextStyle(fontSize: 11, color: cs.primary),
-            ),
-          ],
         ],
       ),
     );
@@ -8098,102 +8359,66 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
           style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
         ),
         const SizedBox(height: 16),
-        _buildAdaptiveAiCard(cs),
+        _buildPerformanceCard(cs),
         const SizedBox(height: 12),
+        DynamicSlotHost(
+          slot: WindowsMountSlots.settingsSection,
+          sendIpc: _sendIpc,
+          onBanner: _showBanner,
+          axis: Axis.vertical,
+        ),
+        const SizedBox(height: 16),
+        // Clean Themes Button -> Opens Theme Picker Dialog
         Container(
           decoration: BoxDecoration(
             color: cs.surfaceContainerLow,
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: cs.outlineVariant.withValues(alpha: 0.45),
-            ),
+            border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
           ),
-          child: SwitchListTile(
-            secondary: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+          child: ListTile(
+            leading: Container(
+              width: 38,
+              height: 38,
               decoration: BoxDecoration(
-                color: (_companionPanelEnabled
-                        ? const Color(0xFF10B981)
-                        : cs.onSurfaceVariant)
-                    .withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(8),
+                color: widget.themeController.theme.primary.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(11),
               ),
-              child: Text(
-                _companionPanelEnabled ? 'ON' : 'OFF',
-                style: TextStyle(
-                  fontSize: 10,
-                  fontWeight: FontWeight.w800,
-                  color: _companionPanelEnabled
-                      ? const Color(0xFF10B981)
-                      : cs.onSurfaceVariant,
-                ),
-              ),
+              child: Icon(Icons.palette_rounded, color: widget.themeController.theme.primary, size: 20),
             ),
             title: const Text(
-              'Desktop Companion Mini Side Panel (Ctrl + Alt + A)',
-              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+              'Themes',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
             ),
-            subtitle: const Text(
-              'Quick right-edge glass drawer for toggles, notifications, reply & drag-drop file send',
-              style: TextStyle(fontSize: 11.5),
+            subtitle: Text(
+              'Active: ${widget.themeController.theme.name}',
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
             ),
-            value: _companionPanelEnabled,
-            onChanged: (v) async {
-              setState(() => _companionPanelEnabled = v);
-              await _sendIpc({
-                'action': 'set_feature',
-                'feature': 'companion_side_panel',
-                'enabled': v,
-              });
-            },
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 14,
+                  height: 14,
+                  decoration: BoxDecoration(
+                    color: widget.themeController.theme.primary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+              ],
+            ),
+            onTap: () => unawaited(
+              showThemesPickerDialog(
+                context: context,
+                themeController: widget.themeController,
+              ),
+            ),
           ),
         ),
         const SizedBox(height: 20),
         Text(
-          'APPEARANCE & LAYOUT THEMES',
-          style: TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 1.1,
-            color: cs.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          'Each theme switches both glassmorphism palette and workspace layout structure.',
-          style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
-        ),
-        const SizedBox(height: 12),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final currentTheme = widget.themeController.theme;
-            final cols = constraints.maxWidth >= 760
-                ? 3
-                : (constraints.maxWidth >= 460 ? 2 : 1);
-            final spacing = 12.0;
-            final cardW =
-                (constraints.maxWidth - spacing * (cols - 1)) / cols;
-            return Wrap(
-              spacing: spacing,
-              runSpacing: spacing,
-              children: AppThemePreset.values.map((preset) {
-                final presetTheme = WindowsGlassThemeData.forPreset(preset);
-                return SizedBox(
-                  width: cardW,
-                  child: ThemeMiniPreviewCard(
-                    presetTheme: presetTheme,
-                    currentTheme: currentTheme,
-                    selected: currentTheme.preset == preset,
-                    onSelect: () => widget.themeController.setPreset(preset),
-                  ),
-                );
-              }).toList(),
-            );
-          },
-        ),
-        const SizedBox(height: 24),
-        Text(
-          'LINKED DEVICE',
+          'LINKED DEVICE & ADAPTIVE AI',
           style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w800,
@@ -8202,109 +8427,121 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
           ),
         ),
         const SizedBox(height: 10),
-        Container(
-          padding: const EdgeInsets.all(18),
-          decoration: BoxDecoration(
-            color: cs.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: cs.outlineVariant.withValues(alpha: 0.45),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Container(
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+                ),
+                child: ListTile(
+                  leading: Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: cs.primary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(Icons.devices_rounded, color: cs.primary, size: 20),
+                  ),
+                  title: const Text(
+                    'Linked Device',
+                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                  ),
+                  subtitle: Text(
+                    '$_phoneName • ${_phoneConnected ? "Connected" : "Offline"}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                  ),
+                  trailing: FilledButton.tonal(
+                    onPressed: () {
+                      final rows = <(String, String)>[
+                        ('Paired Phone', _phoneName),
+                        ('OS / Model', '${_phoneCapabilities['manufacturer'] ?? ''} ${_phoneCapabilities['model'] ?? ''} (${_phoneCapabilities['rom_family'] ?? 'Android'})'.trim()),
+                        ('Battery / Temp', '${_phoneStateMap['battery_percent'] ?? '--'}%${_phoneStateMap['is_charging'] == true ? ' (Charging)' : ''} • ${(_phoneStateMap['battery_temp_c'] is num && (_phoneStateMap['battery_temp_c'] as num) > 0) ? '${(_phoneStateMap['battery_temp_c'] as num).toStringAsFixed(1)}°C' : '--°C'}'),
+                        ('Signal / Network', '${_phoneStateMap['network_type'] ?? '--'} (${_phoneStateMap['network_bars'] ?? '--'} bars)'),
+                        ('Unified Gateway & Security', 'v${_gatewayVersion >= 2 ? _gatewayVersion : 1} • $_securityMode${_pcId.isNotEmpty ? " (${_pcId.length > 12 ? _pcId.substring(0, 12) : _pcId})" : ""}'),
+                        ('Global Cloud Tunnel', _globalReady ? 'Connected (Self-Healing Watchdog)' : (_globalTunnelHealth == 'reconnecting' ? 'Connecting...' : 'Unavailable')),
+                        ('PC Host', '$_pcName ($_localIp)'),
+                        ('Bluetooth Call Audio (HFP)', _btCallAudioReady ? 'Connected (Laptop Mic Active)' : 'Not linked'),
+                        ('Universal Input', _universalInputToggleEnabled ? (_universalInputActive ? 'Active' : 'Ready (Ctrl+Alt+P)') : 'Disabled'),
+                        ('Proximity Auto-Lock', _proximityAutoLockEnabled ? 'Enabled (12s grace)' : 'Off'),
+                        ('SMS Inbox Sync', _smsSyncToggleEnabled ? 'Enabled' : 'Disabled'),
+                        ('Phone Webcam (VCam)', !_phoneCameraToggleEnabled ? 'Disabled' : (!_vcamDllRegistered ? 'DLL Not Registered' : (_vcamStreamActive ? 'Live ($_vcamLens)' : (_vcamReady ? 'Ready' : 'Standby')))),
+                        ('VLC 4K Cinema Stream', !_vlcCinemaToggleEnabled ? 'Disabled' : (_vlcNeedsRestart ? 'Restart VLC once' : (_vlcCinemaActive ? (_vlcCinemaTitle.isNotEmpty ? 'Streaming: $_vlcCinemaTitle' : 'Streaming') : 'Ready'))),
+                        ('Biometric Boot/Lock Unlock', !_remoteUnlockToggleEnabled ? 'Disabled' : ((_bootUnlockReady || _remoteUnlockVaultReady) ? 'Boot Unlock Ready' : 'Setup required below')),
+                        ('App Version', 'v${WindowsUpdateService.currentVersion}'),
+                      ];
+                      unawaited(
+                        showDeviceDetailsDialog(
+                          context: context,
+                          theme: widget.themeController.theme,
+                          deviceRows: rows,
+                          phonePermissions: _phonePermissionsMap,
+                        ),
+                      );
+                    },
+                    child: const Text('Device Details'),
+                  ),
+                ),
+              ),
             ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildInfoRow(cs, 'Paired Phone', _phoneName),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'Unified Gateway & Security',
-                'v${_gatewayVersion >= 2 ? _gatewayVersion : 1} • $_securityMode'
-                    '${_pcId.isNotEmpty ? " (${_pcId.length > 12 ? _pcId.substring(0, 12) : _pcId})" : ""}',
+            const SizedBox(width: 12),
+            Expanded(
+              child: Container(
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+                ),
+                child: ListTile(
+                  leading: Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: cs.primary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(Icons.auto_awesome_rounded, color: cs.primary, size: 20),
+                  ),
+                  title: const Text(
+                    'Adaptive AI Auto-Configure',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                  ),
+                  subtitle: Text(
+                    _perfAuto
+                        ? 'AI Auto • ${_perfEffectiveMode.toUpperCase()} • 10 ML Modules'
+                        : 'Manual • ${_perfManualMode.toUpperCase()} • 10 ML Modules',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                  ),
+                  trailing: Icon(Icons.open_in_new_rounded, size: 18, color: cs.primary),
+                  onTap: () => unawaited(
+                    showAdaptiveAiDetailsDialog(
+                      context: context,
+                      theme: widget.themeController.theme,
+                      sendIpc: _sendIpc,
+                      initialProfile: _adaptiveProfile,
+                      connectionMode: _connectionMode,
+                      securityMode: _securityMode,
+                      phoneState: _phoneStateMap,
+                      onProfileUpdated: (p) {
+                        if (mounted) setState(() => _adaptiveProfile = p);
+                      },
+                      onBanner: _showBanner,
+                    ),
+                  ),
+                ),
               ),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'Global Cloud Tunnel',
-                _globalReady
-                    ? 'Connected (Self-Healing Watchdog Active)'
-                    : (_globalTunnelHealth == 'reconnecting'
-                        ? 'Auto-Healing / Connecting...'
-                        : 'Unavailable (cloudflared.exe missing)'),
-              ),
-              const Divider(height: 20),
-              _buildInfoRow(cs, 'PC Host', '$_pcName ($_localIp)'),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'Bluetooth Call Audio (HFP)',
-                _btCallAudioReady ? 'Connected (Laptop Mic Active)' : 'Not linked',
-              ),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'Universal Keyboard & Mouse',
-                _universalInputToggleEnabled
-                    ? (_universalInputActive
-                        ? 'Active (Controlling Phone)'
-                        : 'Ready — Press Ctrl+Alt+P (Exit: Ctrl+Alt+Esc)')
-                    : 'Disabled on Mobile App',
-              ),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'Proximity Auto-Lock (Phone-as-Key)',
-                _proximityAutoLockEnabled ? 'Enabled (6s grace)' : 'Off',
-              ),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'SMS Inbox Sync',
-                _smsSyncToggleEnabled ? 'Enabled' : 'Disabled on Mobile App',
-              ),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'Phone Webcam (Virtual Camera)',
-                !_phoneCameraToggleEnabled
-                    ? 'Disabled on Mobile App'
-                    : (!_vcamDllRegistered
-                        ? 'DLL Not Registered (run install_vcam_admin.bat as Admin)'
-                        : (_vcamStreamActive
-                            ? 'Live Streaming ($_vcamLens)'
-                            : (_vcamReady
-                                ? 'Active as "All Connect Phone Camera"'
-                                : 'Standby'))),
-              ),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'VLC 4K Cinema Stream',
-                !_vlcCinemaToggleEnabled
-                    ? 'Disabled on Mobile App'
-                    : (_vlcNeedsRestart
-                        ? 'Restart VLC once to enable HTTP bridge'
-                        : (_vlcCinemaActive
-                            ? 'Streaming: ${_vlcCinemaTitle.isNotEmpty ? _vlcCinemaTitle : "VLC Media"}'
-                            : 'Ready (LAN + Global Cloud HTTP 206)')),
-              ),
-              const Divider(height: 20),
-              _buildInfoRow(
-                cs,
-                'Biometric Boot/Lock Unlock',
-                !_remoteUnlockToggleEnabled
-                    ? 'Disabled on Mobile App'
-                    : (_bootUnlockReady || _remoteUnlockVaultReady
-                        ? 'Boot Unlock Ready (LAN :8769 + Global Cloud)'
-                        : 'Configure Windows Password & Admin Setup below'),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                'Feature permissions are managed solely from your All Connect Android app. For laptop microphone & speaker during cellular calls, ensure "Phone calls" is enabled for this PC in your phone Bluetooth settings.',
-                style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
         const SizedBox(height: 24),
         WindowsSetupAndUnlockCards(
@@ -8650,25 +8887,5 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     } catch (_) {}
     await Future<void>.delayed(const Duration(milliseconds: 200));
     exit(0);
-  }
-
-  Widget _buildInfoRow(ColorScheme cs, String label, String value) {
-    return Row(
-      children: [
-        Text(
-          label,
-          style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
-        ),
-        const Spacer(),
-        Text(
-          value,
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: FontWeight.w700,
-            color: cs.onSurface,
-          ),
-        ),
-      ],
-    );
   }
 }

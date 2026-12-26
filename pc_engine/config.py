@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
@@ -41,18 +42,28 @@ class SettingsManager:
             default_toggles = FeatureToggles()
             self.save(default_toggles)
             return default_toggles
-        with open(self.config_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        valid_fields = {
-            k: v for k, v in data.items()
-            if k in FeatureToggles.__dataclass_fields__
-        }
-        return FeatureToggles(**valid_fields)
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("Invalid settings JSON")
+            valid_fields = {
+                k: v for k, v in data.items()
+                if k in FeatureToggles.__dataclass_fields__
+            }
+            return FeatureToggles(**valid_fields)
+        except Exception:
+            default_toggles = FeatureToggles()
+            self.save(default_toggles)
+            return default_toggles
 
     def save(self, toggles: FeatureToggles | None = None) -> None:
         target = toggles if toggles is not None else self.toggles
-        with open(self.config_path, "w", encoding="utf-8") as f:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.config_path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(asdict(target), f, indent=4)
+        os.replace(tmp, self.config_path)
 
     def set_feature(self, feature_name: str, enabled: bool) -> bool:
         if not hasattr(self.toggles, feature_name):
