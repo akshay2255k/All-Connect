@@ -602,7 +602,7 @@ object PhoneCompanionController {
         }
     }
 
-    private fun isCallAudioOnBluetooth(context: Context): Boolean {
+    fun isCallAudioOnBluetooth(context: Context): Boolean {
         return try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -863,8 +863,9 @@ object PhoneCompanionController {
             "set_mute" -> setMute(context, args["muted"] == true)
             "ring_phone" -> ringPhone(context, args["ring"] == true)
             "place_call" -> {
-                PhoneCallMonitor.markLaptopDialRequested()
-                placeCall(context, (args["number"] as? String) ?: "")
+                val dialNum = (args["number"] as? String) ?: ""
+                PhoneCallMonitor.markLaptopDialRequested(dialNum)
+                placeCall(context, dialNum)
             }
             "end_call" -> endCall(context)
             "answer_on_pc" -> PhoneCallMonitor.onAnswerOnPcTriggered(context)

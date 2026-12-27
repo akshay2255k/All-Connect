@@ -188,6 +188,8 @@ class MainActivity : FlutterFragmentActivity() {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
+    override fun getCachedEngineId(): String = NativeBridge.ENGINE_ID
+
     override fun provideFlutterEngine(context: Context): FlutterEngine {
         return NativeBridge.getOrCreateEngine(context)
     }
@@ -195,6 +197,8 @@ class MainActivity : FlutterFragmentActivity() {
     override fun shouldDestroyEngineWithHost(): Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Ensure the live cached engine exists BEFORE FlutterFragmentActivity creates its fragment.
+        NativeBridge.getOrCreateEngine(applicationContext)
         super.onCreate(savedInstanceState)
         NativeBridge.attachActivity(this)
         if (intent?.getBooleanExtra("request_screen_cast", false) == true) {

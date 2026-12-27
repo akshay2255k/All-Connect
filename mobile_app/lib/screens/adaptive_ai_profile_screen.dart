@@ -79,6 +79,30 @@ class _AdaptiveAiProfileScreenState extends State<AdaptiveAiProfileScreen> {
                     ? 'Cinema Focus'
                     : (meetingActive ? 'Meeting Focus' : 'Balanced')));
         final dropRiskPct = (((ai['drop_risk_score'] as num?) ?? 0) * 100).round();
+        final vis = widget.connection.phoneFeatureVisibility;
+        final has5gLabel = vis['five_g_unrestricted_label'] != false;
+        final showPocketSaver = vis['pocket_power_saver'] != false;
+        final isTablet = caps['is_tablet'] == true;
+        final oemAggr = (caps['oem_killer_aggressiveness'] ?? 'normal').toString();
+        final hiddenPhoneFeatures = <String>[
+          if (vis['calls_and_sms'] == false) 'Calls & SMS (Wi-Fi tablet / no telephony)',
+          if (vis['five_g_unrestricted_label'] == false) '5G Unrestricted badge (4G-only radio detected)',
+          if (vis['gyro_air_pointer'] == false) 'Gyro Air-Pointer (no gyroscope/rotation sensor)',
+          if (vis['biometric_unlock_prompt'] == false) 'Biometric Unlock prompt (no biometric hardware)',
+          if (vis['pocket_power_saver'] == false) 'Pocket/Face-Down Saver (no proximity/accel sensor)',
+          if (vis['bluetooth_pairing_ui'] == false) 'Bluetooth pairing UI (no Bluetooth hardware)',
+          if (vis['camera_tools'] == false) 'Camera / OCR / Webcam tools (no camera hardware)',
+          if (vis['heavy_glass_blur'] == false) 'Heavy Glass Blur (disabled on <=4 GB RAM / eco tier)',
+          if (vis['mirror_4k_allowed'] == false) '4K Mirroring tier (auto-capped to smooth 720p/1080p)',
+        ];
+        final phoneAutoApplied = <String>[
+          if (vis['heavy_glass_blur'] == false) 'Low-RAM Eco UI: expensive BackdropFilter blur disabled',
+          if (vis['mirror_4k_allowed'] == false) 'Low-RAM Stream Guard: capped below 4K to stay lag-free',
+          if (oemAggr == 'high') '${mfg.isNotEmpty ? mfg : 'OEM'} high-aggressiveness ROM: tuned KeepAlive guard active',
+          if (!has5gLabel) '4G Data Saver label tailored for non-5G radio',
+          if (vis['gyro_air_pointer'] == false) 'Presentation Remote defaulted to Touch Aim mode',
+          'Zero-Lag BG Executors + onTrimMemory Active',
+        ];
 
         return LiquidGlassScaffold(
           appBar: LiquidGlassAppBar(
@@ -162,11 +186,27 @@ class _AdaptiveAiProfileScreenState extends State<AdaptiveAiProfileScreen> {
                 title: 'Hardware Tier & Device Specs',
                 rows: [
                   ('Device', [mfg, model].where((s) => s.isNotEmpty).join(' ').ifEmpty('Android Device')),
+                  ('Form Factor', isTablet ? 'Android Tablet' : 'Smartphone'),
                   ('OS / ROM', 'Android SDK $sdk${rom.isNotEmpty ? ' ($rom)' : ''}'),
                   ('RAM', ramMb > 0 ? '${(ramMb / 1024).toStringAsFixed(1)} GB' : 'Detecting...'),
+                  ('Radio / OEM Guard', '${has5gLabel ? '5G NR Ready' : '4G / Wi-Fi'} • Killer Guard: ${oemAggr.toUpperCase()}'),
                   ('Hardware Tier', hwTier),
                   ('Thermal Status', thermal),
                   if (guidance.isNotEmpty) ('OEM Guidance', guidance),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _card(
+                p,
+                title: 'Universal Compatibility & Auto-Adaptation',
+                rows: [
+                  ('Auto-Applied Optimizations', '• ${phoneAutoApplied.join('\n• ')}'),
+                  (
+                    'Auto-Hidden Features',
+                    hiddenPhoneFeatures.isEmpty
+                        ? 'None — all supported hardware features unlocked'
+                        : '• ${hiddenPhoneFeatures.join('\n• ')}',
+                  ),
                 ],
               ),
               const SizedBox(height: 12),
@@ -210,13 +250,20 @@ class _AdaptiveAiProfileScreenState extends State<AdaptiveAiProfileScreen> {
                       style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: p.textPrimary),
                     ),
                     const SizedBox(height: 6),
-                    for (final item in const [
+                    for (final item in [
                       ('ai_phone_game_mode', 'Auto Game Mode (Suspend & Auto-Resume)', 'Pauses heavy sync & mirroring while gaming; resumes 3s after exit'),
                       ('ai_battery_auto_off_15', '15% Battery Auto Master-OFF', 'Notifies laptop & shuts down All Connect at ≤15% discharging'),
                       ('ai_thermal_guard', 'Thermal Control (40°C / 43°C)', 'Scales down FPS/bitrate at 40°C and pauses mirror at 43°C'),
                       ('ai_heavy_task_guard', 'Heavy Task & Low-RAM Guard', 'Drops to ultra-light mode during 4K camera / video editors'),
-                      ('ai_pocket_saver', 'Pocket & Face-Down Power Saver', 'Reduces polling when phone is in pocket or face-down'),
-                      ('ai_data_saver_4g', '4G-Only Data Saver (5G Unrestricted)', 'Protects mobile data on 4G/3G/2G only; 5G NR & Wi-Fi stay 4K unrestricted'),
+                      if (showPocketSaver)
+                        ('ai_pocket_saver', 'Pocket & Face-Down Power Saver', 'Reduces polling when phone is in pocket or face-down'),
+                      (
+                        'ai_data_saver_4g',
+                        has5gLabel ? '4G-Only Data Saver (5G Unrestricted)' : '4G Data Saver',
+                        has5gLabel
+                            ? 'Protects mobile data on 4G/3G/2G only; 5G NR & Wi-Fi stay 4K unrestricted'
+                            : 'Protects cellular data on 4G/3G/2G; Wi-Fi stays unrestricted',
+                      ),
                       ('ai_smart_charging_sync', 'Smart Charging Fast-Connect', 'Flushes queued syncs when charging below 38°C'),
                       ('ai_call_camera_shield', 'Call & Camera Priority Shield', 'Yields mirror/mic during active calls or phone camera use'),
                       ('ai_overnight_sleep', 'Overnight Deep-Sleep (23:30–06:30)', 'Stops retry loops at night; wakes in <2s on unlock'),

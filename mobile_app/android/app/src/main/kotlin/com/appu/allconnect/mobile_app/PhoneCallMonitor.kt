@@ -37,10 +37,21 @@ object PhoneCallMonitor {
     private var currentState: String = "idle" // idle, ringing, active
 
     @Volatile
+    private var currentDirection: String = "incoming" // incoming | outgoing
+
+    @Volatile
+    private var currentPhase: String = "idle" // idle | ringing | dialing | active
+
+    @Volatile
+    private var lastDialedNumber: String = ""
+
+    @Volatile
     private var currentNumber: String = ""
 
     @Volatile
     private var currentName: String = ""
+
+    fun isInCall(): Boolean = currentState != "idle"
 
     @Volatile
     private var audioOnPc: Boolean = false
@@ -191,10 +202,68 @@ object PhoneCallMonitor {
 
     private var laptopDialRequestedAtMs = 0L
 
-    fun markLaptopDialRequested() {
+    fun markLaptopDialRequested(number: String = "") {
         synchronized(lock) {
             laptopAnswerRequested = true
             laptopDialRequestedAtMs = System.currentTimeMillis()
+            if (number.isNotBlank()) {
+                lastDialedNumber = number.trim()
+                currentDirection = "outgoing"
+                currentPhase = "dialing"
+                currentNumber = number.trim()
+            }
+        }
+        val ctx = appContext
+        if (ctx != null && number.isNotBlank()) {
+            val resolved = resolveContactName(ctx, number.trim())
+            synchronized(lock) {
+                currentName = resolved.ifEmpty { number.trim() }
+            }
+        }
+    }
+
+    fun updateCallerIdentityFromNotification(
+        context: Context,
+        name: String,
+        number: String,
+        directionHint: String
+    ) {
+        val cleanName = name.trim()
+        val cleanNum = number.trim()
+        val cleanDir = directionHint.trim().lowercase()
+        val resolvedFromContact = if (cleanName.isEmpty() && cleanNum.isNotEmpty()) {
+            resolveContactName(context.applicationContext, cleanNum)
+        } else {
+            ""
+        }
+        var shouldEmit = false
+        synchronized(lock) {
+            if (cleanDir == "outgoing" || cleanDir == "incoming") {
+                if (currentDirection != cleanDir) {
+                    currentDirection = cleanDir
+                    shouldEmit = currentState != "idle"
+                }
+                if (cleanDir == "outgoing" && currentState == "active" && currentPhase == "idle") {
+                    currentPhase = "dialing"
+                    shouldEmit = true
+                }
+            }
+            if (cleanNum.isNotEmpty() && (currentNumber.isEmpty() || currentNumber != cleanNum)) {
+                currentNumber = cleanNum
+                shouldEmit = currentState != "idle"
+            }
+            val bestName = cleanName.ifEmpty { resolvedFromContact }
+            if (bestName.isNotEmpty() &&
+                bestName != currentName &&
+                !bestName.equals("Incoming Call", true) &&
+                !bestName.equals("Active Call", true)
+            ) {
+                currentName = bestName
+                shouldEmit = currentState != "idle"
+            }
+        }
+        if (shouldEmit) {
+            emitState()
         }
     }
 
@@ -233,18 +302,11 @@ object PhoneCallMonitor {
             PhoneCompanionController.setCallAudioRoute(appCtx, true)
             mainHandler.postDelayed({
                 val shouldRoute = synchronized(lock) { audioOnPc && currentState == "active" }
-                if (shouldRoute) {
+                if (shouldRoute && !PhoneCompanionController.isCallAudioOnBluetooth(appCtx)) {
                     PhoneCompanionController.setCallAudioRoute(appCtx, true)
                     emitState()
                 }
-            }, 350L)
-            mainHandler.postDelayed({
-                val shouldRoute = synchronized(lock) { audioOnPc && currentState == "active" }
-                if (shouldRoute) {
-                    PhoneCompanionController.setCallAudioRoute(appCtx, true)
-                    emitState()
-                }
-            }, 900L)
+            }, 450L)
         }
         emitState()
         return mapOf("ok" to true, "message" to "Answered call & routing audio to laptop")
@@ -313,6 +375,8 @@ object PhoneCallMonitor {
                 TelephonyManager.CALL_STATE_RINGING -> {
                     val prev = currentState
                     currentState = "ringing"
+                    currentDirection = "incoming"
+                    currentPhase = "ringing"
                     if (prev != "ringing") {
                         stateTs = System.currentTimeMillis() / 1000L
                         audioOnPc = false
@@ -323,7 +387,10 @@ object PhoneCallMonitor {
                         currentNumber = cleanNum
                         changed = true
                     }
-                    val nextName = resolvedName.ifEmpty { currentNumber.ifEmpty { "Incoming Call" } }
+                    val nextName = resolvedName.ifEmpty {
+                        if (currentName.isNotBlank() && !currentName.equals("Active Call", true)) currentName
+                        else currentNumber.ifEmpty { "Incoming Call" }
+                    }
                     if (nextName != currentName) {
                         currentName = nextName
                         changed = true
@@ -333,6 +400,17 @@ object PhoneCallMonitor {
                 TelephonyManager.CALL_STATE_OFFHOOK -> {
                     val prev = currentState
                     if (prev != "active") {
+                        if (prev == "idle") {
+                            // OFFHOOK with no preceding RINGING => Outgoing call!
+                            currentDirection = "outgoing"
+                            currentPhase = "dialing"
+                            if (cleanNum.isEmpty() && lastDialedNumber.isNotEmpty()) {
+                                currentNumber = lastDialedNumber
+                            }
+                        } else {
+                            currentDirection = "incoming"
+                            currentPhase = "active"
+                        }
                         currentState = "active"
                         stateTs = System.currentTimeMillis() / 1000L
                         changed = true
@@ -355,7 +433,9 @@ object PhoneCallMonitor {
                         currentName = resolvedName.ifEmpty { cleanNum }
                         changed = true
                     } else if (currentName.isEmpty()) {
-                        currentName = currentNumber.ifEmpty { "Active Call" }
+                        currentName = currentNumber.ifEmpty {
+                            if (currentDirection == "outgoing") "Outgoing Call" else "Active Call"
+                        }
                     }
                 }
 
@@ -363,6 +443,9 @@ object PhoneCallMonitor {
                     if (currentState != "idle") {
                         clearRouteNow = audioOnPc || muted
                         currentState = "idle"
+                        currentDirection = "incoming"
+                        currentPhase = "idle"
+                        lastDialedNumber = ""
                         currentNumber = ""
                         currentName = ""
                         audioOnPc = false
@@ -379,18 +462,11 @@ object PhoneCallMonitor {
             PhoneCompanionController.setCallAudioRoute(appCtx, true)
             mainHandler.postDelayed({
                 val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
-                if (stillPc) {
+                if (stillPc && !PhoneCompanionController.isCallAudioOnBluetooth(appCtx)) {
                     PhoneCompanionController.setCallAudioRoute(appCtx, true)
                     emitState()
                 }
-            }, 350L)
-            mainHandler.postDelayed({
-                val stillPc = synchronized(lock) { audioOnPc && currentState == "active" }
-                if (stillPc) {
-                    PhoneCompanionController.setCallAudioRoute(appCtx, true)
-                    emitState()
-                }
-            }, 900L)
+            }, 450L)
         } else if (clearRouteNow) {
             PhoneCompanionController.setCallAudioRoute(appCtx, false)
             PhoneCompanionController.setCallMute(appCtx, false)
@@ -438,6 +514,8 @@ object PhoneCallMonitor {
     private fun buildStateMapLocked(): Map<String, Any> {
         return mapOf(
             "state" to currentState,
+            "direction" to currentDirection,
+            "phase" to currentPhase,
             "number" to currentNumber,
             "name" to currentName,
             "audio_on_pc" to audioOnPc,

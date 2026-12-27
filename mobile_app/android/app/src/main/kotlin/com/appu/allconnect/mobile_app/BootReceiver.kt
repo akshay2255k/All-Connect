@@ -29,7 +29,9 @@ class BootReceiver : BroadcastReceiver() {
             NativeBridge.getOrCreateEngine(appCtx)
             val svcIntent = Intent(appCtx, KeepAliveService::class.java).apply {
                 this.action = KeepAliveService.ACTION_START
-                putExtra(KeepAliveService.EXTRA_STATUS, "Background sync active")
+                if (KeepAliveService.currentInstance() == null) {
+                    putExtra(KeepAliveService.EXTRA_STATUS, "Background sync active")
+                }
             }
             try {
                 ContextCompat.startForegroundService(appCtx, svcIntent)

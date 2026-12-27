@@ -449,7 +449,18 @@ class NotificationPopupManager:
                     self._proc = None
 
     def show_incoming_call(
-        self, name: str, number: str, ts: int | None = None
+        self,
+        name: str,
+        number: str,
+        ts: int | None = None,
+        *,
+        direction: str = "incoming",
+        phase: str = "ringing",
+        audio_on_pc: bool = False,
+        muted: bool = False,
+        ai_tag: str = "",
+        quick_reply: str = "",
+        privacy_masked: bool = False,
     ) -> None:
         self._send_worker_cmd(
             {
@@ -457,6 +468,13 @@ class NotificationPopupManager:
                 "name": (name or "").strip(),
                 "number": (number or "").strip(),
                 "ts": int(ts or time.time()),
+                "direction": str(direction or "incoming"),
+                "phase": str(phase or "ringing"),
+                "audio_on_pc": bool(audio_on_pc),
+                "muted": bool(muted),
+                "ai_tag": str(ai_tag or "").strip(),
+                "quick_reply": str(quick_reply or "").strip(),
+                "privacy_masked": bool(privacy_masked),
             }
         )
 
@@ -1125,6 +1143,19 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.setFixedWidth(self._card_width + self._margin * 2)
             self._slide_anim: QPropertyAnimation | None = None
             self._fade_anim: QPropertyAnimation | None = None
+            self._phase = "ringing"
+            self._direction = "incoming"
+            self._audio_on_pc = False
+            self._muted = False
+            self._started_ts = 0
+            self._raw_name = ""
+            self._raw_number = ""
+            self._privacy_masked = False
+            self._privacy_revealed = False
+            self._quick_reply_text = ""
+            self._call_timer = QTimer(self)
+            self._call_timer.setInterval(1000)
+            self._call_timer.timeout.connect(self._tick_timer)
             self._build_ui()
 
         def _build_ui(self) -> None:
@@ -1183,11 +1214,11 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             col.setSpacing(1)
             col.setContentsMargins(0, 0, 0, 0)
 
-            badge_lbl = QLabel("INCOMING CALL  •  ALL CONNECT", self.card)
-            badge_lbl.setStyleSheet(
+            self.badge_lbl = QLabel("INCOMING CALL  •  ALL CONNECT", self.card)
+            self.badge_lbl.setStyleSheet(
                 "color: #00D2B8; font-size: 10.5px; font-weight: 800; letter-spacing: 0.6px;"
             )
-            col.addWidget(badge_lbl)
+            col.addWidget(self.badge_lbl)
 
             self.caller_lbl = QLabel("Incoming Call", self.card)
             self.caller_lbl.setWordWrap(True)
@@ -1204,8 +1235,27 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             )
             col.addWidget(self.number_lbl)
 
+            self.tag_lbl = QLabel("", self.card)
+            self.tag_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            self.tag_lbl.setStyleSheet(
+                "color: #F59E0B; font-size: 11px; font-weight: 700;"
+            )
+            self.tag_lbl.hide()
+            col.addWidget(self.tag_lbl)
+
             header.addLayout(col, 1)
             layout.addLayout(header)
+
+            self.privacy_btn = QPushButton("Private Call — Click to reveal", self.card)
+            self.privacy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.privacy_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(245, 158, 11, 0.14); color: #FBBF24; "
+                "border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 9px; "
+                "padding: 5px 10px; font-size: 11.5px; font-weight: 700; }"
+            )
+            self.privacy_btn.clicked.connect(self._reveal_privacy)
+            self.privacy_btn.hide()
+            layout.addWidget(self.privacy_btn)
 
             btn_row = QHBoxLayout()
             btn_row.setSpacing(8)
@@ -1217,7 +1267,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 "border-radius: 10px; padding: 9px 14px; font-size: 12.5px; font-weight: 700; }"
                 "QPushButton:hover { background-color: #22C55E; }"
             )
-            self.answer_btn.clicked.connect(lambda: self._trigger("answer_on_pc"))
+            self.answer_btn.clicked.connect(self._on_primary_clicked)
             btn_row.addWidget(self.answer_btn, 1)
 
             self.decline_btn = QPushButton("Decline", self.card)
@@ -1227,7 +1277,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 "border-radius: 10px; padding: 9px 14px; font-size: 12.5px; font-weight: 700; }"
                 "QPushButton:hover { background-color: #EF4444; }"
             )
-            self.decline_btn.clicked.connect(lambda: self._trigger("decline"))
+            self.decline_btn.clicked.connect(self._on_secondary_clicked)
             btn_row.addWidget(self.decline_btn, 1)
 
             self.ignore_btn = QPushButton("Ignore", self.card)
@@ -1238,10 +1288,22 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 "border-radius: 10px; padding: 9px 12px; font-size: 12px; font-weight: 600; }"
                 "QPushButton:hover { background-color: #334155; color: #FFFFFF; }"
             )
-            self.ignore_btn.clicked.connect(lambda: self._trigger("ignore"))
+            self.ignore_btn.clicked.connect(self._on_tertiary_clicked)
             btn_row.addWidget(self.ignore_btn)
 
             layout.addLayout(btn_row)
+
+            self.reply_btn = QPushButton("", self.card)
+            self.reply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.reply_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(0, 210, 184, 0.14); color: #5EEAD4; "
+                "border: 1px solid rgba(0, 210, 184, 0.35); border-radius: 9px; "
+                "padding: 6px 10px; font-size: 11px; font-weight: 600; text-align: left; }"
+                "QPushButton:hover { background-color: rgba(0, 210, 184, 0.25); color: #FFFFFF; }"
+            )
+            self.reply_btn.clicked.connect(self._on_quick_reply)
+            self.reply_btn.hide()
+            layout.addWidget(self.reply_btn)
 
             self.setStyleSheet(
                 "QFrame#CallCard {"
@@ -1251,29 +1313,163 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 "}"
             )
 
-        def _trigger(self, cmd: str) -> None:
+        def _reveal_privacy(self) -> None:
+            self._privacy_revealed = True
+            self.privacy_btn.hide()
+            self._refresh_labels()
+
+        def _on_primary_clicked(self) -> None:
+            if self._phase == "ringing":
+                self._trigger("answer_on_pc", dismiss_now=False)
+            else:
+                self._trigger(
+                    "transfer_to_phone" if self._audio_on_pc else "switch_to_pc",
+                    dismiss_now=False,
+                )
+
+        def _on_secondary_clicked(self) -> None:
+            if self._phase == "ringing":
+                self._trigger("decline", dismiss_now=True)
+            else:
+                self._trigger("end_call", dismiss_now=True)
+
+        def _on_tertiary_clicked(self) -> None:
+            if self._phase == "ringing":
+                self._trigger("ignore", dismiss_now=True)
+            else:
+                self._trigger("toggle_mute", dismiss_now=False)
+
+        def _on_quick_reply(self) -> None:
+            if not self._quick_reply_text:
+                return
             self.dismiss()
+            threading.Thread(
+                target=_send_simple_ipc,
+                args=(
+                    "call_action",
+                    ipc_port,
+                    {
+                        "command": "decline_with_sms",
+                        "number": self._raw_number,
+                        "message": self._quick_reply_text,
+                    },
+                ),
+                daemon=True,
+            ).start()
+
+        def _tick_timer(self) -> None:
+            if self._phase in ("active", "dialing") and self._started_ts > 0:
+                self._refresh_labels()
+
+        def _format_elapsed(self) -> str:
+            if self._started_ts <= 0:
+                return "Dialing..."
+            sec = max(0, int(time.time()) - self._started_ts)
+            return f"{sec // 60:02d}:{sec % 60:02d}"
+
+        def _refresh_labels(self) -> None:
+            masked = self._privacy_masked and not self._privacy_revealed
+            if masked:
+                self.caller_lbl.setText("Private Call")
+                self.number_lbl.setText("Hidden while screen sharing")
+                self.privacy_btn.show()
+            else:
+                self.privacy_btn.hide()
+                disp = self._raw_name or self._raw_number or (
+                    "Outgoing Call" if self._direction == "outgoing" else "Incoming Call"
+                )
+                if len(disp) > 48:
+                    disp = disp[:45] + "..."
+                self.caller_lbl.setText(disp)
+                if self._phase == "ringing":
+                    sub = self._raw_number if (self._raw_number and self._raw_number != disp) else "Ringing on Phone"
+                elif self._phase == "dialing":
+                    sub = f"{self._raw_number} • Dialing..." if (self._raw_number and self._raw_number != disp) else "Dialing..."
+                else:
+                    elapsed = self._format_elapsed()
+                    sub = f"{self._raw_number} • {elapsed}" if (self._raw_number and self._raw_number != disp) else elapsed
+                self.number_lbl.setText(sub)
+            self.number_lbl.show()
+
+        def _trigger(self, cmd: str, dismiss_now: bool = True) -> None:
+            if dismiss_now:
+                self._call_timer.stop()
+                self.dismiss()
             threading.Thread(
                 target=_send_call_action_ipc,
                 args=(cmd, ipc_port),
                 daemon=True,
             ).start()
 
-        def show_call(self, name: str, number: str) -> None:
-            clean_name = (name or "").strip()
-            clean_num = (number or "").strip()
-            display_name = clean_name or clean_num or "Incoming Call"
-            if len(display_name) > 48:
-                display_name = display_name[:45] + "..."
-            self.caller_lbl.setText(display_name)
-            if clean_num and clean_num != display_name:
-                self.number_lbl.setText(clean_num)
-                self.number_lbl.show()
-            else:
-                self.number_lbl.setText("Ringing on Phone")
-                self.number_lbl.show()
+        def show_call(
+            self,
+            name: str,
+            number: str,
+            *,
+            direction: str = "incoming",
+            phase: str = "ringing",
+            ts: int = 0,
+            audio_on_pc: bool = False,
+            muted: bool = False,
+            ai_tag: str = "",
+            quick_reply: str = "",
+            privacy_masked: bool = False,
+        ) -> None:
+            prev_visible = self.isVisible()
+            self._raw_name = (name or "").strip()
+            self._raw_number = (number or "").strip()
+            self._direction = str(direction or "incoming").lower()
+            self._phase = str(phase or "ringing").lower()
+            self._audio_on_pc = bool(audio_on_pc)
+            self._muted = bool(muted)
+            self._started_ts = int(ts or 0)
+            if self._privacy_masked != bool(privacy_masked):
+                self._privacy_revealed = False
+            self._privacy_masked = bool(privacy_masked)
+            self._quick_reply_text = (quick_reply or "").strip()
 
+            if self._phase == "ringing":
+                self.badge_lbl.setText("INCOMING CALL  •  ALL CONNECT")
+                self.answer_btn.setText("Answer on PC")
+                self.answer_btn.setStyleSheet(
+                    "QPushButton { background-color: #16A34A; color: #FFFFFF; border: none; "
+                    "border-radius: 10px; padding: 9px 14px; font-size: 12px; font-weight: 700; }"
+                    "QPushButton:hover { background-color: #22C55E; }"
+                )
+                self.decline_btn.setText("Decline")
+                self.ignore_btn.setText("Ignore")
+                self._call_timer.stop()
+                if self._quick_reply_text and not (privacy_masked and not self._privacy_revealed):
+                    self.reply_btn.setText(f"SMS & Decline: {self._quick_reply_text[:48]}")
+                    self.reply_btn.show()
+                else:
+                    self.reply_btn.hide()
+            else:
+                lbl = "OUTGOING CALL  •  ALL CONNECT" if self._direction == "outgoing" else "ACTIVE CALL  •  ALL CONNECT"
+                self.badge_lbl.setText(lbl)
+                self.answer_btn.setText("On Phone" if self._audio_on_pc else "PC / BT Audio")
+                self.answer_btn.setStyleSheet(
+                    "QPushButton { background-color: #0F766E; color: #FFFFFF; border: none; "
+                    "border-radius: 10px; padding: 9px 12px; font-size: 12px; font-weight: 700; }"
+                    "QPushButton:hover { background-color: #14B8A6; }"
+                )
+                self.decline_btn.setText("End Call")
+                self.ignore_btn.setText("Unmute" if self._muted else "Mute")
+                self.reply_btn.hide()
+                if self._started_ts <= 0:
+                    self._started_ts = int(time.time())
+                self._call_timer.start()
+
+            if ai_tag and not (privacy_masked and not self._privacy_revealed):
+                self.tag_lbl.setText(ai_tag)
+                self.tag_lbl.show()
+            else:
+                self.tag_lbl.hide()
+
+            self._refresh_labels()
             self.adjustSize()
+            if prev_visible:
+                return
             screen = QApplication.primaryScreen()
             avail = screen.availableGeometry() if screen is not None else None
             if avail is not None:
@@ -1438,9 +1634,18 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     call_popup.show_call(
                         str(msg.get("name", "")),
                         str(msg.get("number", "")),
+                        direction=str(msg.get("direction", "incoming")),
+                        phase=str(msg.get("phase", "ringing")),
+                        ts=int(msg.get("ts", 0) or 0),
+                        audio_on_pc=bool(msg.get("audio_on_pc", False)),
+                        muted=bool(msg.get("muted", False)),
+                        ai_tag=str(msg.get("ai_tag", "")),
+                        quick_reply=str(msg.get("quick_reply", "")),
+                        privacy_masked=bool(msg.get("privacy_masked", False)),
                     )
                     continue
                 if ev == "incoming_call_hide":
+                    call_popup._call_timer.stop()
                     call_popup.dismiss()
                     continue
                 if ev == "notification_dismiss_key":

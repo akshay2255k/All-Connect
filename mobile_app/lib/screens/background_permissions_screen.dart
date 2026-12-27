@@ -105,6 +105,7 @@ class _BackgroundSyncPermissionsScreenState
     final mfgLabel = mfgRaw.isEmpty
         ? 'Android Device'
         : '${mfgRaw[0].toUpperCase()}${mfgRaw.substring(1)}';
+    final oemGuide = (_perms['oemBackgroundGuide'] ?? '').toString().trim();
 
     final notifOk = _perms['notifications'] == true;
     final batteryOk = _perms['batteryUnrestricted'] == true;
@@ -122,7 +123,7 @@ class _BackgroundSyncPermissionsScreenState
       _PermEntry('Accessibility (Auto-Copy)', 'Auto-copy text from WhatsApp & other apps', Icons.accessibility_new_rounded, accessOk, 'openAccessibilitySettings', optional: true),
       _PermEntry('Display Over Other Apps', 'Background clipboard helper overlay', Icons.layers_rounded, overlayOk, 'openOverlaySettings', optional: true),
       _PermEntry('Battery Unrestricted', 'Prevents OS from killing background sync when locked', Icons.battery_charging_full_rounded, batteryOk, 'requestBatteryExemption'),
-      _PermEntry('Auto-Start / Background Launch', 'Recommended on $mfgLabel for auto-connect after reboot', Icons.rocket_launch_rounded, batteryOk, 'openAutoStartSettings', optional: true, customStatus: 'Open Settings'),
+      _PermEntry('Auto-Start / Background Launch', oemGuide.isNotEmpty ? oemGuide : 'Recommended on $mfgLabel for auto-connect after reboot', Icons.rocket_launch_rounded, batteryOk, 'openAutoStartSettings', optional: true, customStatus: 'Open Settings'),
       _PermEntry('All Files / Storage / Media', 'Browse phone storage & send large files over Wi-Fi/USB', Icons.folder_open_rounded, allFilesOk, 'openAllFilesAccessSettings'),
       _PermEntry('Phone, Calls & Call Logs', 'Incoming call popup caller ID & dialer sync', Icons.call_rounded, (_perms['phoneState'] == true) && (_perms['callLog'] == true), 'requestCompanionPermissions'),
       _PermEntry('Contacts', 'Resolve caller names on laptop incoming call popup', Icons.contacts_rounded, _perms['contacts'] == true, 'requestCompanionPermissions'),
@@ -201,84 +202,24 @@ class _BackgroundSyncPermissionsScreenState
                     ],
                   ),
                 ),
-                const SizedBox(height: 14),
-                // Restored & upgraded UPI Payment Unblock card (from v1.2.9 Permissions Hub)
+                const SizedBox(height: 12),
                 LiquidGlassCard(
-                  padding: const EdgeInsets.all(15),
-                  borderRadius: 18,
-                  borderOverride: p.primary.withValues(alpha: 0.5),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  borderRadius: 14,
+                  child: Row(
                     children: [
-                      Row(
-                        children: [
-                          Icon(Icons.account_balance_wallet_rounded, color: p.primary, size: 21),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'UPI Payment Unblock (Fix GPay / PhonePe / Paytm Block)',
-                              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: p.textPrimary),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'GPay, PhonePe, Paytm, BHIM, CRED & banking apps may block payments if Accessibility (Remote Touch / Auto-Copy), Display Over Other Apps, or Screen Sharing is active.',
-                        style: TextStyle(fontSize: 11.8, color: p.textSecondary, height: 1.35),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '1. Tap a direct settings button below for the active blocker\n'
-                        '2. Locate "All Connect" in that Android settings page\n'
-                        '3. Turn OFF Accessibility (Remote Touch) or Display Over Other Apps\n'
-                        '4. Return to GPay / PhonePe / Paytm and complete your payment safely!',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: p.textPrimary, height: 1.45),
-                      ),
-                      const SizedBox(height: 10),
-                      SwitchListTile.adaptive(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        value: widget.connection.getBgPref('bg_upi_auto_pause'),
-                        activeThumbColor: p.primary,
-                        onChanged: appEnabled
-                            ? (v) => widget.connection.setBgPref('bg_upi_auto_pause', v)
-                            : null,
-                        title: Text(
-                          'Auto-Pause Mirror on UPI & Banking Apps',
-                          style: TextStyle(fontSize: 12.8, fontWeight: FontWeight.w700, color: p.textPrimary),
+                      Icon(Icons.account_balance_wallet_rounded, color: p.primary, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Paying with GPay / PhonePe / Paytm? Use "Fix UPI Payment Block" directly in Settings.',
+                          style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                         ),
-                        subtitle: Text(
-                          'Automatically stops screen mirroring when opening GPay, PhonePe, Paytm, BHIM, Amazon Pay, CRED or bank apps',
-                          style: TextStyle(fontSize: 11, color: p.textSecondary),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          FilledButton.tonalIcon(
-                            onPressed: () => _openRoute('openAccessibilitySettings'),
-                            icon: const Icon(Icons.accessibility_new_rounded, size: 16),
-                            label: const Text('Accessibility Settings'),
-                          ),
-                          FilledButton.tonalIcon(
-                            onPressed: () => _openRoute('openOverlaySettings'),
-                            icon: const Icon(Icons.layers_rounded, size: 16),
-                            label: const Text('Display Over Apps'),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: () => _openRoute('openAppPermissionsSettings'),
-                            icon: const Icon(Icons.settings_applications_rounded, size: 16),
-                            label: const Text('App Info'),
-                          ),
-                        ],
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 18),
+                const SizedBox(height: 14),
                 Text(
                   'BACKGROUND SYNC & SERVICES',
                   style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 1.0, color: p.textSecondary),

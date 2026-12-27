@@ -3,6 +3,11 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+/// Global glass blur switch auto-tuned from real hardware tier (`heavy_glass_blur`).
+class MobileGlassPerf {
+  static bool blurEnabled = true;
+}
+
 class MobileThemeController extends ChangeNotifier {
   static const _storageKey = 'mobile_theme_mode';
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
@@ -427,7 +432,7 @@ class LiquidGlassCard extends StatelessWidget {
       );
     }
 
-    if (enableBlur) {
+    if (enableBlur && MobileGlassPerf.blurEnabled) {
       card = ClipRRect(
         borderRadius: BorderRadius.circular(borderRadius),
         child: BackdropFilter(
@@ -512,7 +517,7 @@ class _AnimatedLiquidButtonState extends State<AnimatedLiquidButton> {
       ),
     );
 
-    if (widget.enableBlur) {
+    if (widget.enableBlur && MobileGlassPerf.blurEnabled) {
       pill = ClipRRect(
         borderRadius: BorderRadius.circular(widget.borderRadius),
         child: BackdropFilter(

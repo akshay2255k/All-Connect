@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import '../theme/mobile_glass_theme.dart';
 import 'dart:io' show CompressionOptions, HttpClient, HttpHeaders, Socket, WebSocket;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -505,6 +506,8 @@ class ConnectionService extends ChangeNotifier {
   Completer<void>? _initCompleter;
 
   Future<void> init() async {
+    // Always wire the native bridge immediately so headless startups never miss ticks.
+    _nativeChannel.setMethodCallHandler(_handleNativeCall);
     if (_initialized) {
       await _initCompleter?.future;
       return;
@@ -512,14 +515,19 @@ class ConnectionService extends ChangeNotifier {
     _initialized = true;
     final initComp = Completer<void>();
     _initCompleter = initComp;
+    var transientFailure = false;
 
     try {
-      _nativeChannel.setMethodCallHandler(_handleNativeCall);
       _deviceId = await _security.getOrCreateDeviceId();
       await _loadTransferPrefs();
       unawaited(refreshDeviceCapabilities());
       await _syncNativeMasterState(_appServiceEnabled);
-      _pairedPc = await _security.loadPairedPc();
+      try {
+        _pairedPc = await _security.loadPairedPc();
+      } catch (_) {
+        // Early background boot can hit transient Keystore locks — allow retry next tick!
+        transientFailure = true;
+      }
 
       if (_pairedPc != null) {
         _sharedKeyBytes = base64Decode(_pairedPc!.sharedKeyB64);
@@ -535,15 +543,9 @@ class ConnectionService extends ChangeNotifier {
         return;
       }
 
-      await _seedInitialClipboard();
+      unawaited(_seedInitialClipboard());
       await _syncLastTransferState();
       await _consumePendingSharedLink();
-
-      Future<void>.delayed(const Duration(seconds: 2), () {
-        if (_appServiceEnabled) {
-          unawaited(requestCompanionPermissions());
-        }
-      });
 
       if (_pairedPc != null) {
         notifyListeners();
@@ -563,7 +565,12 @@ class ConnectionService extends ChangeNotifier {
       } else {
         notifyListeners();
       }
+    } catch (_) {
+      transientFailure = true;
     } finally {
+      if (transientFailure) {
+        _initialized = false;
+      }
       if (!initComp.isCompleted) {
         initComp.complete();
       }
@@ -641,6 +648,29 @@ class ConnectionService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Map<String, dynamic> get phoneFeatureVisibility {
+    final raw = _deviceCapabilities['phone_feature_visibility'];
+    if (raw is Map) {
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    }
+    return const {};
+  }
+
+  bool isPhoneFeatureVisible(String key, {bool fallback = true}) {
+    final vis = phoneFeatureVisibility;
+    if (!vis.containsKey(key)) return fallback;
+    return vis[key] == true;
+  }
+
+  bool _capsSemanticallyEqual(Map<String, dynamic> a, Map<String, dynamic> b) {
+    if (a.length != b.length) return false;
+    try {
+      return jsonEncode(a) == jsonEncode(b);
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<Map<String, dynamic>> refreshDeviceCapabilities() async {
     try {
       final raw = await _nativeChannel.invokeMethod<dynamic>('getDeviceCapabilities');
@@ -649,8 +679,14 @@ class ConnectionService extends ChangeNotifier {
         raw.forEach((k, v) {
           next[k.toString()] = v;
         });
-        _deviceCapabilities = next;
-        notifyListeners();
+        final vis = next['phone_feature_visibility'];
+        if (vis is Map && vis.containsKey('heavy_glass_blur')) {
+          MobileGlassPerf.blurEnabled = vis['heavy_glass_blur'] == true;
+        }
+        if (!_capsSemanticallyEqual(_deviceCapabilities, next)) {
+          _deviceCapabilities = next;
+          notifyListeners();
+        }
         return _deviceCapabilities;
       }
     } catch (_) {}
@@ -1144,6 +1180,16 @@ class ConnectionService extends ChangeNotifier {
         'openNotificationListenerSettings',
       );
     } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>> disableAllConnectAccessibility() async {
+    try {
+      final res = await _nativeChannel.invokeMethod<dynamic>('disableAllConnectAccessibility');
+      if (res is Map) {
+        return Map<String, dynamic>.from(res);
+      }
+    } catch (_) {}
+    return <String, dynamic>{'ok': false, 'remaining': 2};
   }
 
   Future<Map<String, dynamic>> getPermissionsStatus() async {
@@ -2215,6 +2261,9 @@ class ConnectionService extends ChangeNotifier {
         }
       }
     } else if (call.method == 'onBackgroundReconnectTick') {
+      if (!_initialized) {
+        await init();
+      }
       if (_initCompleter != null && !_initCompleter!.isCompleted) {
         await _initCompleter!.future;
       }
@@ -2227,7 +2276,21 @@ class ConnectionService extends ChangeNotifier {
       }
       if (!isOnline) {
         if (!_isConnecting) {
-          unawaited(connectToSavedPc());
+          unawaited(() async {
+            final ok = await connectToSavedPc();
+            if (!ok) {
+              final refreshed = await _fetchEndpointsFromFirebase(force: false);
+              if (refreshed) {
+                await connectToSavedPc();
+              }
+            }
+            if (isOnline && _pairedPc != null) {
+              final label = _connectionMode == 'global' ? 'Cloud' : 'LAN';
+              await _updateKeepAliveNotification(
+                'Connected to ${_pairedPc!.pcName} • $label',
+              );
+            }
+          }());
         }
       } else {
         final idleSec = DateTime.now().difference(_lastServerActivity).inSeconds;
@@ -3055,7 +3118,8 @@ class ConnectionService extends ChangeNotifier {
 
   Future<void> _seedInitialClipboard() async {
     try {
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final data = await Clipboard.getData(Clipboard.kTextPlain)
+          .timeout(const Duration(milliseconds: 800));
       final text = data?.text ?? '';
       if (text.isNotEmpty) {
         _lastSyncedClipboardText = text;
@@ -5331,8 +5395,9 @@ class ConnectionService extends ChangeNotifier {
           changed = true;
         }
         if (payload['adaptive_ai'] is Map) {
-          _applyAdaptiveAiSync(payload['adaptive_ai']);
-          changed = true;
+          if (_applyAdaptiveAiSync(payload['adaptive_ai'])) {
+            changed = true;
+          }
         }
         if (payload.containsKey('pc_locked')) {
           final nextLocked = payload['pc_locked'] == true;
@@ -5671,8 +5736,9 @@ class ConnectionService extends ChangeNotifier {
           );
         }
       } else if (action == 'adaptive_ai_sync') {
-        _applyAdaptiveAiSync(payload['adaptive_ai']);
-        notifyListeners();
+        if (_applyAdaptiveAiSync(payload['adaptive_ai'])) {
+          notifyListeners();
+        }
       } else if (action == 'laptop_battery_alert') {
         if (_appServiceEnabled && _toggles['battery_alerts'] != false) {
           _lastServerLaptopAlertTs = DateTime.now().millisecondsSinceEpoch;
@@ -5798,29 +5864,43 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
-  void _applyAdaptiveAiSync(Object? raw) {
-    if (raw is! Map) return;
+  bool _applyAdaptiveAiSync(Object? raw) {
+    if (raw is! Map) return false;
     final next = <String, dynamic>{};
     raw.forEach((k, v) => next[k.toString()] = v);
+    var changed = false;
+    try {
+      if (jsonEncode(_adaptiveAiSummary) != jsonEncode(next)) {
+        changed = true;
+      }
+    } catch (_) {
+      changed = true;
+    }
     _adaptiveAiSummary = next;
     final autoVal = next['auto'];
-    if (autoVal is bool) {
+    if (autoVal is bool && autoVal != _performanceAuto) {
       _performanceAuto = autoVal;
       unawaited(_prefsStorage.write(key: 'performance_auto', value: '$autoVal'));
+      changed = true;
     }
     final manVal = (next['manual_mode'] ?? '').toString().trim().toLowerCase();
-    if (manVal == 'quiet' || manVal == 'balanced' || manVal == 'performance') {
+    if ((manVal == 'quiet' || manVal == 'balanced' || manVal == 'performance') &&
+        manVal != _manualPerformanceMode) {
       _manualPerformanceMode = manVal;
       unawaited(_prefsStorage.write(key: 'performance_mode', value: manVal));
+      changed = true;
     }
     final effVal =
         (next['effective_mode'] ?? '').toString().trim().toLowerCase();
-    if (effVal == 'quiet' || effVal == 'balanced' || effVal == 'performance') {
-      _effectivePerformanceMode = effVal;
-    } else if (!_performanceAuto) {
-      _effectivePerformanceMode = _manualPerformanceMode;
+    final nextEff = (effVal == 'quiet' || effVal == 'balanced' || effVal == 'performance')
+        ? effVal
+        : (!_performanceAuto ? _manualPerformanceMode : _effectivePerformanceMode);
+    if (nextEff != _effectivePerformanceMode) {
+      _effectivePerformanceMode = nextEff;
+      changed = true;
+      unawaited(_applyLocalPerformanceBudget());
     }
-    unawaited(_applyLocalPerformanceBudget());
+    return changed;
   }
 
   Future<void> _applyLocalPerformanceBudget() async {
@@ -5831,6 +5911,9 @@ class ConnectionService extends ChangeNotifier {
       await _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
         'quality': quality,
         'maxWidth': maxWidth,
+      });
+      await _nativeChannel.invokeMethod<bool>('setPhonePerformanceMode', {
+        'mode': mode,
       });
     } catch (_) {}
   }

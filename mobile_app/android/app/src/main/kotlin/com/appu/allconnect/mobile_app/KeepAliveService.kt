@@ -469,8 +469,38 @@ class KeepAliveService : Service() {
             if (NativeBridge.isActivityForeground && !PhoneAdaptiveAiEngine.gameModeActive) {
                 tryReadClipboardDirect(this@KeepAliveService)
             }
-            val delay = if (PhoneAdaptiveAiEngine.shouldThrottleBackground()) 4000L else 1200L
+            val delay = when {
+                PhoneAdaptiveAiEngine.shouldThrottleBackground() -> 4500L
+                PhoneAdaptiveAiEngine.syncedPerformanceMode == "quiet" ||
+                    PhoneAdaptiveAiEngine.hardwarePerfTier == "low" -> 3200L
+                PhoneAdaptiveAiEngine.syncedPerformanceMode == "performance" -> 1000L
+                else -> 1500L
+            }
             mainHandler.postDelayed(this, delay)
+        }
+    }
+
+    private var bgReconnectWakeLock: PowerManager.WakeLock? = null
+
+    private fun acquireBgReconnectWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            if (bgReconnectWakeLock == null) {
+                bgReconnectWakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "AllConnect:BgReconnect"
+                ).apply {
+                    setReferenceCounted(false)
+                }
+            }
+            val lockMs = when {
+                PhoneAdaptiveAiEngine.syncedPerformanceMode == "quiet" ||
+                    PhoneAdaptiveAiEngine.hardwarePerfTier == "low" -> 12_000L
+                PhoneAdaptiveAiEngine.oemKillerAggressiveness == "high" -> 18_000L
+                else -> 15_000L
+            }
+            bgReconnectWakeLock?.acquire(lockMs)
+        } catch (_: Exception) {
         }
     }
 
@@ -478,12 +508,16 @@ class KeepAliveService : Service() {
         override fun run() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
             if (!PhoneAdaptiveAiEngine.overnightDeepSleep && !PhoneAdaptiveAiEngine.gameModeActive) {
+                acquireBgReconnectWakeLock()
                 NativeBridge.triggerBackgroundReconnect(this@KeepAliveService)
             }
             val delay = when {
                 PhoneAdaptiveAiEngine.overnightDeepSleep -> 90_000L
                 PhoneAdaptiveAiEngine.pocketOrFaceDown -> 45_000L
                 PhoneAdaptiveAiEngine.gameModeActive -> 35_000L
+                PhoneAdaptiveAiEngine.syncedPerformanceMode == "quiet" -> 30_000L
+                PhoneAdaptiveAiEngine.oemKillerAggressiveness == "high" -> 15_000L
+                PhoneAdaptiveAiEngine.syncedPerformanceMode == "performance" -> 12_000L
                 else -> 20_000L
             }
             mainHandler.postDelayed(this, delay)
@@ -504,10 +538,13 @@ class KeepAliveService : Service() {
     private val btReconnectRunnable = object : Runnable {
         override fun run() {
             if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
-            if (!PhoneCompanionController.isBluetoothHfpConnected(this@KeepAliveService)) {
-                PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = false)
+            // STRICT Call-Time BT Lock: never probe/reconnect BT profiles during an active call!
+            if (!PhoneCallMonitor.isInCall()) {
+                if (!PhoneCompanionController.isBluetoothHfpConnected(this@KeepAliveService)) {
+                    PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = false)
+                }
+                NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
             }
-            NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
             mainHandler.postDelayed(this, 45_000L)
         }
     }
@@ -540,8 +577,10 @@ class KeepAliveService : Service() {
                     act == android.bluetooth.BluetoothDevice.ACTION_BOND_STATE_CHANGED
                 ) {
                     mainHandler.postDelayed({
-                        PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = true)
-                        NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
+                        if (!PhoneCallMonitor.isInCall()) {
+                            PhoneCompanionController.reconnectPcBluetoothProfiles(this@KeepAliveService, force = true)
+                            NativeBridge.notifyBluetoothStateChanged(this@KeepAliveService)
+                        }
                     }, 2500L)
                 }
             }
@@ -622,6 +661,8 @@ class KeepAliveService : Service() {
             isRunning = false
             return
         }
+        // Guarantee headless Flutter engine boots even on direct OS START_STICKY restarts.
+        NativeBridge.getOrCreateEngine(applicationContext)
         isRunning = true
         createNotificationChannels()
         acquireWifiLock()
@@ -1161,12 +1202,24 @@ class KeepAliveService : Service() {
                 return START_STICKY
             }
             ACTION_START, null -> {
-                currentStatus = intent?.getStringExtra(EXTRA_STATUS) ?: currentStatus
+                val incoming = intent?.getStringExtra(EXTRA_STATUS)?.trim()
+                val keepLiveStatus = isForegroundStarted &&
+                    currentStatus.startsWith("Connected to", ignoreCase = true) &&
+                    (incoming.isNullOrEmpty() || incoming.equals("Background sync active", ignoreCase = true))
+                if (!keepLiveStatus && !incoming.isNullOrEmpty()) {
+                    currentStatus = incoming
+                }
                 startAsForeground(currentStatus)
                 return START_STICKY
             }
             else -> {
-                currentStatus = intent?.getStringExtra(EXTRA_STATUS) ?: currentStatus
+                val incoming = intent?.getStringExtra(EXTRA_STATUS)?.trim()
+                val keepLiveStatus = isForegroundStarted &&
+                    currentStatus.startsWith("Connected to", ignoreCase = true) &&
+                    (incoming.isNullOrEmpty() || incoming.equals("Background sync active", ignoreCase = true))
+                if (!keepLiveStatus && !incoming.isNullOrEmpty()) {
+                    currentStatus = incoming
+                }
                 startAsForeground(currentStatus)
                 return START_STICKY
             }
@@ -1543,7 +1596,9 @@ class KeepAliveService : Service() {
         // Keep background link alive unconditionally when user swipes All Connect out of Recents.
         // Service only stops on explicit Master OFF or Phone AI 15% battery auto Master-OFF.
         if (AppPowerState.isEnabled(applicationContext)) {
+            acquireBgReconnectWakeLock()
             NativeBridge.getOrCreateEngine(applicationContext)
+            NativeBridge.triggerBackgroundReconnect(applicationContext)
             startAsForeground(currentStatus)
             val restartIntent = Intent(applicationContext, KeepAliveService::class.java).apply {
                 action = ACTION_START

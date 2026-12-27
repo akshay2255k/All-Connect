@@ -21,12 +21,22 @@ import 'widgets/settings_detail_dialogs.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 
-void main() {
-  runApp(const AllConnectWindowsApp());
+void main(List<String> args) {
+  String? initialDesktopUri;
+  for (final arg in args) {
+    final lower = arg.trim().toLowerCase();
+    if (lower.startsWith('tel:') || lower.startsWith('callto:')) {
+      initialDesktopUri = arg.trim();
+      break;
+    }
+  }
+  runApp(AllConnectWindowsApp(initialDesktopUri: initialDesktopUri));
 }
 
 class AllConnectWindowsApp extends StatefulWidget {
-  const AllConnectWindowsApp({super.key});
+  final String? initialDesktopUri;
+
+  const AllConnectWindowsApp({super.key, this.initialDesktopUri});
 
   @override
   State<AllConnectWindowsApp> createState() => _AllConnectWindowsAppState();
@@ -77,6 +87,7 @@ class _AllConnectWindowsAppState extends State<AllConnectWindowsApp> {
           darkTheme: themeData,
           home: PhoneLinkWorkspace(
             themeController: _themeController,
+            initialDesktopUri: widget.initialDesktopUri,
           ),
         );
       },
@@ -171,20 +182,29 @@ class CallLogEntry {
 
 class PhoneLinkWorkspace extends StatefulWidget {
   final WindowsThemeController themeController;
+  final String? initialDesktopUri;
 
   const PhoneLinkWorkspace({
     super.key,
     required this.themeController,
+    this.initialDesktopUri,
   });
 
   @override
   State<PhoneLinkWorkspace> createState() => _PhoneLinkWorkspaceState();
 }
 
-class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
+class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
+    with WidgetsBindingObserver {
   static const String _ipcHost = '127.0.0.1';
   static const int _ipcPort = 8767;
   static const String _screenViewerUrl = 'ws://127.0.0.1:8765/screen_viewer';
+  static const MethodChannel _desktopUriChannel =
+      MethodChannel('all_connect/desktop_uri');
+
+  bool _windowHidden = false;
+  String _lastStatusSignature = '';
+  Map<String, dynamic> _pcFeatureVisibility = const {};
 
   int _selectedTab = 0;
   String _notifFilter = 'all';
@@ -231,6 +251,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   bool _bluetoothConnected = false;
   bool _hotspotEnabled = false;
   bool _btCallAudioReady = false;
+  Map<String, dynamic> _hfpStatus = const {};
   int _networkBars = 0;
   String _networkLabel = '';
 
@@ -380,9 +401,67 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
   final TextEditingController _appsSearchCtrl = TextEditingController();
   String _appsSearch = '';
 
+  void _handleIncomingDesktopUri(String raw) {
+    final trimmed = raw.trim();
+    final lower = trimmed.toLowerCase();
+    String body;
+    if (lower.startsWith('tel:')) {
+      body = trimmed.substring(4);
+    } else if (lower.startsWith('callto:')) {
+      body = trimmed.substring(7);
+    } else {
+      return;
+    }
+    if (body.startsWith('//')) {
+      body = body.substring(2);
+    }
+    try {
+      body = Uri.decodeComponent(body);
+    } catch (_) {}
+    final cleaned = body.replaceAll(RegExp(r'[^+0-9*#()\- ]'), '').trim();
+    if (cleaned.isEmpty || !mounted) return;
+    setState(() => _selectedTab = 1);
+    _dialController.text = cleaned;
+    _dialController.selection =
+        TextSelection.collapsed(offset: cleaned.length);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _dialFocusNode.requestFocus();
+    });
+    _showBanner('Ready to call $cleaned');
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden =
+        state == AppLifecycleState.hidden || state == AppLifecycleState.paused;
+    if (hidden != _windowHidden) {
+      _windowHidden = hidden;
+      if (!hidden && mounted) {
+        unawaited(_pollServer());
+        unawaited(_pollCallsData());
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _desktopUriChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onDesktopUri') {
+        final uri = call.arguments?.toString() ?? '';
+        if (uri.isNotEmpty) {
+          _handleIncomingDesktopUri(uri);
+        }
+      }
+      return null;
+    });
+    final initialUri = (widget.initialDesktopUri ?? '').trim();
+    if (initialUri.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _handleIncomingDesktopUri(initialUri);
+      });
+    }
     unawaited(_ensurePcEngineRunning());
     unawaited(DynamicPackStore.instance.refreshFromIpc(_sendIpc));
     unawaited(_refreshPcSelfBoostBadge());
@@ -391,16 +470,20 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     _ensureScreenViewerSocket();
     _pollTimer = Timer.periodic(
       const Duration(seconds: 2),
-      (_) => _pollServer(),
+      (_) {
+        if (!_windowHidden) _pollServer();
+      },
     );
     _callsPollTimer = Timer.periodic(
       const Duration(seconds: 8),
-      (_) => _pollCallsData(),
+      (_) {
+        if (!_windowHidden) _pollCallsData();
+      },
     );
     _clockTimer = Timer.periodic(
       const Duration(seconds: 15),
       (_) {
-        if (mounted) {
+        if (mounted && !_windowHidden) {
           setState(() => _now = DateTime.now());
         }
       },
@@ -416,6 +499,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _desktopUriChannel.setMethodCallHandler(null);
     _pollTimer?.cancel();
     _callsPollTimer?.cancel();
     _clockTimer?.cancel();
@@ -819,7 +904,57 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
           .map((e) => PhoneNotificationEntry.fromMap(e))
           .toList();
 
+      final rawPcVis = status['pc_feature_visibility'] is Map
+          ? Map<String, dynamic>.from(status['pc_feature_visibility'] as Map)
+          : (status['adaptive_profile'] is Map &&
+                  (status['adaptive_profile'] as Map)['pc_feature_visibility'] is Map
+              ? Map<String, dynamic>.from(
+                  (status['adaptive_profile'] as Map)['pc_feature_visibility'] as Map,
+                )
+              : _pcFeatureVisibility);
+      WindowsGlassPerf.blurEnabled = rawPcVis['heavy_glass_blur'] != false;
+
+      // Diff incoming status before calling setState() to avoid redundant 2s rebuilds
+      final phoneNoWp = Map<String, dynamic>.from(phoneState)..remove('wallpaper_b64');
+      final notifSig = parsedNotifs.map((n) => '${n.id}:${n.ts}:${n.text.length}').join(',');
+      final sig = jsonEncode({
+        'conn': status['connection_mode'],
+        'devs': devices,
+        'paired': status['has_paired_devices'],
+        'bt': status['bt_connected'],
+        'hfp': status['hfp_status'],
+        'bto': status['bt_onboarding_verified'],
+        'ip': status['local_ip'],
+        'gurl': status['global_ws_url'],
+        'gh': status['global_tunnel_health'],
+        'bu': status['boot_unlock_ready'],
+        'sec': status['security_mode'],
+        'ph': phoneNoWp,
+        'tg': status['toggles'],
+        'ac': status['active_call'],
+        'mq': status['mirror_quality_tier'],
+        'fps': status['mirror_live_fps'],
+        'mbps': status['mirror_live_bitrate_mbps'],
+        'cp': status['companion_panel_open'],
+        'vis': rawPcVis,
+        'wp': nextWpHash,
+        'nf': notifSig,
+        'ap': (status['adaptive_profile'] is Map)
+            ? (status['adaptive_profile'] as Map)['updated_at']
+            : null,
+      });
+      if (_initialStatusReceived && _serverOnline && sig == _lastStatusSignature) {
+        return;
+      }
+      _lastStatusSignature = sig;
+
       setState(() {
+        _pcFeatureVisibility = rawPcVis;
+        if (_selectedTab == 1 && rawPcVis['calls_tab'] == false) {
+          _selectedTab = 0;
+        } else if (_selectedTab == 4 && rawPcVis['sms_tab'] == false) {
+          _selectedTab = 0;
+        }
         _serverOnline = true;
         _initialStatusReceived = true;
         _hasPairedDevices =
@@ -878,6 +1013,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
         }
         if (phoneState['hotspot_enabled'] is bool) {
           _hotspotEnabled = phoneState['hotspot_enabled'] as bool;
+        }
+        if (status['hfp_status'] is Map) {
+          _hfpStatus = Map<String, dynamic>.from(status['hfp_status'] as Map);
         }
         if (phoneState['bt_call_audio_ready'] is bool) {
           _btCallAudioReady = phoneState['bt_call_audio_ready'] as bool;
@@ -2771,7 +2909,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
     bool includeSettings = false,
   }) {
     final items = [
-      ..._navItems,
+      ..._navItems.where((it) {
+        if (it.$1 == 1 && _pcFeatureVisibility['calls_tab'] == false) return false;
+        if (it.$1 == 4 && _pcFeatureVisibility['sms_tab'] == false) return false;
+        return true;
+      }),
       if (includeSettings)
         (6, Icons.settings_outlined, Icons.settings_rounded, 'Settings'),
     ];
@@ -5119,73 +5261,33 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
               ],
             ),
             const Spacer(),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerLow,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
-              ),
-              child: DropdownButton<String>(
-                value: const {'auto', '4k', '2k', '1080p', '720p'}.contains(_mirrorQualityTier)
-                    ? _mirrorQualityTier
-                    : 'auto',
-                underline: const SizedBox.shrink(),
-                isDense: true,
-                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: cs.onSurface),
-                items: const [
-                  DropdownMenuItem(value: 'auto', child: Text('Auto AI')),
-                  DropdownMenuItem(value: '4k', child: Text('4K Ultra (2160p)')),
-                  DropdownMenuItem(value: '2k', child: Text('2K QHD (1440p)')),
-                  DropdownMenuItem(value: '1080p', child: Text('1080p Crisp')),
-                  DropdownMenuItem(value: '720p', child: Text('720p Eco')),
-                ],
-                onChanged: (val) async {
-                  if (val == null) return;
-                  setState(() => _mirrorQualityTier = val);
-                  await _sendIpc({'action': 'set_mirror_quality', 'tier': val});
-                  if (mounted) {
-                    _showBanner('Mirror quality set to ${val.toUpperCase()}');
-                  }
-                },
-              ),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.tonalIcon(
-              onPressed: () async {
-                final resp = await _sendIpc({'action': 'open_virtual_phone'});
-                if (mounted && resp is Map && resp['message'] != null) {
-                  _showBanner(resp['message'].toString());
-                }
-              },
-              icon: const Icon(Icons.smartphone_rounded, size: 16),
-              label: const Text(
-                'Virtual Phone',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-              ),
-              style: FilledButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-              ),
-            ),
-            const SizedBox(width: 8),
             Tooltip(
-              message: _btCallAudioReady
-                  ? 'Call audio & microphone are routed through Bluetooth Hands-Free'
-                  : 'For laptop mic & speaker during calls, enable "Phone calls" for this PC in phone Bluetooth settings',
+              message: _hfpStatus['phone_link_conflict'] == true
+                  ? ((_hfpStatus['message'] ?? 'Microsoft Phone Link is holding Bluetooth Call audio. Disable Calls in Phone Link, then retry.').toString())
+                  : (_btCallAudioReady
+                      ? (_hfpStatus['native_win_hfp_active'] == true
+                          ? 'Native Windows 11 Hands-Free Call Audio active'
+                          : 'Call audio & microphone are routed through Bluetooth Hands-Free')
+                      : ((_hfpStatus['message'] ?? '').toString().isNotEmpty
+                          ? _hfpStatus['message'].toString()
+                          : 'For laptop mic & speaker during calls, enable "Phone calls" for this PC in phone Bluetooth settings')),
               child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
                 decoration: BoxDecoration(
-                  color: (_btCallAudioReady
-                          ? const Color(0xFF22C55E)
-                          : const Color(0xFFF59E0B))
+                  color: (_hfpStatus['phone_link_conflict'] == true
+                          ? const Color(0xFFEF4444)
+                          : (_btCallAudioReady
+                              ? const Color(0xFF22C55E)
+                              : const Color(0xFFF59E0B)))
                       .withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(
-                    color: (_btCallAudioReady
-                            ? const Color(0xFF22C55E)
-                            : const Color(0xFFF59E0B))
+                    color: (_hfpStatus['phone_link_conflict'] == true
+                            ? const Color(0xFFEF4444)
+                            : (_btCallAudioReady
+                                ? const Color(0xFF22C55E)
+                                : const Color(0xFFF59E0B)))
                         .withValues(alpha: 0.35),
                   ),
                 ),
@@ -5193,25 +5295,35 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
-                      _btCallAudioReady
-                          ? Icons.headset_mic_rounded
-                          : Icons.bluetooth_audio_rounded,
+                      _hfpStatus['phone_link_conflict'] == true
+                          ? Icons.warning_amber_rounded
+                          : (_btCallAudioReady
+                              ? Icons.headset_mic_rounded
+                              : Icons.bluetooth_audio_rounded),
                       size: 14,
-                      color: _btCallAudioReady
-                          ? const Color(0xFF22C55E)
-                          : const Color(0xFFF59E0B),
+                      color: _hfpStatus['phone_link_conflict'] == true
+                          ? const Color(0xFFEF4444)
+                          : (_btCallAudioReady
+                              ? const Color(0xFF22C55E)
+                              : const Color(0xFFF59E0B)),
                     ),
                     const SizedBox(width: 6),
                     Text(
-                      _btCallAudioReady
-                          ? 'BT Call Mic Ready'
-                          : 'BT Phone Audio: Check Settings',
+                      _hfpStatus['phone_link_conflict'] == true
+                          ? 'Phone Link Blocking Calls'
+                          : (_btCallAudioReady
+                              ? (_hfpStatus['native_win_hfp_active'] == true
+                                  ? 'Native Win11 HFP Ready'
+                                  : 'BT Call Mic Ready')
+                              : 'BT Phone Audio: Check Settings'),
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
-                        color: _btCallAudioReady
-                            ? const Color(0xFF22C55E)
-                            : const Color(0xFFF59E0B),
+                        color: _hfpStatus['phone_link_conflict'] == true
+                            ? const Color(0xFFEF4444)
+                            : (_btCallAudioReady
+                                ? const Color(0xFF22C55E)
+                                : const Color(0xFFF59E0B)),
                       ),
                     ),
                   ],

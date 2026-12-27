@@ -1,6 +1,6 @@
 ; Inno Setup 6 Script for All Connect (Windows 11)
 #define MyAppName "All Connect"
-#define MyAppVersion "1.3.5"
+#define MyAppVersion "1.3.6"
 #define MyAppPublisher "Across"
 #define MyAppURL "https://github.com/akshay2255k/All-Connect"
 #define MyAppExeName "AllConnect.exe"
@@ -57,6 +57,34 @@ Source: "..\installer\share_target\out\AllConnectShareTarget.exe"; DestDir: "{ap
 Source: "..\installer\share_target\out\AllConnectShareTarget.msix"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\installer\share_target\out\AllConnectShareTarget.cer"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\installer\share_target\out\Assets\*.png"; DestDir: "{app}\Assets"; Flags: ignoreversion
+
+[Registry]
+; Register Windows tel: and callto: protocol handlers (shows All Connect alongside Phone Link)
+Root: HKCU; Subkey: "Software\Classes\AllConnect.tel"; ValueType: string; ValueName: ""; ValueData: "URL:All Connect Tel Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AllConnect.tel"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AllConnect.tel"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "All Connect"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.tel\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "All Connect"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.tel\Application"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Place phone calls via All Connect"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.tel\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.tel\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.tel\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\tel\OpenWithProgids"; ValueType: string; ValueName: "AllConnect.tel"; ValueData: ""; Flags: uninsdeletevalue
+
+Root: HKCU; Subkey: "Software\Classes\AllConnect.callto"; ValueType: string; ValueName: ""; ValueData: "URL:All Connect CallTo Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AllConnect.callto"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AllConnect.callto"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "All Connect"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.callto\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "All Connect"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.callto\Application"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Place phone calls via All Connect"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.callto\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.callto\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\AllConnect.callto\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\callto\OpenWithProgids"; ValueType: string; ValueName: "AllConnect.callto"; ValueData: ""; Flags: uninsdeletevalue
+
+Root: HKCU; Subkey: "Software\All Connect\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "All Connect"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\All Connect\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "All Connect cross-device phone dialer & companion"
+Root: HKCU; Subkey: "Software\All Connect\Capabilities\URLAssociations"; ValueType: string; ValueName: "tel"; ValueData: "AllConnect.tel"
+Root: HKCU; Subkey: "Software\All Connect\Capabilities\URLAssociations"; ValueType: string; ValueName: "callto"; ValueData: "AllConnect.callto"
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "All Connect"; ValueData: "Software\All Connect\Capabilities"; Flags: uninsdeletevalue
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

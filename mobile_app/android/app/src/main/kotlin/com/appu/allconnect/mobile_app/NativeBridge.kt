@@ -27,8 +27,10 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
+import android.telephony.CellInfoNr
 import android.telephony.SmsManager
 import android.telephony.TelephonyManager
+import androidx.biometric.BiometricManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.FlutterInjector
@@ -51,6 +53,7 @@ object NativeBridge {
 
     @Volatile
     private var engineRef: FlutterEngine? = null
+    private val engineDestroyed = AtomicBoolean(false)
 
     @Volatile
     var methodChannel: MethodChannel? = null
@@ -118,16 +121,62 @@ object NativeBridge {
         }
     }
 
+    private fun isEngineAlive(engine: FlutterEngine?): Boolean {
+        if (engine == null || engineDestroyed.get()) return false
+        return try {
+            engine.dartExecutor.isExecutingDart
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun invokeChannelSafe(context: Context, method: String, arguments: Any?) {
+        val appCtx = context.applicationContext
+        if (!isEngineAlive(engineRef) || methodChannel == null) {
+            getOrCreateEngine(appCtx)
+        }
+        mainHandler.post {
+            try {
+                if (!isEngineAlive(engineRef) || methodChannel == null) {
+                    getOrCreateEngine(appCtx)
+                }
+                methodChannel?.invokeMethod(method, arguments)
+            } catch (_: Exception) {
+                try {
+                    engineDestroyed.set(true)
+                    getOrCreateEngine(appCtx)
+                    methodChannel?.invokeMethod(method, arguments)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     fun getOrCreateEngine(context: Context): FlutterEngine {
-        FlutterEngineCache.getInstance().get(ENGINE_ID)?.let { cached ->
-            engineRef = cached
-            return cached
+        val existingFast = FlutterEngineCache.getInstance().get(ENGINE_ID)
+        if (existingFast != null && isEngineAlive(existingFast)) {
+            engineRef = existingFast
+            return existingFast
         }
         synchronized(this) {
-            FlutterEngineCache.getInstance().get(ENGINE_ID)?.let { cached ->
-                engineRef = cached
-                return cached
+            val existing = FlutterEngineCache.getInstance().get(ENGINE_ID)
+            if (existing != null && isEngineAlive(existing)) {
+                engineRef = existing
+                return existing
             }
+            if (existing != null) {
+                try {
+                    FlutterEngineCache.getInstance().remove(ENGINE_ID)
+                } catch (_: Exception) {
+                }
+                if (methodChannel != null) methodChannel = null
+                engineRef = null
+                try {
+                    existing.destroy()
+                } catch (_: Exception) {
+                }
+            }
+            engineDestroyed.set(false)
             val appCtx = context.applicationContext
             val loader = FlutterInjector.instance().flutterLoader()
             if (!loader.initialized()) {
@@ -135,6 +184,22 @@ object NativeBridge {
                 loader.ensureInitializationComplete(appCtx, null)
             }
             val engine = FlutterEngine(appCtx)
+            engine.addEngineLifecycleListener(object : FlutterEngine.EngineLifecycleListener {
+                override fun onPreEngineRestart() {}
+                override fun onEngineWillDestroy() {
+                    engineDestroyed.set(true)
+                    if (engineRef === engine) {
+                        engineRef = null
+                        methodChannel = null
+                    }
+                    try {
+                        if (FlutterEngineCache.getInstance().get(ENGINE_ID) === engine) {
+                            FlutterEngineCache.getInstance().remove(ENGINE_ID)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            })
             wireEngine(appCtx, engine)
             engine.dartExecutor.executeDartEntrypoint(
                 DartExecutor.DartEntrypoint.createDefault()
@@ -168,14 +233,10 @@ object NativeBridge {
     fun triggerBackgroundReconnect(context: Context) {
         val appCtx = context.applicationContext
         if (!AppPowerState.isEnabled(appCtx)) return
-        if (methodChannel == null) {
+        if (!isEngineAlive(engineRef) || methodChannel == null) {
             getOrCreateEngine(appCtx)
         }
-        mainHandler.post {
-            if (AppPowerState.isEnabled(appCtx)) {
-                methodChannel?.invokeMethod("onBackgroundReconnectTick", null)
-            }
-        }
+        invokeChannelSafe(appCtx, "onBackgroundReconnectTick", null)
     }
 
     fun notifyBluetoothStateChanged(context: Context) {
@@ -241,17 +302,79 @@ object NativeBridge {
             appCtx, Manifest.permission.SEND_SMS
         ) == PackageManager.PERMISSION_GRANTED
 
-        val mmsSupported = try {
+        val hasTelephony = try {
             val tm = appCtx.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-            val hasPhone = appCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY) ||
+            appCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY) ||
                 (tm?.phoneType ?: TelephonyManager.PHONE_TYPE_NONE) != TelephonyManager.PHONE_TYPE_NONE
+        } catch (_: Exception) {
+            false
+        }
+        val mmsSupported = try {
             val hasSmsMgr = if (sdk >= Build.VERSION_CODES.S) {
                 appCtx.getSystemService(SmsManager::class.java) != null
             } else {
                 @Suppress("DEPRECATION")
                 SmsManager.getDefault() != null
             }
-            hasPhone && hasSmsMgr
+            hasTelephony && hasSmsMgr
+        } catch (_: Exception) {
+            false
+        }
+        val has5gRadio = try {
+            if (!hasTelephony || sdk < Build.VERSION_CODES.Q) {
+                false
+            } else {
+                val prefs = appCtx.getSharedPreferences("all_connect_caps", Context.MODE_PRIVATE)
+                var detected = prefs.getBoolean("has_5g_radio_seen", false) ||
+                    PhoneAdaptiveAiEngine.networkGen == "5g"
+                if (!detected) {
+                    val tm = appCtx.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                    val readPhoneOk = ContextCompat.checkSelfPermission(
+                        appCtx, Manifest.permission.READ_PHONE_STATE
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (tm != null && readPhoneOk) {
+                        if (tm.dataNetworkType == TelephonyManager.NETWORK_TYPE_NR) {
+                            detected = true
+                        }
+                        if (!detected && ContextCompat.checkSelfPermission(
+                                appCtx, Manifest.permission.ACCESS_FINE_LOCATION
+                            ) == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            detected = tm.allCellInfo?.any { it is CellInfoNr } == true
+                        }
+                    }
+                }
+                if (detected) {
+                    prefs.edit().putBoolean("has_5g_radio_seen", true).apply()
+                }
+                detected
+            }
+        } catch (_: Exception) {
+            false
+        }
+        val hasCamera = try {
+            appCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+        } catch (_: Exception) {
+            true
+        }
+        val hasFlash = try {
+            appCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)
+        } catch (_: Exception) {
+            false
+        }
+        val hasBiometrics = try {
+            val bm = BiometricManager.from(appCtx)
+            val res = bm.canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+            )
+            res != BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE &&
+                res != BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE
+        } catch (_: Exception) {
+            false
+        }
+        val isTablet = try {
+            appCtx.resources.configuration.smallestScreenWidthDp >= 600
         } catch (_: Exception) {
             false
         }
@@ -351,6 +474,29 @@ object NativeBridge {
         val sm = appCtx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         val hasGyro = sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null
         val hasRotVec = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) != null
+        val hasProx = sm?.getDefaultSensor(Sensor.TYPE_PROXIMITY) != null
+        val hasAccel = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null
+        val oemKillerAggressiveness = when (romFamily) {
+            "coloros_realme_oppo", "oxygenos_oneplus", "miui_hyperos_xiaomi", "funtouch_vivo", "oneui_samsung" -> "high"
+            else -> "normal"
+        }
+        PhoneAdaptiveAiEngine.updateHardwareProfile(perfTier, oemKillerAggressiveness)
+        val heavyGlassBlur = totalRamMb > 4096 && perfTier != "low"
+        val mirror4kAllowed = totalRamMb > 4096 && sdk >= Build.VERSION_CODES.Q && perfTier != "low"
+        val phoneFeatureVisibility = mapOf<String, Boolean>(
+            "calls_and_sms" to hasTelephony,
+            "five_g_unrestricted_label" to has5gRadio,
+            "gyro_air_pointer" to (hasGyro || hasRotVec),
+            "biometric_unlock_prompt" to hasBiometrics,
+            "pocket_power_saver" to (hasProx || hasAccel),
+            "bluetooth_pairing_ui" to btSupported,
+            "flashlight_action" to hasFlash,
+            "camera_tools" to hasCamera,
+            "dynamics_processing_booster" to (sdk >= Build.VERSION_CODES.P),
+            "remote_end_call" to (sdk >= Build.VERSION_CODES.P && hasTelephony),
+            "heavy_glass_blur" to heavyGlassBlur,
+            "mirror_4k_allowed" to mirror4kAllowed
+        )
 
         val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val batteryUnrestricted = if (sdk >= Build.VERSION_CODES.M && pm != null) {
@@ -393,6 +539,16 @@ object NativeBridge {
             },
             "has_gyroscope" to hasGyro,
             "has_rotation_vector" to hasRotVec,
+            "has_proximity_sensor" to hasProx,
+            "has_accelerometer" to hasAccel,
+            "has_telephony" to hasTelephony,
+            "has_5g_radio" to has5gRadio,
+            "has_camera" to hasCamera,
+            "has_flash" to hasFlash,
+            "has_biometrics" to hasBiometrics,
+            "is_tablet" to isTablet,
+            "oem_killer_aggressiveness" to oemKillerAggressiveness,
+            "phone_feature_visibility" to phoneFeatureVisibility,
             "battery_unrestricted" to batteryUnrestricted,
             "oem_guidance" to oemGuidance,
             "notification_listener_enabled" to PhoneNotificationListenerService.isAccessGranted(appCtx),
@@ -1130,6 +1286,11 @@ object NativeBridge {
                     val enabled = call.argument<Boolean>("enabled") ?: true
                     result.success(PhoneAdaptiveAiEngine.setOption(appCtx, key, enabled))
                 }
+                "setPhonePerformanceMode" -> {
+                    val mode = call.argument<String>("mode") ?: "balanced"
+                    PhoneAdaptiveAiEngine.updateSyncedPerformanceMode(mode)
+                    result.success(true)
+                }
                 "toggleQuickSetting" -> {
                     val kind = call.argument<String>("kind") ?: ""
                     bgExecutor.execute {
@@ -1627,6 +1788,7 @@ object NativeBridge {
                             "installUnknownApps" to installUnknownOk,
                             "pcBtBonded" to PhoneCompanionController.isPcBluetoothBonded(appCtx),
                             "manufacturer" to OemSettingsRouter.manufacturer(),
+                            "oemBackgroundGuide" to OemSettingsRouter.getOemBackgroundGuide(),
                             "masterEnabled" to AppPowerState.isEnabled(appCtx),
                             "packageName" to pkg
                         )
@@ -1673,6 +1835,23 @@ object NativeBridge {
                 "openAccessibilitySettings" -> {
                     OemSettingsRouter.openAccessibilitySettings(appCtx)
                     result.success(true)
+                }
+                "disableAllConnectAccessibility" -> {
+                    val autoCopyOff = ClipboardAccessibilityService.disableServiceNow()
+                    val remoteCtrlOff = ScreenControlAccessibilityService.disableServiceNow()
+                    val stillAutoCopy = isAccessibilityServiceEnabled(appCtx)
+                    val stillRemoteCtrl = ScreenControlAccessibilityService.isEnabled(appCtx)
+                    val remaining = (if (stillAutoCopy) 1 else 0) + (if (stillRemoteCtrl) 1 else 0)
+                    result.success(
+                        mapOf(
+                            "ok" to (remaining == 0 || autoCopyOff || remoteCtrlOff),
+                            "autoCopyDisabled" to autoCopyOff,
+                            "remoteControlDisabled" to remoteCtrlOff,
+                            "autoCopyEnabled" to stillAutoCopy,
+                            "remoteControlEnabled" to stillRemoteCtrl,
+                            "remaining" to remaining
+                        )
+                    )
                 }
                 "openNotificationListenerSettings" -> {
                     OemSettingsRouter.openNotificationListenerSettings(appCtx)

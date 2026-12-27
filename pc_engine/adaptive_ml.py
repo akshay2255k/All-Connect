@@ -882,10 +882,67 @@ class FalseTriggerInputFilter:
 
 
 # ---------------------------------------------------------------------------
+# CallerRiskLearner (Unknown / Possible Spam Call Scorer)
+# ---------------------------------------------------------------------------
+class CallerRiskLearner:
+    """Lightweight offline spam/unknown caller risk scorer based on patterns & declines."""
+
+    def __init__(self) -> None:
+        self._declined_counts: dict[str, int] = {}
+
+    @staticmethod
+    def _norm(number: str) -> str:
+        return "".join(ch for ch in str(number or "") if ch.isdigit())[-10:]
+
+    def record_decline(self, number: str) -> None:
+        key = self._norm(number)
+        if key:
+            self._declined_counts[key] = self._declined_counts.get(key, 0) + 1
+
+    def score_caller(self, name: str, number: str) -> dict[str, Any]:
+        clean_name = str(name or "").strip()
+        clean_num = str(number or "").strip()
+        digits = "".join(ch for ch in clean_num if ch.isdigit())
+        is_saved = bool(
+            clean_name
+            and clean_name.lower() not in ("incoming call", "outgoing call", "active call", "unknown")
+            and "".join(ch for ch in clean_name if ch.isdigit()) != digits
+        )
+        if is_saved:
+            return {"risk": 0.0, "is_spam_likely": False, "tag": ""}
+
+        risk = 0.0
+        # Classic Indian/global telemarketer / toll-free / short repeated spam heuristics
+        if digits.startswith(("140", "160", "1800", "1860")):
+            risk += 0.55
+        if len(digits) >= 8 and len(set(digits[-6:])) <= 2:
+            risk += 0.35
+        key = self._norm(clean_num)
+        declines = self._declined_counts.get(key, 0) if key else 0
+        if declines >= 2:
+            risk += 0.45
+        elif declines == 1:
+            risk += 0.25
+
+        risk = min(1.0, risk)
+        spam_likely = risk >= 0.5
+        tag = "Unknown • Possible Spam" if spam_likely else ("Unknown Caller" if clean_num else "")
+        return {"risk": round(risk, 2), "is_spam_likely": spam_likely, "tag": tag}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"declined_counts": dict(self._declined_counts)}
+
+    def load_dict(self, data: dict[str, Any]) -> None:
+        raw = data.get("declined_counts")
+        if isinstance(raw, dict):
+            self._declined_counts = {str(k): int(v) for k, v in raw.items()}
+
+
+# ---------------------------------------------------------------------------
 # Unified Facade
 # ---------------------------------------------------------------------------
 class AdaptiveMlEngine:
-    """Thread-safe container uniting all 10 offline ML modules with JSON persistence."""
+    """Thread-safe container uniting all 10 offline ML modules + CallerRiskLearner."""
 
     def __init__(self, state_path: Path = ADAPTIVE_ML_STATE_FILE) -> None:
         self.state_path = state_path
@@ -900,6 +957,7 @@ class AdaptiveMlEngine:
         self.file_sorter = SmartFileAutoSorter()
         self.intrusion_scorer = BehavioralIntrusionScorer()
         self.input_filter = FalseTriggerInputFilter()
+        self.caller_risk = CallerRiskLearner()
         self._last_save_ts = 0.0
         self.load()
 
@@ -915,6 +973,7 @@ class AdaptiveMlEngine:
                         self.mirror_bandit.load_dict(raw.get("mirror_bandit") or {})
                         self.file_sorter.load_dict(raw.get("file_sorter") or {})
                         self.intrusion_scorer.load_dict(raw.get("intrusion_scorer") or {})
+                        self.caller_risk.load_dict(raw.get("caller_risk") or {})
             except Exception:
                 pass
 
@@ -933,6 +992,7 @@ class AdaptiveMlEngine:
                 "mirror_bandit": self.mirror_bandit.to_dict(),
                 "file_sorter": self.file_sorter.to_dict(),
                 "intrusion_scorer": self.intrusion_scorer.to_dict(),
+                "caller_risk": self.caller_risk.to_dict(),
             }
             try:
                 self.state_path.parent.mkdir(parents=True, exist_ok=True)

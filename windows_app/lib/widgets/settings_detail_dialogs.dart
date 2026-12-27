@@ -70,6 +70,10 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
   Map<String, dynamic> _perf = const {};
   Map<String, bool> _options = {};
   List<Map<String, dynamic>> _timeline = const [];
+  Map<String, dynamic> _pcFeatureVisibility = const {};
+  List<String> _autoAppliedOpts = const [];
+  List<Map<String, dynamic>> _hiddenFeatures = const [];
+  bool _showHiddenFeatures = false;
   bool _loading = true;
 
   @override
@@ -101,6 +105,22 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
           final next = <String, bool>{};
           (resp['options'] as Map).forEach((k, v) => next[k.toString()] = v == true);
           _options = next;
+        }
+        if (resp['pc_feature_visibility'] is Map) {
+          _pcFeatureVisibility = Map<String, dynamic>.from(resp['pc_feature_visibility'] as Map);
+        } else if (_profile['pc_feature_visibility'] is Map) {
+          _pcFeatureVisibility = Map<String, dynamic>.from(_profile['pc_feature_visibility'] as Map);
+        }
+        final rawAuto = resp['auto_applied_optimizations'] ?? _profile['auto_applied_optimizations'];
+        if (rawAuto is List) {
+          _autoAppliedOpts = rawAuto.map((e) => e.toString()).toList();
+        }
+        final rawHidden = resp['hidden_features'] ?? _profile['hidden_features'];
+        if (rawHidden is List) {
+          _hiddenFeatures = rawHidden
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
         }
         if (resp['timeline'] is List) {
           _timeline = (resp['timeline'] as List)
@@ -259,6 +279,60 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
                       const SizedBox(height: 10),
                       _sectionBox(
                         cs,
+                        title: 'Universal Device Compatibility & Auto-Adaptation',
+                        rows: [
+                          (
+                            'PC Form / OEM / Tier',
+                            '${pc['oem_brand'] ?? pc['manufacturer'] ?? 'Windows PC'} • ${pc['has_battery'] == false ? 'Desktop PC' : 'Laptop'} • ${(optPlan['tier'] ?? 'balanced').toString().toUpperCase()}',
+                          ),
+                          (
+                            'RAM / GPU / Display',
+                            '${pc['total_ram_gb'] ?? ((pc['ram_mb'] is num) ? ((pc['ram_mb'] as num) / 1024).toStringAsFixed(1) : '--')} GB • ${pc['gpu_vendor'] ?? 'auto'} (${pc['gpu_tier'] ?? 'integrated'}) • ${pc['screen_w'] ?? '--'}×${pc['screen_h'] ?? '--'} @ ${pc['dpi_scale_pct'] ?? 100}%',
+                          ),
+                          (
+                            'Radios / Audio Stack',
+                            'BT: ${pc['has_pc_bluetooth'] == false ? 'Not Detected' : 'Ready'} • Wi-Fi: ${pc['has_pc_wifi'] == false ? 'Off' : 'Ready'} • ${((pc['oem_audio_stacks'] as List?)?.isNotEmpty == true) ? (pc['oem_audio_stacks'] as List).join(', ') : 'Standard Windows Audio'}',
+                          ),
+                          (
+                            'Connected Phone',
+                            _profile['phone'] is Map && (_profile['phone'] as Map).isNotEmpty
+                                ? '${(_profile['phone'] as Map)['manufacturer'] ?? 'Android'} ${(_profile['phone'] as Map)['model'] ?? ''} • SDK ${(_profile['phone'] as Map)['sdk_int'] ?? '--'} • ${((_profile['phone'] as Map)['performance_tier'] ?? 'mid').toString().toUpperCase()}'
+                                : 'Pending phone capability sync',
+                          ),
+                          (
+                            'AI Auto-Applied',
+                            _autoAppliedOpts.isEmpty
+                                ? 'Standard balanced profile active'
+                                : '• ${_autoAppliedOpts.join('\n• ')}',
+                          ),
+                          (
+                            'Auto-Hidden Features',
+                            _hiddenFeatures.isEmpty
+                                ? 'None — all supported hardware features unlocked'
+                                : _hiddenFeatures
+                                    .map((h) => '• ${h['label'] ?? h['key']}: ${h['reason'] ?? ''}')
+                                    .join('\n'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      SwitchListTile.adaptive(
+                        dense: true,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                        title: const Text(
+                          'Show Unsupported / Hidden Features',
+                          style: TextStyle(fontSize: 12.2, fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          'Diagnostic toggle to inspect controls auto-hidden for this PC/phone',
+                          style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                        ),
+                        value: _showHiddenFeatures,
+                        onChanged: (v) => setState(() => _showHiddenFeatures = v),
+                      ),
+                      const SizedBox(height: 10),
+                      _sectionBox(
+                        cs,
                         title: 'All 10 On-Device ML Modules (100% Offline)',
                         rows: [
                           ('1. Battery ETA Regressor', 'Phone→80%: ${batEta['phone_eta_to_80_min'] ?? '--'}m • Phone→20%: ${batEta['phone_eta_to_20_min'] ?? '--'}m • Laptop→80%: ${batEta['laptop_eta_to_80_min'] ?? '--'}m • Laptop→20%: ${batEta['laptop_eta_to_20_min'] ?? '--'}m'),
@@ -348,19 +422,23 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
                               style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: cs.onSurface),
                             ),
                             const SizedBox(height: 6),
-                            for (final item in const [
+                            for (final item in [
                               ('auto_game_mode', 'Auto Game Mode (blocks Companion Panel & lowers CPU priority)'),
-                              ('smart_battery_alerts', 'Two-Way Smart Battery Health Alerts'),
+                              if (_showHiddenFeatures || _pcFeatureVisibility['laptop_battery_alerts'] != false)
+                                ('smart_battery_alerts', 'Two-Way Smart Battery Health Alerts'),
                               ('otp_auto_clear_60s', '60-Second OTP & Secret Clipboard Auto-Clear'),
                               ('smart_file_auto_sort', 'Smart File Auto-Sorter (Notes/Screenshots/Photos/Videos/Code)'),
                               ('public_wifi_shield', 'Public Wi-Fi Zero-Trust Shield'),
-                              ('walk_away_privacy', 'Walk-Away Proximity Privacy Guard'),
+                              if (_showHiddenFeatures || _pcFeatureVisibility['bluetooth_features'] != false)
+                                ('walk_away_privacy', 'Walk-Away Proximity Privacy Guard'),
                               ('digest_mode', 'Missed-While-Away Smart Digest'),
-                              ('smart_power_display_profile', 'Smart Power & Display Profile (AC 4K ↔ Battery 1080p Eco)'),
+                              if (_showHiddenFeatures || _pcFeatureVisibility['smart_power_display_profile'] != false)
+                                ('smart_power_display_profile', 'Smart Power & Display Profile (AC 4K ↔ Battery 1080p Eco)'),
                               ('screen_share_privacy_shield', 'Auto Screen-Share Privacy Shield (Zoom/Meet/OBS/Game Bar)'),
                               ('smart_link_action_assistant', 'Smart Link & File Action Assistant (YouTube / URL / PDF)'),
                               ('media_auto_handoff', 'Media Auto-Handoff (Auto-Pause on Call, Resume After)'),
                               ('storage_cache_auto_cleaner', 'Weekly Storage & Cache Auto-Cleaner (>7 days)'),
+                              ('call_ai_clear_voice', 'Call AI Clear Voice DSP (Rumble filter, Noise gate, AGC, Echo duck)'),
                             ])
                               SwitchListTile.adaptive(
                                 dense: true,

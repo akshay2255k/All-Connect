@@ -414,12 +414,137 @@ def _check_share_target_package() -> bool:
     return rc == 0 and (out or "").strip().isdigit() and int((out or "0").strip()) > 0
 
 
+def register_user_tel_protocol(exe_path: str | None = None) -> tuple[bool, str]:
+    """
+    Fast, idempotent, zero-UAC HKCU registration for tel: and callto: URL protocols
+    so All Connect appears immediately in Windows 11 / Chrome / Edge 'Select an app' pickers.
+    Calls SHChangeNotify(SHCNE_ASSOCCHANGED) only when a value actually changes.
+    """
+    if sys.platform != "win32":
+        return False, "Windows only"
+    try:
+        import winreg
+
+        if exe_path and Path(exe_path).is_file():
+            app_exe = Path(exe_path).resolve()
+        else:
+            eng_dir = get_engine_dir()
+            exe_candidates = [
+                eng_dir.parent / "AllConnect.exe",
+                eng_dir.parent / "windows_app" / "build" / "windows" / "x64" / "runner" / "Release" / "AllConnect.exe",
+                eng_dir / "AllConnect.exe",
+            ]
+            app_exe = next((p.resolve() for p in exe_candidates if p.is_file()), (eng_dir.parent / "AllConnect.exe"))
+
+        cmd_val = f'"{app_exe}" "%1"'
+        icon_val = f"{app_exe},0"
+        changed = False
+
+        def _set_if_changed(subkey: str, name: str, value: str) -> None:
+            nonlocal changed
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as rk:
+                    cur, cur_type = winreg.QueryValueEx(rk, name)
+                    if cur_type == winreg.REG_SZ and cur == value:
+                        return
+            except OSError:
+                pass
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, subkey) as wk:
+                winreg.SetValueEx(wk, name, 0, winreg.REG_SZ, value)
+                changed = True
+
+        for proto in ("tel", "callto"):
+            prog_id = f"AllConnect.{proto}"
+            base = rf"Software\Classes\{prog_id}"
+            _set_if_changed(base, "", f"URL:All Connect {proto.title()} Protocol")
+            _set_if_changed(base, "URL Protocol", "")
+            _set_if_changed(base, "FriendlyTypeName", "All Connect")
+            _set_if_changed(rf"{base}\Application", "ApplicationName", "All Connect")
+            _set_if_changed(rf"{base}\Application", "ApplicationDescription", "Place phone calls via All Connect")
+            _set_if_changed(rf"{base}\Application", "ApplicationIcon", icon_val)
+            _set_if_changed(rf"{base}\DefaultIcon", "", icon_val)
+            _set_if_changed(rf"{base}\shell\open\command", "", cmd_val)
+            _set_if_changed(rf"Software\Classes\{proto}\OpenWithProgids", prog_id, "")
+
+        cap_base = r"Software\All Connect\Capabilities"
+        _set_if_changed(cap_base, "ApplicationName", "All Connect")
+        _set_if_changed(
+            cap_base,
+            "ApplicationDescription",
+            "All Connect cross-device phone dialer & companion",
+        )
+        _set_if_changed(rf"{cap_base}\URLAssociations", "tel", "AllConnect.tel")
+        _set_if_changed(rf"{cap_base}\URLAssociations", "callto", "AllConnect.callto")
+        _set_if_changed(r"Software\RegisteredApplications", "All Connect", cap_base)
+
+        if changed:
+            try:
+                ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+            except Exception:
+                pass
+        return True, f"Registered tel: and callto: handlers ({app_exe})"
+    except Exception as exc:
+        return False, f"tel/callto registration failed: {exc}"
+
+
+def register_tel_protocol_user() -> tuple[bool, str]:
+    """Backward-compatible wrapper around register_user_tel_protocol()."""
+    return register_user_tel_protocol()
+
+
+def unregister_tel_protocol_user() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import winreg
+
+        for sub in (
+            r"Software\Classes\AllConnect.tel\shell\open\command",
+            r"Software\Classes\AllConnect.tel\shell\open",
+            r"Software\Classes\AllConnect.tel\shell",
+            r"Software\Classes\AllConnect.tel\DefaultIcon",
+            r"Software\Classes\AllConnect.tel\Application",
+            r"Software\Classes\AllConnect.tel",
+            r"Software\Classes\AllConnect.callto\shell\open\command",
+            r"Software\Classes\AllConnect.callto\shell\open",
+            r"Software\Classes\AllConnect.callto\shell",
+            r"Software\Classes\AllConnect.callto\DefaultIcon",
+            r"Software\Classes\AllConnect.callto\Application",
+            r"Software\Classes\AllConnect.callto",
+            r"Software\All Connect\Capabilities\URLAssociations",
+            r"Software\All Connect\Capabilities",
+            r"Software\All Connect",
+        ):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+            except OSError:
+                pass
+        for sub, val_name in (
+            (r"Software\Classes\tel\OpenWithProgids", "AllConnect.tel"),
+            (r"Software\Classes\callto\OpenWithProgids", "AllConnect.callto"),
+            (r"Software\RegisteredApplications", "All Connect"),
+        ):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub, 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.DeleteValue(k, val_name)
+            except OSError:
+                pass
+        try:
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def register_share_target_user() -> tuple[bool, str]:
     """Install classic Send To shortcut and register Sparse MSIX Share Target for the current user."""
     if sys.platform != "win32":
         return False, "Windows only"
 
     notes: list[str] = []
+    ok_tel, msg_tel = register_tel_protocol_user()
+    notes.append(msg_tel if ok_tel else f"tel/callto: {msg_tel}")
     try:
         install_windows_sendto()
         notes.append("SendTo shortcut OK")
@@ -437,6 +562,18 @@ def register_share_target_user() -> tuple[bool, str]:
         "-ForceApplicationShutdown -ErrorAction Stop"
     )
     rc, out, err = _run_cmd(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+    if rc != 0 and ("0x80073d0b" in ((err or "") + (out or "")).lower() or "different external location" in ((err or "") + (out or "")).lower()):
+        _run_cmd(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Get-AppxPackage -Name 'Across.AllConnect.ShareTarget' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue",
+            ]
+        )
+        rc, out, err = _run_cmd(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
     if rc == 0:
         notes.append("Windows 11 Share Sheet registered")
         return True, "; ".join(notes)
@@ -450,6 +587,7 @@ def unregister_share_target_user() -> tuple[bool, str]:
     if sys.platform != "win32":
         return True, "Skipped"
 
+    unregister_tel_protocol_user()
     try:
         shortcut = get_windows_sendto_shortcut_path()
         if shortcut is not None:

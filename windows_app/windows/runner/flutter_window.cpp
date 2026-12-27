@@ -1,8 +1,15 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+constexpr ULONG_PTR kAllConnectUriCopyDataTag = 0x4143544C;  // 'ACTL'
+}
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,6 +32,11 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  desktop_uri_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "all_connect/desktop_uri",
+          &flutter::StandardMethodCodec::GetInstance());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +52,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  desktop_uri_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -62,6 +75,25 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_COPYDATA: {
+      const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+      if (cds != nullptr && cds->dwData == kAllConnectUriCopyDataTag &&
+          cds->lpData != nullptr && cds->cbData > 1 && cds->cbData < 2048 &&
+          desktop_uri_channel_) {
+        ::ShowWindow(hwnd, SW_SHOW);
+        if (::IsIconic(hwnd)) {
+          ::ShowWindow(hwnd, SW_RESTORE);
+        }
+        ::SetForegroundWindow(hwnd);
+        std::string uri(static_cast<const char*>(cds->lpData),
+                        strnlen(static_cast<const char*>(cds->lpData), cds->cbData));
+        desktop_uri_channel_->InvokeMethod(
+            "onDesktopUri",
+            std::make_unique<flutter::EncodableValue>(uri));
+        return TRUE;
+      }
+      break;
+    }
     case WM_FONTCHANGE:
       if (flutter_controller_ && flutter_controller_->engine()) {
         flutter_controller_->engine()->ReloadSystemFonts();

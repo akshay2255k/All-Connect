@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 
 import '../dynamic_packs/dynamic_slot_host.dart';
 import '../services/connection_service.dart';
-import '../services/mobile_pack_store.dart';
 import '../services/update_service.dart';
 import '../theme/mobile_glass_theme.dart';
 import 'about_screen.dart';
@@ -160,12 +159,37 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
   final UpdateService _updateService = UpdateService();
+  Map<String, dynamic> _upiPerms = const {};
+  bool _disablingUpiAccess = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _updateService.checkForUpdates(silent: true);
+    _refreshUpiStatus();
+  }
+
+  Future<void> _refreshUpiStatus() async {
+    final map = await widget.connection.getPermissionsStatus();
+    if (!mounted) return;
+    setState(() => _upiPerms = map);
+  }
+
+  Widget _upiChip(MobileGlassPalette p, String label, bool isOn) {
+    final color = isOn ? p.warning : p.onlineColor;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withValues(alpha: 0.45)),
+      ),
+      child: Text(
+        '$label: ${isOn ? 'ON' : 'OFF'}',
+        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: color),
+      ),
+    );
   }
 
   @override
@@ -178,6 +202,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _refreshUpiStatus();
       if (widget.connection.appServiceEnabled) {
         widget.connection.syncPhoneWallpaperNow(force: true);
       }
@@ -350,6 +375,129 @@ class _SettingsScreenState extends State<SettingsScreen>
                       ),
                     ),
                   ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              // Top-level UPI Payment Unblock Card (NO second Master OFF button here!)
+              LiquidGlassCard(
+                padding: const EdgeInsets.all(15),
+                borderRadius: 18,
+                borderOverride: p.warning.withValues(alpha: 0.5),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.account_balance_wallet_rounded, color: p.warning, size: 21),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Fix UPI Payment Block (GPay / PhonePe / Paytm)',
+                            style: TextStyle(
+                              fontSize: 13.8,
+                              fontWeight: FontWeight.w800,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        _upiChip(p, 'Auto-Copy', _upiPerms['accessibility'] == true),
+                        _upiChip(p, 'Remote Control', _upiPerms['screenControl'] == true),
+                        _upiChip(p, 'Overlay', _upiPerms['overlay'] == true),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '1. Tap "1-Click OFF: Auto-Copy & Remote Control" below to turn OFF both All Connect Auto-Copy and All Connect Remote Control instantly.\n'
+                      '2. Tap "Open Display Over Apps" below and turn OFF Allow display over other apps for All Connect.\n'
+                      '3. Turn OFF the Master Switch at the top of Settings to fully stop and close All Connect.\n'
+                      '4. Pay normally in GPay / PhonePe / Paytm — no phone restart needed! (Re-open All Connect and turn Master ON after payment.)',
+                      style: TextStyle(
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
+                        height: 1.42,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: p.primary,
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: _disablingUpiAccess
+                            ? null
+                            : () async {
+                                setState(() => _disablingUpiAccess = true);
+                                final res = await widget.connection
+                                    .disableAllConnectAccessibility();
+                                await Future<void>.delayed(
+                                  const Duration(milliseconds: 350),
+                                );
+                                await _refreshUpiStatus();
+                                if (!context.mounted) return;
+                                setState(() => _disablingUpiAccess = false);
+                                final rem = (res['remaining'] as num?)?.toInt() ?? 0;
+                                if (rem > 0) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Opening Accessibility Settings to turn off remaining service...',
+                                      ),
+                                    ),
+                                  );
+                                  await widget.connection.openPermissionSetting(
+                                    'openAccessibilitySettings',
+                                  );
+                                } else {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Auto-Copy & Remote Control turned OFF instantly!',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              },
+                        icon: const Icon(Icons.power_off_rounded, size: 17),
+                        label: const Text(
+                          '1-Click OFF: Auto-Copy & Remote Control',
+                          style: TextStyle(fontSize: 12.2, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonalIcon(
+                          onPressed: () async {
+                            await widget.connection.openPermissionSetting('openOverlaySettings');
+                            Future<void>.delayed(const Duration(milliseconds: 700), _refreshUpiStatus);
+                          },
+                          icon: const Icon(Icons.layers_rounded, size: 16),
+                          label: const Text('Open Display Over Apps'),
+                        ),
+                        TextButton.icon(
+                          onPressed: () async {
+                            await widget.connection.openPermissionSetting('openAccessibilitySettings');
+                            Future<void>.delayed(const Duration(milliseconds: 700), _refreshUpiStatus);
+                          },
+                          icon: const Icon(Icons.accessibility_new_rounded, size: 16),
+                          label: const Text('Open Accessibility Settings'),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: 24),
@@ -741,55 +889,58 @@ class _SettingsScreenState extends State<SettingsScreen>
                       },
                     ),
                     if (pc != null) ...[
-                      Divider(
-                        height: 1,
-                        color: p.glassBorder.withValues(alpha: 0.4),
-                      ),
-                      ListTile(
-                        leading: Icon(
-                          Icons.fingerprint_rounded,
-                          color: p.primary,
+                      if (widget.connection.isPhoneFeatureVisible('biometric_unlock_prompt')) ...[
+                        Divider(
+                          height: 1,
+                          color: p.glassBorder.withValues(alpha: 0.4),
                         ),
-                        title: Text(
-                          'Re-enroll Biometric Unlock',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: p.textPrimary,
+                        ListTile(
+                          leading: Icon(
+                            Icons.fingerprint_rounded,
+                            color: p.primary,
                           ),
-                        ),
-                        subtitle: Text(
-                          widget.connection.unlockEnrolled
-                              ? 'Reset hardware unlock key and re-approve on PC'
-                              : 'Enroll this phone for Boot / Lock Screen unlock',
-                          style: TextStyle(fontSize: 12, color: p.textSecondary),
-                        ),
-                        onTap: () async {
-                          final messenger = ScaffoldMessenger.of(context);
-                          messenger.showSnackBar(
-                            const SnackBar(
-                              content: Text('Confirm enrollment prompt on your PC...'),
-                              duration: Duration(seconds: 2),
+                          title: Text(
+                            'Re-enroll Biometric Unlock',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: p.textPrimary,
                             ),
-                          );
-                          final res = await widget.connection
-                              .enrollBiometricUnlock(reset: true);
-                          if (!context.mounted) return;
-                          final msg = (res['message'] ??
-                                  (res['ok'] == true
-                                      ? 'Biometric unlock re-enrolled!'
-                                      : 'Re-enrollment failed'))
-                              .toString();
-                          messenger.showSnackBar(
-                            SnackBar(content: Text(msg)),
-                          );
-                        },
-                      ),
+                          ),
+                          subtitle: Text(
+                            widget.connection.unlockEnrolled
+                                ? 'Reset hardware unlock key and re-approve on PC'
+                                : 'Enroll this phone for Boot / Lock Screen unlock',
+                            style: TextStyle(fontSize: 12, color: p.textSecondary),
+                          ),
+                          onTap: () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                content: Text('Confirm enrollment prompt on your PC...'),
+                                duration: Duration(seconds: 2),
+                              ),
+                            );
+                            final res = await widget.connection
+                                .enrollBiometricUnlock(reset: true);
+                            if (!context.mounted) return;
+                            final msg = (res['message'] ??
+                                    (res['ok'] == true
+                                        ? 'Biometric unlock re-enrolled!'
+                                        : 'Re-enrollment failed'))
+                                .toString();
+                            messenger.showSnackBar(
+                              SnackBar(content: Text(msg)),
+                            );
+                          },
+                        ),
+                      ],
                       Divider(
                         height: 1,
                         color: Colors.white.withValues(alpha: 0.06),
                       ),
-                      if (widget.connection.pcBtMac.isNotEmpty) ...[
+                      if (widget.connection.pcBtMac.isNotEmpty &&
+                          widget.connection.isPhoneFeatureVisible('bluetooth_pairing_ui')) ...[
                         ListTile(
                           leading: Icon(
                             Icons.bluetooth_connected_rounded,
@@ -1044,7 +1195,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      'All Connect • Version 1.3.5',
+                      'All Connect • Version 1.3.6',
                       style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],

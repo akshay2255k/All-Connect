@@ -11,6 +11,21 @@ class ClipboardAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var instance: ClipboardAccessibilityService? = null
+
+        fun disableServiceNow(): Boolean {
+            val svc = instance ?: return false
+            return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                try {
+                    svc.disableSelf()
+                    instance = null
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())

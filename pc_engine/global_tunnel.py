@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -113,7 +114,11 @@ class GlobalTunnelManager:
         self._on_url_ready: Callable[[str], Awaitable[None]] | None = None
         self._last_cmd: list[str] = []
         self._is_named: bool = False
+        self._metrics_port: int = 0
+        self._url_ready_at: float = 0.0
         self._consecutive_failures: int = 0
+        self._consecutive_ready_failures: int = 0
+        self._consecutive_net_failures: int = 0
         self._force_restart_now: bool = False
         self._proc_started_at: float = 0.0
         self._network_change_pending: bool = False
@@ -155,6 +160,54 @@ class GlobalTunnelManager:
         )
         return cfg
 
+    @staticmethod
+    def _pick_free_local_port() -> int:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+        except Exception:
+            return 0
+
+    def _build_tunnel_cmd(self, cfg: dict) -> tuple[list[str], bool]:
+        named_token = str(cfg.get("named_tunnel_token", "")).strip()
+        custom_url = str(cfg.get("custom_wss_url", "")).strip().rstrip("/")
+        self._metrics_port = self._pick_free_local_port()
+        metrics_args = (
+            ["--metrics", f"127.0.0.1:{self._metrics_port}"]
+            if self._metrics_port > 0
+            else []
+        )
+
+        if named_token and custom_url:
+            if custom_url.startswith("https://"):
+                custom_url = "wss://" + custom_url[len("https://") :]
+            elif not custom_url.startswith("wss://"):
+                custom_url = "wss://" + custom_url
+            cmd = [
+                self.cloudflared_exe,
+                "tunnel",
+                "--no-autoupdate",
+                *metrics_args,
+                "run",
+                "--token",
+                named_token,
+            ]
+            self.wss_url = custom_url
+            self._url_ready_at = time.monotonic()
+            self._url_ready.set()
+            return cmd, True
+
+        cmd = [
+            self.cloudflared_exe,
+            "tunnel",
+            "--url",
+            f"http://127.0.0.1:{self.local_port}",
+            "--no-autoupdate",
+            *metrics_args,
+        ]
+        return cmd, False
+
     async def start(
         self,
         wait_timeout: float = 10.0,
@@ -176,34 +229,7 @@ class GlobalTunnelManager:
             )
             return ""
 
-        named_token = str(cfg.get("named_tunnel_token", "")).strip()
-        custom_url = str(cfg.get("custom_wss_url", "")).strip().rstrip("/")
-
-        if named_token and custom_url:
-            if custom_url.startswith("https://"):
-                custom_url = "wss://" + custom_url[len("https://") :]
-            elif not custom_url.startswith("wss://"):
-                custom_url = "wss://" + custom_url
-            cmd = [
-                self.cloudflared_exe,
-                "tunnel",
-                "--no-autoupdate",
-                "run",
-                "--token",
-                named_token,
-            ]
-            self.wss_url = custom_url
-            self._url_ready.set()
-            is_named = True
-        else:
-            cmd = [
-                self.cloudflared_exe,
-                "tunnel",
-                "--url",
-                f"http://127.0.0.1:{self.local_port}",
-                "--no-autoupdate",
-            ]
-            is_named = False
+        cmd, is_named = self._build_tunnel_cmd(cfg)
 
         self._last_cmd = cmd
         self._is_named = is_named
@@ -253,6 +279,24 @@ class GlobalTunnelManager:
             pass
 
     @staticmethod
+    def _probe_local_metrics_ready(metrics_port: int) -> bool | None:
+        """Queries cloudflared local /ready endpoint (zero ISP DNS caching issues)."""
+        if not metrics_port or metrics_port <= 0:
+            return None
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(metrics_port)}/ready",
+            method="GET",
+            headers={"User-Agent": "AllConnect-Watchdog"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3.5) as resp:
+                return 200 <= resp.status < 300
+        except urllib.error.HTTPError:
+            return False
+        except Exception:
+            return False
+
+    @staticmethod
     def _probe_tunnel_health_sync(wss_url: str) -> bool:
         if not wss_url:
             return False
@@ -273,16 +317,23 @@ class GlobalTunnelManager:
             return False
 
     async def _health_watchdog_loop(self) -> None:
-        """Monitors cloudflared startup (25s) + public /health reachability every 15s."""
+        """
+        DNS-cache-safe watchdog:
+        - Checks local cloudflared --metrics http://127.0.0.1:<port>/ready every 30s.
+        - Waits a full 60s grace period after a new trycloudflare.com URL before probing public /health.
+        - Public /health runs at most every 60s and requires 3 consecutive misses (with local /ready also checked).
+        - On network switch, waits 5s to settle and requires 2 consecutive local /ready misses before restarting.
+        """
+        last_public_probe_at = 0.0
         while not self._stopping:
             try:
                 triggered_by_network = False
                 try:
-                    await asyncio.wait_for(self._restart_requested.wait(), timeout=15.0)
+                    await asyncio.wait_for(self._restart_requested.wait(), timeout=30.0)
                     self._restart_requested.clear()
                     triggered_by_network = self._network_change_pending
                     self._network_change_pending = False
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(5.0 if triggered_by_network else 1.5)
                 except TimeoutError:
                     pass
 
@@ -292,36 +343,73 @@ class GlobalTunnelManager:
                 if proc is None or proc.poll() is not None:
                     continue
 
-                # 25-second startup watchdog for quick tunnels that never emitted a valid URL
+                now_m = time.monotonic()
+                # 35-second startup watchdog for quick tunnels that never emitted a valid URL
                 if not self._is_named and not self.wss_url:
                     if (
                         self._proc_started_at > 0.0
-                        and (time.monotonic() - self._proc_started_at) >= 25.0
+                        and (now_m - self._proc_started_at) >= 35.0
                     ):
                         print(
-                            "[GLOBAL WATCHDOG] Tunnel startup exceeded 25s without URL — restarting cloudflared..."
+                            "[GLOBAL WATCHDOG] Tunnel startup exceeded 35s without URL — restarting cloudflared..."
                         )
-                        self._proc_started_at = time.monotonic()
+                        self._proc_started_at = now_m
                         await asyncio.to_thread(self._kill_proc, proc)
                     continue
 
                 if not self.wss_url:
                     continue
 
-                ok = await asyncio.to_thread(self._probe_tunnel_health_sync, self.wss_url)
-                if ok:
+                local_ready = await asyncio.to_thread(
+                    self._probe_local_metrics_ready, self._metrics_port
+                )
+                if local_ready is True:
+                    self._consecutive_ready_failures = 0
+                    if triggered_by_network:
+                        self._consecutive_net_failures = 0
+                        continue
+                elif local_ready is False:
+                    self._consecutive_ready_failures += 1
+                    if triggered_by_network:
+                        self._consecutive_net_failures += 1
+                        if self._consecutive_net_failures >= 2:
+                            print("[GLOBAL WATCHDOG] Network switched & local /ready failed twice — restarting cloudflared...")
+                            self._consecutive_net_failures = 0
+                            self._consecutive_ready_failures = 0
+                            self._consecutive_failures = 0
+                            await asyncio.to_thread(self._kill_proc, proc)
+                        continue
+                    if self._consecutive_ready_failures >= 3:
+                        print("[GLOBAL WATCHDOG] Local cloudflared /ready failed 3x — restarting cloudflared cleanly...")
+                        self._consecutive_ready_failures = 0
+                        self._consecutive_failures = 0
+                        await asyncio.to_thread(self._kill_proc, proc)
+                        continue
+
+                # Enforce 60s DNS propagation grace period after a fresh URL is emitted
+                url_age = now_m - self._url_ready_at if self._url_ready_at > 0.0 else 0.0
+                if url_age < 60.0:
                     self._consecutive_failures = 0
                     continue
 
-                self._consecutive_failures += 1
-                if triggered_by_network or self._consecutive_failures >= 3:
-                    reason = (
-                        "Network changed & health probe failed"
-                        if triggered_by_network
-                        else "Tunnel stalled"
-                    )
-                    print(f"[GLOBAL WATCHDOG] {reason} — restarting cloudflared cleanly...")
+                # Skip redundant public /health calls when checked within the last 60s
+                if not triggered_by_network and (now_m - last_public_probe_at) < 60.0:
+                    continue
+
+                last_public_probe_at = now_m
+                ok = await asyncio.to_thread(self._probe_tunnel_health_sync, self.wss_url)
+                if ok:
                     self._consecutive_failures = 0
+                    self._consecutive_net_failures = 0
+                    continue
+
+                # Public probe miss while local /ready is still healthy: only count failures strictly
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= 3 and (local_ready is not True or self._consecutive_failures >= 5):
+                    print("[GLOBAL WATCHDOG] Tunnel stalled — restarting cloudflared cleanly...")
+                    self._consecutive_failures = 0
+                    self._consecutive_ready_failures = 0
+                    self._consecutive_net_failures = 0
                     await asyncio.to_thread(self._kill_proc, proc)
             except asyncio.CancelledError:
                 raise
@@ -346,7 +434,10 @@ class GlobalTunnelManager:
         while not self._stopping:
             if not is_named:
                 self.wss_url = ""
+                self._url_ready_at = 0.0
             self._consecutive_failures = 0
+            self._consecutive_ready_failures = 0
+            self._consecutive_net_failures = 0
             try:
                 self._proc_started_at = time.monotonic()
                 self._proc = subprocess.Popen(cmd, **kwargs)
@@ -371,6 +462,7 @@ class GlobalTunnelManager:
                                 announced_this_run = True
                                 attempt = 0
                                 self.wss_url = f"wss://{match.group(1).lower()}"
+                                self._url_ready_at = time.monotonic()
                                 self._url_ready.set()
                                 print(f"[GLOBAL READY] {self.wss_url}")
                                 if self._on_url_ready is not None:

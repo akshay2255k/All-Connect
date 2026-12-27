@@ -222,7 +222,95 @@ class CallAudioBridge:
         self._hfp_available = False
         self._last_error = ""
         self._muted = False
+        self._clear_voice_enabled = True
+        self._oem_audio_stacks: list[str] = []
         self._streams: list = []
+        self._downlink_rms = 0.0
+        self._uplink_hpf_prev_x = 0.0
+        self._uplink_hpf_prev_y = 0.0
+        self._downlink_agc_gain = 1.0
+
+    def set_clear_voice_enabled(self, enabled: bool) -> None:
+        self._clear_voice_enabled = bool(enabled)
+
+    def set_oem_audio_stacks(self, stacks: list[str] | tuple[str, ...]) -> None:
+        """Records detected OEM audio suites so virtual loopback filters stay excluded."""
+        self._oem_audio_stacks = [str(s).strip() for s in (stacks or ()) if str(s).strip()]
+
+    @staticmethod
+    def _is_virtual_oem_loopback(name_lower: str) -> bool:
+        virtual_markers = (
+            "nahimic mirroring",
+            "sonic radar",
+            "waves soundgrid",
+            "vb-audio",
+            "voicemeeter",
+            "virtual cable",
+            "cable output",
+            "cable input",
+        )
+        return any(m in (name_lower or "") for m in virtual_markers)
+
+    def process_uplink_voice(self, samples, sample_rate: float, *, using_speakers: bool = False):
+        """
+        Call-only pure-numpy Clear Voice DSP (NEVER touches Music or Volume Booster!):
+        - 1st-order ~100 Hz HPF removes fan & desk rumble
+        - Smooth RMS noise gate silences keyboard hiss
+        - Gentle echo attenuation ONLY when output is Laptop Speakers (not headsets!)
+        """
+        import numpy as np
+
+        arr = np.asarray(samples, dtype=np.float32)
+        if len(arr) == 0 or not self._clear_voice_enabled:
+            return arr
+        # Sanitize NaN/Inf safely
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+        sr = max(8000.0, float(sample_rate))
+        rc = 1.0 / (2.0 * 3.14159265 * 100.0)
+        dt = 1.0 / sr
+        alpha = float(rc / (rc + dt))
+        out = np.empty_like(arr)
+        px = float(self._uplink_hpf_prev_x)
+        py = float(self._uplink_hpf_prev_y)
+        for i in range(len(arr)):
+            x = float(arr[i])
+            y = alpha * (py + x - px)
+            out[i] = y
+            px = x
+            py = y
+        self._uplink_hpf_prev_x = px
+        self._uplink_hpf_prev_y = py
+
+        rms = float(np.sqrt(np.mean(out * out))) if len(out) else 0.0
+        # Smooth noise gate below -46 dBFS (~0.005)
+        if rms < 0.005:
+            out *= 0.15
+        # Adaptive loudspeaker echo ducking ONLY when using open Laptop Speakers
+        if using_speakers and self._downlink_rms > 0.045:
+            out *= 0.35
+        return np.clip(out, -0.98, 0.98).astype(np.float32)
+
+    def process_downlink_voice(self, samples):
+        """Call-only soft AGC leveling + soft-clip limiter so quiet callers sound clear."""
+        import numpy as np
+
+        arr = np.asarray(samples, dtype=np.float32)
+        if len(arr) == 0:
+            self._downlink_rms = 0.0
+            return arr
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+        rms = float(np.sqrt(np.mean(arr * arr)))
+        self._downlink_rms = 0.7 * self._downlink_rms + 0.3 * rms
+        if not self._clear_voice_enabled:
+            return np.clip(arr, -0.98, 0.98).astype(np.float32)
+        if rms > 0.008:
+            target_rms = 0.16
+            desired = max(0.65, min(2.6, target_rms / rms))
+            self._downlink_agc_gain = self._downlink_agc_gain * 0.85 + desired * 0.15
+        out = arr * float(self._downlink_agc_gain)
+        # Soft tanh saturation limiter avoids harsh clipping
+        out = np.tanh(out * 1.1) / float(np.tanh(1.1))
+        return np.clip(out, -0.98, 0.98).astype(np.float32)
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
@@ -273,36 +361,13 @@ class CallAudioBridge:
 
     @staticmethod
     def _is_bluetooth_headset_name(name_lower: str) -> bool:
+        """
+        Detects actual Bluetooth audio accessories (earbuds/headsets/headphones).
+        Smartphone brands (realme, oneplus, samsung, sony, xiaomi, vivo, oppo) are
+        NEVER matched bare so a paired phone like 'realme RMX3782 Hands-Free' is
+        never mistaken for a Bluetooth headset!
+        """
         name_lower = (name_lower or "").lower()
-        bt_markers = (
-            "bluetooth",
-            "bth",
-            "hands-free",
-            "hfp",
-            "buds",
-            "airpods",
-            "earbuds",
-            "tws",
-            "neckband",
-            "sony",
-            "jbl",
-            "boat",
-            "oneplus",
-            "realme",
-            "nothing ear",
-            "bose",
-            "sennheiser",
-            "soundcore",
-            "anker",
-            "qcy",
-            "skullcandy",
-            "marshall",
-            "jabra",
-            "plantronics",
-            "poly",
-            "headset",
-            "headphones",
-        )
         builtin_markers = (
             "realtek",
             "intel",
@@ -325,7 +390,77 @@ class CallAudioBridge:
         )
         if any(b in name_lower for b in builtin_markers):
             return False
-        if any(m in name_lower for m in bt_markers):
+
+        # Strong accessory keywords unambiguously identify earbuds/headphones/headsets.
+        accessory_markers = (
+            "buds",
+            "airpods",
+            "earbuds",
+            "tws",
+            "neckband",
+            "bullets",
+            "airdopes",
+            "nirvana",
+            "encobuds",
+            "nothing ear",
+            "headset",
+            "headphones",
+            "earphones",
+            "over-ear",
+            "in-ear",
+            "soundcore",
+            "jabra",
+            "plantronics",
+            "skullcandy",
+            "bose",
+            "sennheiser",
+            "marshall",
+            "jbl",
+            "boat ",
+            "qcy",
+            "anker",
+            "poly ",
+            "wh-",
+            "wf-",
+            "wi-",
+            "quietcomfort",
+            "soundpeats",
+            "edifier",
+            "rockerz",
+            "beats",
+        )
+        if any(m in name_lower for m in accessory_markers):
+            return True
+
+        # Reject bare phone model patterns (e.g., "realme rmx3782 hands-free", "sm-s918b", "pixel 8")
+        phone_model_hints = (
+            "rmx",
+            "sm-",
+            "cph",
+            "v22",
+            "v23",
+            "m21",
+            "2201",
+            "2301",
+            "pixel ",
+            "iphone",
+            "galaxy s",
+            "galaxy a",
+            "galaxy m",
+            "galaxy f",
+            "redmi note",
+            "poco ",
+            "realme ",
+            "oneplus ",
+            "samsung ",
+            "xiaomi ",
+            "vivo ",
+            "oppo ",
+        )
+        if any(p in name_lower for p in phone_model_hints):
+            return False
+
+        if "bluetooth" in name_lower or "bth" in name_lower or "hands-free" in name_lower or "hfp" in name_lower:
             return True
         return False
 
@@ -388,7 +523,7 @@ class CallAudioBridge:
                 continue
             name = (dev.get("name") or "").strip()
             low = name.lower()
-            if not is_hfp(low):
+            if not is_hfp(low) or cls._is_virtual_oem_loopback(low):
                 continue
             matches_phone = cls._is_phone_device(low, phone_tokens)
             if phone_tokens and not matches_phone:
@@ -406,7 +541,7 @@ class CallAudioBridge:
                 if not in_preferred_api(dev):
                     continue
                 low = (dev.get("name") or "").lower()
-                if not is_hfp(low):
+                if not is_hfp(low) or cls._is_virtual_oem_loopback(low):
                     continue
                 if cls._is_bluetooth_headset_name(low) and not cls._is_phone_device(low, phone_tokens):
                     continue
@@ -678,11 +813,11 @@ class CallAudioBridge:
             self._worker_thread = t
             t.start()
 
-        deadline = time.monotonic() + 3.2
+        deadline = time.monotonic() + 4.5
         while time.monotonic() < deadline:
             if self._streams or not self._active:
                 break
-            time.sleep(0.05)
+            time.sleep(0.20)
 
         if not self._streams:
             err_msg = self._last_error or "Could not open Windows Bluetooth Hands-Free audio stream"
@@ -802,9 +937,11 @@ class CallAudioBridge:
         def on_hfp_in(indata, frames, time_info, status):
             ch_in = indata.mean(axis=1) if (indata.ndim > 1 and indata.shape[1] > 1) else indata[:, 0]
             mono = self._resample_mono(ch_in, hfp_in_sr, t_out_sr)
+            mono = self.process_downlink_voice(mono)
             push_nonblocking(downlink_q, mono)
 
         scratch_out = np.empty(0, dtype=np.float32)
+        using_open_speakers = not self._is_bluetooth_headset_name((t_out_dev.get("name") or "").lower()) and "headset" not in (t_out_dev.get("name") or "").lower()
 
         def on_target_out(outdata, frames, time_info, status):
             nonlocal down_buf, scratch_out
@@ -820,6 +957,7 @@ class CallAudioBridge:
                 push_nonblocking(uplink_q, np.zeros(out_len, dtype=np.float32))
                 return
             mono = self._resample_mono(indata, t_in_sr, hfp_out_sr)
+            mono = self.process_uplink_voice(mono, hfp_out_sr, using_speakers=using_open_speakers)
             push_nonblocking(uplink_q, mono)
 
         def on_hfp_out(outdata, frames, time_info, status):

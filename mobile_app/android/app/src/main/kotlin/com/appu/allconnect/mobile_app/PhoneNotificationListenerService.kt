@@ -91,6 +91,73 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             }
         }
 
+        private val IGNORED_PACKAGES = setOf(
+            "android",
+            "com.android.systemui",
+            "com.android.providers.downloads"
+        )
+
+        private fun handleCallNotificationIfMatch(context: Context, sbn: StatusBarNotification): Boolean {
+            val pkg = sbn.packageName?.lowercase() ?: return false
+            val notif = sbn.notification ?: return false
+            val isCallCat = notif.category == Notification.CATEGORY_CALL
+            val isDialerPkg = DIALER_PACKAGES.contains(pkg) || pkg.contains("incallui") || pkg.contains(".dialer")
+            if (!isCallCat && !isDialerPkg) return false
+
+            val extras = notif.extras ?: return false
+            var callerName = ""
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    val person = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        extras.getParcelable(Notification.EXTRA_CALL_PERSON, android.app.Person::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        extras.getParcelable<android.app.Person>(Notification.EXTRA_CALL_PERSON)
+                    }
+                    callerName = person?.name?.toString()?.trim() ?: ""
+                } catch (_: Exception) {
+                }
+            }
+            if (callerName.isEmpty()) {
+                callerName = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
+            }
+            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+            val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim() ?: ""
+            val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
+            val combined = "$callerName $text $subText $bigText".trim()
+            val combinedLow = combined.lowercase()
+
+            var extractedNumber = ""
+            val m = PHONE_NUMBER_REGEX.matcher(combined)
+            if (m.find()) {
+                extractedNumber = m.group(1)?.trim() ?: ""
+            }
+
+            // Ignore generic non-call placeholders
+            if (callerName.equals("incoming call", true) || callerName.equals("ongoing call", true)) {
+                callerName = ""
+            }
+
+            val hasAnswerAction = notif.actions?.any {
+                val t = it.title?.toString()?.lowercase() ?: ""
+                t.contains("answer") || t.contains("accept")
+            } == true
+            val dirHint = when {
+                combinedLow.contains("dialing") || combinedLow.contains("calling") || combinedLow.contains("outgoing") -> "outgoing"
+                combinedLow.contains("incoming") || hasAnswerAction -> "incoming"
+                else -> ""
+            }
+            if (callerName.isNotEmpty() || extractedNumber.isNotEmpty() || dirHint.isNotEmpty()) {
+                PhoneCallMonitor.updateCallerIdentityFromNotification(
+                    context = context.applicationContext,
+                    name = callerName,
+                    number = extractedNumber,
+                    directionHint = dirHint
+                )
+            }
+            return true
+        }
+
         private val ALLOWED_SMS_PACKAGES = setOf(
             "com.google.android.apps.messaging",
             "com.android.mms",
@@ -105,11 +172,21 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             "com.sonyericsson.conversations"
         )
 
-        private val IGNORED_PACKAGES = setOf(
-            "android",
-            "com.android.systemui",
-            "com.android.providers.downloads"
+        private val DIALER_PACKAGES = setOf(
+            "com.google.android.dialer",
+            "com.android.incallui",
+            "com.android.dialer",
+            "com.oplus.dialer",
+            "com.coloros.dialer",
+            "com.oneplus.dialer",
+            "com.realme.dialer",
+            "com.samsung.android.incallui",
+            "com.samsung.android.dialer",
+            "com.miui.dialer",
+            "com.android.server.telecom"
         )
+
+        private val PHONE_NUMBER_REGEX = Pattern.compile("(\\+?\\d[\\d\\s\\-()]{5,18}\\d)")
 
         private val OTP_KEYWORD_PATTERN = Pattern.compile(
             "\\b(otp|one[\\s-]?time[\\s-]?pass(?:word|code)?|verification[\\s-]?code|" +
@@ -532,7 +609,10 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             return
         }
 
-        val parsed = parseNotification(sbn) ?: return
+        val parsed = parseNotification(sbn)
+        // Inspect CATEGORY_CALL & dialer ongoing notifications BEFORE skipping ongoing flags!
+        handleCallNotificationIfMatch(applicationContext, sbn)
+        if (parsed == null) return
         val notification = sbn.notification ?: return
         val flags = notification.flags
 

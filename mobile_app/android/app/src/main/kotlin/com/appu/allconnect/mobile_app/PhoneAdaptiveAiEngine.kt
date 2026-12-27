@@ -114,6 +114,24 @@ object PhoneAdaptiveAiEngine {
     @Volatile var callOrCameraActive: Boolean = false; private set
     @Volatile var overnightDeepSleep: Boolean = false; private set
     @Volatile var lastTrimReason: String = ""; private set
+    @Volatile var hardwarePerfTier: String = "mid"; private set
+    @Volatile var oemKillerAggressiveness: String = "normal"; private set
+    @Volatile var syncedPerformanceMode: String = "balanced"; private set
+
+    fun updateHardwareProfile(perfTier: String, oemAggressiveness: String) {
+        val pt = perfTier.trim().lowercase(Locale.US)
+        if (pt in setOf("low", "mid", "high")) {
+            hardwarePerfTier = pt
+        }
+        oemKillerAggressiveness = if (oemAggressiveness.equals("high", ignoreCase = true)) "high" else "normal"
+    }
+
+    fun updateSyncedPerformanceMode(mode: String) {
+        val m = mode.trim().lowercase(Locale.US)
+        if (m in setOf("quiet", "balanced", "performance")) {
+            syncedPerformanceMode = m
+        }
+    }
     @Volatile private var nrOverrideActive: Boolean = false
     @Volatile private var externalCameraOpenCount: Int = 0
     @Volatile private var proxNear: Boolean = false
@@ -806,6 +824,9 @@ object PhoneAdaptiveAiEngine {
             "call_camera_shield_active" to callOrCameraActive,
             "overnight_deep_sleep" to overnightDeepSleep,
             "last_trim_reason" to lastTrimReason,
+            "hardware_perf_tier" to hardwarePerfTier,
+            "oem_killer_aggressiveness" to oemKillerAggressiveness,
+            "synced_performance_mode" to syncedPerformanceMode,
             "options" to opts
         )
     }

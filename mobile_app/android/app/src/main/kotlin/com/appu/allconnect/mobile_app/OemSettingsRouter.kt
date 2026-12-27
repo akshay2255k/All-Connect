@@ -15,6 +15,25 @@ object OemSettingsRouter {
 
     fun manufacturer(): String = (Build.MANUFACTURER ?: "").trim().lowercase(Locale.US)
 
+    fun getOemBackgroundGuide(): String {
+        val m = manufacturer()
+        val b = (Build.BRAND ?: "").trim().lowercase(Locale.US)
+        return when {
+            m.contains("realme") || m.contains("oppo") || b.contains("realme") || b.contains("oppo") ->
+                "ColorOS: Enable Auto-Launch & Allow Background Activity in App Info → Battery usage"
+            m.contains("oneplus") || b.contains("oneplus") ->
+                "OxygenOS: Enable Allow Auto-Launch & Allow Background Activity in Battery optimization"
+            m.contains("xiaomi") || m.contains("redmi") || m.contains("poco") || b.contains("xiaomi") ->
+                "HyperOS/MIUI: Enable Autostart and set Battery Saver to No Restrictions"
+            m.contains("samsung") ->
+                "OneUI: Add All Connect to Never Sleeping Apps in Battery & Device Care"
+            m.contains("vivo") || m.contains("iqoo") ->
+                "Funtouch/OriginOS: Enable High Background Power Consumption & Autostart in iManager"
+            else ->
+                "Stock Android: Keep Battery Usage set to Unrestricted for 24/7 background sync"
+        }
+    }
+
     private fun tryStart(context: Context, intent: Intent): Boolean {
         return try {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

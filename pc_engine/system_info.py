@@ -11,6 +11,52 @@ from PIL import Image, ImageOps
 SPI_GETDESKWALLPAPER = 0x0073
 
 
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_byte),
+        ("BatteryFlag", ctypes.c_byte),
+        ("BatteryLifePercent", ctypes.c_byte),
+        ("SystemStatusFlag", ctypes.c_byte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
+def get_system_power_form_factor() -> dict:
+    """Real Desktop vs Laptop probe via Win32 GetSystemPowerStatus (BatteryFlag != 128)."""
+    has_battery = False
+    on_ac = True
+    if sys.platform == "win32":
+        try:
+            sps = _SYSTEM_POWER_STATUS()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+                flag = int(sps.BatteryFlag) & 0xFF
+                ac = int(sps.ACLineStatus) & 0xFF
+                if ac in (0, 1):
+                    on_ac = ac == 1
+                if flag != 255:
+                    has_battery = (flag & 128) == 0
+                    return {
+                        "has_battery": has_battery,
+                        "on_ac": on_ac,
+                        "form_factor": "laptop" if has_battery else "desktop",
+                    }
+        except Exception:
+            pass
+    try:
+        battery = psutil.sensors_battery()
+        if battery is not None:
+            has_battery = True
+            on_ac = bool(battery.power_plugged)
+    except Exception:
+        pass
+    return {
+        "has_battery": has_battery,
+        "on_ac": on_ac,
+        "form_factor": "laptop" if has_battery else "desktop",
+    }
+
+
 def get_laptop_battery_info() -> dict:
     """ ."""
     try:

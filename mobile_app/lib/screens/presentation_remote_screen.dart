@@ -154,11 +154,12 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
       appBar: LiquidGlassAppBar(
         title: 'Presentation Remote',
         actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(20),
-              onTap: _togglePointerMode,
+          if (widget.connection.isPhoneFeatureVisible('gyro_air_pointer'))
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(20),
+                onTap: _togglePointerMode,
               child: Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 11,
@@ -197,12 +198,12 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                             ? const Color(0xFF00D2B8)
                             : const Color(0xFFFCA5A5),
                       ),
-                    ),
-                  ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
         ],
       ),
       body: SafeArea(

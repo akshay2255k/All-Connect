@@ -69,6 +69,16 @@ hiddenimports = [
     "cryptography",
     "win32service",
     "win32timezone",
+    "winrt.windows.devices.bluetooth",
+    "winrt.windows.devices.bluetooth.rfcomm",
+    "winrt.windows.devices.enumeration",
+    "winrt.windows.devices.radios",
+    "winrt.windows.networking",
+    "winrt.windows.networking.sockets",
+    "winrt.windows.applicationmodel.calls",
+    "winrt.windows.media.audio",
+    "winrt.windows.security.cryptography",
+    "winrt.windows.storage.streams",
 ]
 
 for pkg in ("sounddevice", "_sounddevice_data", "numpy", "winrt"):

@@ -39,15 +39,204 @@ VALID_PERF_MODES: tuple[str, ...] = ("quiet", "balanced", "performance")
 
 _OEM_AUDIO_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Acer TrueHarmony", ("trueharmony", "acerartaimmx")),
+    ("Acer PurifiedVoice", ("purifiedvoice", "purified voice")),
     ("Dolby Atmos", ("dolby", "dax3", "dolbyatmos", "dolbydax")),
-    ("DTS:X Ultra", ("dts", "dtsx", "dtsapo")),
+    ("DTS:X Ultra", ("dts", "dtsx", "dtsapo", "dts sound")),
     ("Realtek Audio Console", ("realtek", "rtkaudio", "rtkaud", "ravbg64")),
     ("Dell Waves MaxxAudio", ("waves", "maxxaudio")),
     ("Nahimic", ("nahimic", "a-volute")),
-    ("HP Bang & Olufsen", ("bang & olufsen", "b&o", "hpaudio")),
+    ("HP Bang & Olufsen", ("bang & olufsen", "b&o", "hpaudio", "hp audio")),
     ("ASUS Sonic Studio", ("sonic studio", "sonicstudio")),
     ("Harman Kardon", ("harman", "kardon")),
+    ("Intel SST", ("intcaudiobus", "intel smart sound", "intel sst")),
 )
+
+
+def normalize_oem_brand(manufacturer: str) -> str:
+    """Normalizes raw BIOS SystemManufacturer strings to canonical PC brands."""
+    low = str(manufacturer or "").strip().lower()
+    if not low:
+        return "Custom/Other"
+    if "hewlett-packard" in low or low == "hp" or low.startswith("hp ") or "hp inc" in low:
+        return "HP"
+    if "acer" in low:
+        return "Acer"
+    if "micro-star" in low or low == "msi" or "msi " in low:
+        return "MSI"
+    if "dell" in low or "alienware" in low:
+        return "Dell"
+    if "lenovo" in low:
+        return "Lenovo"
+    if "asus" in low or "asustek" in low or "rog" in low:
+        return "ASUS"
+    if "microsoft" in low or "surface" in low:
+        return "Microsoft"
+    if "gigabyte" in low or "aorus" in low:
+        return "Gigabyte"
+    return "Custom/Other"
+
+
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_byte),
+        ("BatteryFlag", ctypes.c_byte),
+        ("BatteryLifePercent", ctypes.c_byte),
+        ("SystemStatusFlag", ctypes.c_byte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
+def _probe_has_battery() -> bool:
+    """Detects real battery presence via Win32 GetSystemPowerStatus (BatteryFlag != 128)."""
+    if sys.platform == "win32":
+        try:
+            sps = _SYSTEM_POWER_STATUS()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+                flag = int(sps.BatteryFlag) & 0xFF
+                if flag != 255:
+                    return (flag & 128) == 0
+        except Exception:
+            pass
+    try:
+        import psutil
+
+        return psutil.sensors_battery() is not None
+    except Exception:
+        return False
+
+
+def _probe_display_geometry() -> dict[str, int]:
+    """Reads primary monitor pixel dimensions and Windows DPI scale percentage safely."""
+    screen_w = 1920
+    screen_h = 1080
+    dpi_pct = 100
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.windll.user32
+            sw = int(user32.GetSystemMetrics(0) or 0)
+            sh = int(user32.GetSystemMetrics(1) or 0)
+            if sw >= 640 and sh >= 480:
+                screen_w, screen_h = sw, sh
+            dpi = 96
+            if hasattr(user32, "GetDpiForSystem"):
+                d = int(user32.GetDpiForSystem() or 0)
+                if 72 <= d <= 384:
+                    dpi = d
+            else:
+                gdi32 = ctypes.windll.gdi32
+                hdc = user32.GetDC(0)
+                if hdc:
+                    try:
+                        d = int(gdi32.GetDeviceCaps(hdc, 88) or 96)
+                        if 72 <= d <= 384:
+                            dpi = d
+                    finally:
+                        user32.ReleaseDC(0, hdc)
+            dpi_pct = int(round((dpi / 96.0) * 100.0 / 25.0) * 25)
+            dpi_pct = max(100, min(250, dpi_pct))
+        except Exception:
+            pass
+    return {"screen_w": screen_w, "screen_h": screen_h, "dpi_scale_pct": dpi_pct}
+
+
+def compute_pc_feature_visibility(
+    pc: dict[str, Any] | None,
+    phone: dict[str, Any] | None = None,
+    opt_tier: str = "balanced",
+) -> dict[str, Any]:
+    """
+    Deterministic Universal PC Feature Hide/Unhide map derived from REAL hardware/OEM probes
+    and synced phone capabilities. Works identically on laptops, desktops, and tablets.
+    """
+    pc_d = pc if isinstance(pc, dict) else {}
+    ph_d = phone if isinstance(phone, dict) else {}
+    ph_vis = ph_d.get("phone_feature_visibility") if isinstance(ph_d.get("phone_feature_visibility"), dict) else {}
+
+    has_battery = bool(pc_d.get("has_battery", True))
+    has_pc_bt = bool(pc_d.get("has_pc_bluetooth", True))
+    has_pc_wifi = bool(pc_d.get("has_pc_wifi", True))
+    ram_mb = int(pc_d.get("ram_mb", 8192) or 8192)
+    ram_gb = float(pc_d.get("total_ram_gb") or round(ram_mb / 1024.0, 1))
+    has_dgpu = bool(pc_d.get("has_dedicated_gpu", False))
+    oem_brand = str(pc_d.get("oem_brand") or normalize_oem_brand(str(pc_d.get("manufacturer", ""))))
+
+    # Phone telephony coordination (defaults visible until a tablet explicitly reports no SIM/telephony)
+    phone_has_tel = True
+    if ph_d:
+        if "calls_and_sms" in ph_vis:
+            phone_has_tel = bool(ph_vis["calls_and_sms"])
+        elif "has_telephony" in ph_d:
+            phone_has_tel = bool(ph_d["has_telephony"])
+    phone_bt_ok = bool(ph_d.get("bluetooth_supported", True)) if ph_d else True
+    phone_ram_low = str(ph_d.get("performance_tier", "")).lower() == "low"
+    phone_mirror_4k_ok = bool(ph_vis.get("mirror_4k_allowed", not phone_ram_low))
+
+    mirror_4k_tier = bool((ram_gb >= 8.0 or has_dgpu) and phone_mirror_4k_ok)
+    if ram_gb <= 6.0 and not has_dgpu:
+        default_mirror_tier = "720p" if ram_gb <= 4.5 else "1080p"
+    elif has_dgpu and ram_gb >= 12.0 and phone_mirror_4k_ok:
+        default_mirror_tier = "4k"
+    else:
+        default_mirror_tier = "1080p"
+
+    heavy_glass_blur = bool((opt_tier != "eco") and (ram_gb > 6.0 or has_dgpu))
+
+    visibility: dict[str, Any] = {
+        "laptop_battery_alerts": has_battery,
+        "smart_power_display_profile": has_battery,
+        "bluetooth_features": has_pc_bt,
+        "offline_bt_hotspot": has_pc_bt,
+        "bt_call_audio": bool(has_pc_bt and phone_bt_ok and phone_has_tel),
+        "bt_media_audio": has_pc_bt,
+        "walk_away_bt_lock": has_pc_bt,
+        "wifi_lan_features": has_pc_wifi,
+        "mirror_4k_tier": mirror_4k_tier,
+        "default_mirror_tier": default_mirror_tier,
+        "heavy_glass_blur": heavy_glass_blur,
+        "calls_tab": phone_has_tel,
+        "sms_tab": phone_has_tel,
+    }
+
+    auto_applied: list[str] = []
+    hidden: list[dict[str, str]] = []
+    form_label = "Laptop" if has_battery else "Desktop PC"
+    if has_dgpu and ram_gb >= 12.0 and opt_tier == "ultra":
+        auto_applied.append(f"{oem_brand} RTX/Dedicated GPU {form_label} → 4K Ultra + Glass UI unlocked")
+    elif not has_dgpu and ram_gb <= 6.0:
+        auto_applied.append(f"{oem_brand} Eco {form_label} ({ram_gb:.0f} GB RAM) → Blur reduced, default mirror {default_mirror_tier.upper()}")
+    else:
+        auto_applied.append(f"{oem_brand} {form_label} ({ram_gb:.0f} GB RAM) → Balanced {default_mirror_tier.upper()} profile active")
+
+    if not has_battery:
+        hidden.append({"key": "laptop_battery_alerts", "label": "Laptop Battery Health Alerts", "reason": "Desktop PC detected (no internal battery)"})
+        hidden.append({"key": "smart_power_display_profile", "label": "AC/Battery Display Profile", "reason": "Desktop PC always runs on AC power"})
+        auto_applied.append("Desktop PC detected → Battery alerts auto-hidden")
+    if not has_pc_bt:
+        hidden.append({"key": "bluetooth_features", "label": "Bluetooth Audio, Hotspot & Walk-Away Lock", "reason": "No Bluetooth adapter detected on this PC"})
+        auto_applied.append("No PC Bluetooth adapter → Bluetooth controls auto-hidden")
+    if not phone_has_tel:
+        hidden.append({"key": "calls_tab", "label": "Calls & SMS Tabs", "reason": "Connected Android device has no cellular telephony (Wi-Fi tablet)"})
+        auto_applied.append("Wi-Fi Android tablet detected → Calls & SMS auto-hidden")
+    if not heavy_glass_blur:
+        hidden.append({"key": "heavy_glass_blur", "label": "Heavy Glass Backdrop Blur", "reason": f"Auto-disabled on {opt_tier.upper()} / {ram_gb:.0f} GB RAM tier for smooth 60 FPS"})
+    if not mirror_4k_tier:
+        hidden.append({"key": "mirror_4k_tier", "label": "4K Ultra Mirroring Tier", "reason": "Capped below 4K to protect low-RAM device smoothness"})
+
+    oem_audio = pc_d.get("oem_audio_stacks")
+    if isinstance(oem_audio, list) and oem_audio:
+        auto_applied.append(f"OEM Audio detected ({', '.join(str(x) for x in oem_audio[:2])}) → Shared-mode safe call routing")
+
+    ph_aggr = str(ph_d.get("oem_killer_aggressiveness") or "").lower()
+    ph_mfg = str(ph_d.get("manufacturer") or "").strip()
+    if ph_aggr == "high" and ph_mfg:
+        auto_applied.append(f"{ph_mfg} aggressive ROM detected → Tuned KeepAlive persistence guard active")
+
+    return {
+        "visibility": visibility,
+        "auto_applied": auto_applied,
+        "hidden_features": hidden,
+    }
 
 _GAME_PROCESS_HINTS: tuple[str, ...] = (
     "valorant",
@@ -463,8 +652,18 @@ def _probe_pc_gpu() -> dict[str, Any]:
         if any(m in g.lower() for m in ded_markers):
             primary_gpu = g
             break
+    pg_low = primary_gpu.lower()
+    if any(t in pg_low for t in ("nvidia", "geforce", "rtx", "gtx", "quadro")):
+        gpu_vendor = "nvidia"
+    elif any(t in pg_low for t in ("amd", "radeon", "rx ")):
+        gpu_vendor = "amd"
+    elif any(t in pg_low for t in ("intel", "uhd", "iris", "arc ")):
+        gpu_vendor = "intel"
+    else:
+        gpu_vendor = "unknown"
     return {
         "gpu_name": primary_gpu,
+        "gpu_vendor": gpu_vendor,
         "gpus": gpus,
         "has_dedicated_gpu": has_dedicated,
         "gpu_tier": gpu_tier,
@@ -632,11 +831,14 @@ def scan_pc_profile() -> dict[str, Any]:
         )
 
     oem_audio = _detect_oem_audio_stacks(manufacturer)
+    oem_brand = normalize_oem_brand(manufacturer)
+    has_battery = _probe_has_battery()
     has_bt = _detect_has_pc_bluetooth()
     has_wifi = _detect_has_pc_wifi()
     vlc_path = find_vlc_exe()
     adb_path = find_adb_exe()
     ram_mb = _get_pc_ram_mb()
+    total_ram_gb = round(ram_mb / 1024.0, 1) if ram_mb > 0 else 0.0
     cpu_cores = os.cpu_count() or 4
     cpu_physical = cpu_cores
     try:
@@ -647,13 +849,17 @@ def scan_pc_profile() -> dict[str, Any]:
         pass
     gpu_info = _probe_pc_gpu()
     refresh_hz = _get_display_refresh_hz()
+    disp = _probe_display_geometry()
 
     return {
         "os_label": os_label,
         "windows_build": build,
         "is_windows_11": is_win11,
         "manufacturer": manufacturer or "Windows PC",
+        "oem_brand": oem_brand,
         "model": model or "",
+        "has_battery": has_battery,
+        "form_factor": "laptop" if has_battery else "desktop",
         "oem_audio_stacks": oem_audio,
         "has_pc_bluetooth": has_bt,
         "has_pc_wifi": has_wifi,
@@ -662,12 +868,17 @@ def scan_pc_profile() -> dict[str, Any]:
         "has_adb": bool(adb_path),
         "adb_path": adb_path,
         "ram_mb": ram_mb,
+        "total_ram_gb": total_ram_gb,
         "cpu_cores": cpu_cores,
         "cpu_physical": cpu_physical,
         "gpu_name": gpu_info["gpu_name"],
+        "gpu_vendor": gpu_info["gpu_vendor"],
         "has_dedicated_gpu": gpu_info["has_dedicated_gpu"],
         "gpu_tier": gpu_info["gpu_tier"],
         "refresh_hz": refresh_hz,
+        "screen_w": disp["screen_w"],
+        "screen_h": disp["screen_h"],
+        "dpi_scale_pct": disp["dpi_scale_pct"],
         "scanned_at": int(time.time()),
     }
 
@@ -765,7 +976,9 @@ class AdaptiveAiProfiler:
             "smart_link_action_assistant": True,
             "media_auto_handoff": True,
             "storage_cache_auto_cleaner": True,
+            "call_ai_clear_voice": True,
         }
+        self._missed_call_reminders: list[dict[str, Any]] = []
 
         # Live context flags
         self._game_mode_active: bool = False
@@ -1009,6 +1222,41 @@ class AdaptiveAiProfiler:
                     self.log_decision("media", "Media Auto-Handoff → Resumed laptop media after call ended")
                     return "resume"
             return "none"
+
+    def get_contextual_quick_reply(self) -> str:
+        """Context-aware 1-click SMS decline reply based on current AI focus mode."""
+        with self._lock:
+            if self._game_mode_active:
+                return "In a game right now, I'll call you back shortly!"
+            if self._meeting_mode_active or self._screen_share_active:
+                return "In a meeting right now, I'll call you back soon."
+            if self._coding_focus_active:
+                return "Busy working on my laptop right now — will call back soon!"
+            if self._cinema_mode_active:
+                return "Busy right now, can I call you back in a bit?"
+            return "Can't talk right now. I'll call you back shortly!"
+
+    def queue_missed_call_reminder(self, name: str, number: str) -> None:
+        with self._lock:
+            self._missed_call_reminders.append(
+                {
+                    "name": str(name or "").strip() or str(number or "Caller"),
+                    "number": str(number or "").strip(),
+                    "ts": int(time.time()),
+                }
+            )
+            if len(self._missed_call_reminders) > 20:
+                del self._missed_call_reminders[:-20]
+            self.log_decision("calls", f"Missed-call reminder queued for {name or number}")
+
+    def pop_ready_missed_calls(self) -> list[dict[str, Any]]:
+        with self._lock:
+            in_quiet = self._game_mode_active or self._meeting_mode_active or self._screen_share_active
+            if in_quiet or not self._missed_call_reminders:
+                return []
+            out = list(self._missed_call_reminders)
+            self._missed_call_reminders.clear()
+            return out
 
     def run_storage_cache_cleanup(
         self,
@@ -1517,6 +1765,9 @@ class AdaptiveAiProfiler:
         with self._lock:
             return {
                 "profile": dict(self._combined),
+                "pc_feature_visibility": dict(self._combined.get("pc_feature_visibility") or {}),
+                "auto_applied_optimizations": list(self._combined.get("auto_applied_optimizations") or []),
+                "hidden_features": list(self._combined.get("hidden_features") or []),
                 "performance": self.get_performance_state(),
                 "options": dict(self._options),
                 "context": self.get_context_state(),
@@ -1524,9 +1775,17 @@ class AdaptiveAiProfiler:
                 "timeline": self.get_timeline(),
             }
 
+    def get_pc_feature_visibility(self) -> dict[str, Any]:
+        with self._lock:
+            vis = self._combined.get("pc_feature_visibility")
+            if isinstance(vis, dict) and vis:
+                return dict(vis)
+            return dict(compute_pc_feature_visibility(self._pc_profile, self._phone_caps, "balanced")["visibility"])
+
     def get_sync_summary(self) -> dict[str, Any]:
         """Compact summary pushed to Mobile in welcome/auth_ok/heartbeat_ack."""
         with self._lock:
+            vis = self._combined.get("pc_feature_visibility") or {}
             return {
                 "auto": self._performance_auto,
                 "manual_mode": self._manual_performance_mode,
@@ -1537,6 +1796,10 @@ class AdaptiveAiProfiler:
                 "phone_eta_to_80_min": self.ml.battery_eta.predict("phone").get("phone_eta_to_80_min"),
                 "laptop_eta_to_80_min": self.ml.battery_eta.predict("laptop").get("laptop_eta_to_80_min"),
                 "drop_risk_score": self.ml.network_drop.summary().get("drop_risk_score", 0.0),
+                "pc_has_battery": bool(self._pc_profile.get("has_battery", True)),
+                "pc_has_bluetooth": bool(self._pc_profile.get("has_pc_bluetooth", True)),
+                "pc_tier": str((self._combined.get("optimization_plan") or {}).get("tier", "balanced")),
+                "pc_mirror_4k_tier": bool(vis.get("mirror_4k_tier", True)),
             }
 
     def _compute_effective_perf_mode_locked(self) -> str:
@@ -1633,7 +1896,10 @@ class AdaptiveAiProfiler:
         else:
             opt_tier = "balanced"
 
-        ui_blur_enabled = (opt_tier != "eco") and (not low_battery) and (cpu_pct <= 80.0)
+        compat = compute_pc_feature_visibility(pc, phone, opt_tier)
+        pc_vis = compat["visibility"]
+        ui_blur_enabled = bool(pc_vis["heavy_glass_blur"]) and (not low_battery) and (cpu_pct <= 80.0)
+        pc_vis["heavy_glass_blur"] = ui_blur_enabled
         poll_interval_ms = 4000 if (eff == "quiet" or self._deep_idle_active) else (
             1500 if eff == "performance" else 2200
         )
@@ -1698,6 +1964,9 @@ class AdaptiveAiProfiler:
             "pc": pc,
             "phone": phone,
             "availability": availability,
+            "pc_feature_visibility": pc_vis,
+            "auto_applied_optimizations": compat["auto_applied"],
+            "hidden_features": compat["hidden_features"],
             "auto_enabled_count": auto_enabled,
             "fallbacks": fallbacks,
             "optimization_plan": optimization_plan,

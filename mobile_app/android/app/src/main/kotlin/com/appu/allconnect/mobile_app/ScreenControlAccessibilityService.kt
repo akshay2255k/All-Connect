@@ -31,6 +31,21 @@ class ScreenControlAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: ScreenControlAccessibilityService? = null
 
+        fun disableServiceNow(): Boolean {
+            val svc = instance ?: return false
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    svc.disableSelf()
+                    instance = null
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+
         fun isEnabled(context: Context): Boolean {
             return try {
                 val enabled = Settings.Secure.getString(

@@ -8,7 +8,9 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -17,8 +19,11 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Activation.h>
+#include <winrt/Windows.ApplicationModel.Calls.h>
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.ApplicationModel.DataTransfer.ShareTarget.h>
+#include <winrt/Windows.Devices.Bluetooth.h>
+#include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 
@@ -275,6 +280,187 @@ fs::path GetShareTempFolder() {
     return dir;
 }
 
+std::string ToLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string StripHexMac(std::string s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (std::isxdigit(c)) out.push_back(static_cast<char>(std::toupper(c)));
+    }
+    return out;
+}
+
+int HandleHfpBridgeCli(const std::vector<std::wstring>& args, bool connectMode) {
+    std::wstring targetW;
+    std::wstring outPathW;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--target" && i + 1 < args.size()) {
+            targetW = args[++i];
+        } else if (args[i] == L"--out" && i + 1 < args.size()) {
+            outPathW = args[++i];
+        }
+    }
+
+    std::string targetUtf8 = WideToUtf8(targetW);
+    std::string targetLow = ToLowerAscii(targetUtf8);
+    std::string targetMac = StripHexMac(targetUtf8);
+    if (targetMac.size() != 12) targetMac.clear();
+
+    bool ok = false;
+    bool transportReady = false;
+    bool nativeActive = false;
+    bool isRegistered = false;
+    int accessStatus = -1;
+    int routingStatus = -1;
+    int errorHr = 0;
+    std::string matchedName;
+    std::string matchedId;
+    std::string message;
+    std::vector<std::string> foundNames;
+
+    try {
+        using namespace winrt::Windows::ApplicationModel::Calls;
+        using namespace winrt::Windows::Devices::Enumeration;
+
+        auto selector = PhoneLineTransportDevice::GetDeviceSelector(PhoneLineTransport::Bluetooth);
+        auto devs = DeviceInformation::FindAllAsync(selector).get();
+
+        DeviceInformation chosen{nullptr};
+        for (auto const& d : devs) {
+            std::string dName = WideToUtf8(std::wstring(d.Name().c_str()));
+            std::string dId = WideToUtf8(std::wstring(d.Id().c_str()));
+            foundNames.push_back(dName);
+            std::string dNameLow = ToLowerAscii(dName);
+            std::string dIdUpper = StripHexMac(dId);
+
+            if (!targetMac.empty() && dIdUpper.find(targetMac) != std::string::npos) {
+                chosen = d;
+                break;
+            }
+            if (!targetLow.empty() && (dNameLow.find(targetLow) != std::string::npos || targetLow.find(dNameLow) != std::string::npos)) {
+                chosen = d;
+                break;
+            }
+        }
+        if (!chosen && devs.Size() > 0) {
+            // Token match fallback
+            std::istringstream iss(targetLow);
+            std::string tok;
+            std::vector<std::string> tokens;
+            while (iss >> tok) {
+                if (tok.size() >= 3) tokens.push_back(tok);
+            }
+            for (auto const& d : devs) {
+                std::string dNameLow = ToLowerAscii(WideToUtf8(std::wstring(d.Name().c_str())));
+                for (auto const& t : tokens) {
+                    if (dNameLow.find(t) != std::string::npos) {
+                        chosen = d;
+                        break;
+                    }
+                }
+                if (chosen) break;
+            }
+        }
+        if (!chosen && targetLow.empty() && devs.Size() > 0) {
+            chosen = devs.GetAt(0);
+        }
+
+        if (!chosen) {
+            message = devs.Size() == 0
+                ? "No Bluetooth Hands-Free phone transport devices found on Windows."
+                : ("Paired phone not found among HFP transports (target=" + targetUtf8 + ").");
+        } else {
+            matchedName = WideToUtf8(std::wstring(chosen.Name().c_str()));
+            matchedId = WideToUtf8(std::wstring(chosen.Id().c_str()));
+            auto transport = PhoneLineTransportDevice::FromId(chosen.Id());
+            if (!transport) {
+                message = "PhoneLineTransportDevice::FromId returned null.";
+            } else {
+                transportReady = true;
+                auto acc = transport.RequestAccessAsync().get();
+                accessStatus = static_cast<int>(acc);
+                routingStatus = static_cast<int>(transport.AudioRoutingStatus());
+                try {
+                    isRegistered = transport.IsRegistered();
+                } catch (...) {
+                    isRegistered = false;
+                }
+                if (connectMode) {
+                    if (accessStatus == 1) {  // Allowed
+                        if (!isRegistered) {
+                            try {
+                                transport.RegisterApp();
+                                isRegistered = transport.IsRegistered();
+                            } catch (const winrt::hresult_error& regEx) {
+                                errorHr = static_cast<int>(regEx.code().value);
+                                message = "RegisterApp failed: " + WideToUtf8(std::wstring(regEx.message().c_str()));
+                            }
+                        }
+                        try {
+                            nativeActive = transport.ConnectAsync().get();
+                            routingStatus = static_cast<int>(transport.AudioRoutingStatus());
+                            ok = nativeActive || (routingStatus == 1 && isRegistered);
+                            if (ok) {
+                                message = "Native Windows 11 HFP active for " + matchedName;
+                            } else if (message.empty()) {
+                                message = "ConnectAsync returned false for " + matchedName;
+                            }
+                        } catch (const winrt::hresult_error& connEx) {
+                            errorHr = static_cast<int>(connEx.code().value);
+                            message = "ConnectAsync failed: " + WideToUtf8(std::wstring(connEx.message().c_str()));
+                        }
+                    } else {
+                        message = "Bluetooth Phone Call access not granted (DeviceAccessStatus=" + std::to_string(accessStatus) + ").";
+                    }
+                } else {
+                    ok = (accessStatus == 1);
+                    message = "HFP status checked for " + matchedName;
+                }
+            }
+        }
+    } catch (const winrt::hresult_error& ex) {
+        errorHr = static_cast<int>(ex.code().value);
+        message = "WinRT HFP error: " + WideToUtf8(std::wstring(ex.message().c_str()));
+    } catch (const std::exception& ex) {
+        message = std::string("HFP exception: ") + ex.what();
+    } catch (...) {
+        message = "Unknown HFP bridge error.";
+    }
+
+    std::ostringstream oss;
+    oss << "{"
+        << "\"ok\":" << (ok ? "true" : "false") << ","
+        << "\"packaged\":true,"
+        << "\"transport_ready\":" << (transportReady ? "true" : "false") << ","
+        << "\"native_win_hfp_active\":" << (nativeActive ? "true" : "false") << ","
+        << "\"device_name\":\"" << JsonEscape(matchedName) << "\","
+        << "\"device_id\":\"" << JsonEscape(matchedId) << "\","
+        << "\"access_status\":" << accessStatus << ","
+        << "\"is_registered\":" << (isRegistered ? "true" : "false") << ","
+        << "\"audio_routing_status\":" << routingStatus << ","
+        << "\"error_hr\":" << errorHr << ","
+        << "\"message\":\"" << JsonEscape(message) << "\","
+        << "\"found_devices\":[";
+    for (size_t i = 0; i < foundNames.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << JsonEscape(foundNames[i]) << "\"";
+    }
+    oss << "]}";
+    std::string json = oss.str();
+
+    if (!outPathW.empty()) {
+        std::ofstream ofs(fs::path(outPathW), std::ios::out | std::ios::trunc | std::ios::binary);
+        if (ofs) {
+            ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+            ofs.close();
+        }
+    }
+    return ok ? 0 : 2;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
@@ -391,10 +577,24 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc > 1) {
-        std::vector<std::wstring> cliPaths;
+        std::vector<std::wstring> allArgs;
+        bool hfpConnect = false;
+        bool hfpStatus = false;
         for (int i = 1; i < argc; ++i) {
-            if (argv[i] && fs::exists(fs::path(argv[i]))) {
-                cliPaths.emplace_back(argv[i]);
+            if (!argv[i]) continue;
+            std::wstring a(argv[i]);
+            if (a == L"--hfp-connect") hfpConnect = true;
+            else if (a == L"--hfp-status") hfpStatus = true;
+            allArgs.push_back(a);
+        }
+        if (hfpConnect || hfpStatus) {
+            LocalFree(argv);
+            return HandleHfpBridgeCli(allArgs, hfpConnect);
+        }
+        std::vector<std::wstring> cliPaths;
+        for (const auto& a : allArgs) {
+            if (fs::exists(fs::path(a))) {
+                cliPaths.emplace_back(a);
             }
         }
         LocalFree(argv);

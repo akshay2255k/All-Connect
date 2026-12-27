@@ -186,6 +186,7 @@ class AllConnectServer:
         )
         self.notifications = NotificationPopupManager(ipc_port=self.ipc_port)
         self.bt_audio = BluetoothAudioBridge()
+        self._hfp_status: dict = {}
         self.call_audio = CallAudioBridge()
         self.companion_panel = CompanionPanelManager(ipc_port=ipc_port)
         self.multi_app = MultiAppManager(ipc_port=ipc_port, ws_port=self.port)
@@ -195,6 +196,20 @@ class AllConnectServer:
             else AdaptiveAiProfiler()
         )
         threading.Thread(target=self.adaptive_ai.rescan_pc, daemon=True).start()
+        try:
+            from system_setup import register_user_tel_protocol
+
+            threading.Thread(target=register_user_tel_protocol, daemon=True).start()
+        except Exception:
+            pass
+        try:
+            _cached_pc = self.adaptive_ai.get_profile().get("pc") or {}
+            self.call_audio.set_oem_audio_stacks(_cached_pc.get("oem_audio_stacks") or [])
+            self.call_audio.set_clear_voice_enabled(
+                bool(self.adaptive_ai.get_options().get("call_ai_clear_voice", True))
+            )
+        except Exception:
+            pass
         self.plugin_loader = PluginLoader(server=self)
         try:
             import additional_packs
@@ -308,6 +323,7 @@ class AllConnectServer:
         self.phone_contacts: list[dict] = []
         self.phone_call_log: list[dict] = []
         self.active_call: dict = self._default_active_call()
+        self._call_audio_handshake_until: float = 0.0
         self._bt_reconnect_backoff: float = 20.0
         self.phone_media_state: dict = {
             "has_session": False,
@@ -383,13 +399,17 @@ class AllConnectServer:
         if raw is not None:
             pass
 
+    def is_call_bt_locked(self) -> bool:
+        """STRICT Call-Time BT Lock: blocks A2DP/reconnect churn during any active call."""
+        return self.active_call.get("state") in ("ringing", "dialing", "active")
+
     async def _bt_auto_reconnect_loop(self) -> None:
         while True:
             try:
                 await asyncio.sleep(self._bt_reconnect_backoff)
                 if not self.security.paired_devices or not self.connected_clients:
                     continue
-                if self.active_call.get("state") in ("ringing", "active"):
+                if self.is_call_bt_locked():
                     continue
                 if self.bt_audio.is_active:
                     continue
@@ -409,8 +429,11 @@ class AllConnectServer:
     def _default_active_call(self) -> dict:
         return {
             "state": "idle",
+            "direction": "incoming",
+            "phase": "idle",
             "name": "",
             "number": "",
+            "ai_tag": "",
             "audio_on_pc": False,
             "muted": False,
             "output_device": "",
@@ -1046,40 +1069,53 @@ class AllConnectServer:
             try:
                 wl = "vlc_cinema" if self.vlc_cinema.state == "playing" else "normal"
                 await asyncio.to_thread(self.adaptive_ai.update_runtime_metrics, wl)
+                pc_vis = self.adaptive_ai.get_pc_feature_visibility()
+                try:
+                    _pc_info = self.adaptive_ai.get_profile().get("pc") or {}
+                    self.call_audio.set_oem_audio_stacks(_pc_info.get("oem_audio_stacks") or [])
+                except Exception:
+                    pass
+                if len(self._last_heartbeat_ts) > 64:
+                    active_ids = set(self.connected_clients.keys())
+                    self._last_heartbeat_ts = {
+                        k: v for k, v in self._last_heartbeat_ts.items() if k in active_ids
+                    }
                 if self.adaptive_ai.game_mode_active and self.companion_panel.is_open():
                     self.companion_panel.hide()
 
                 # Laptop -> Phone exact battery health alerts (20% drain; 70/80/90/100% charge)
-                bat_info = await asyncio.to_thread(get_laptop_battery_info)
-                lp_chg = bool(bat_info.get("is_charging", False))
-                new_pwr_prof = self.adaptive_ai.apply_power_state_check(lp_chg)
-                if new_pwr_prof is not None and self.mirror_quality_tier == "auto" and self.connected_clients:
-                    await self._forward_to_phone(
-                        {
-                            "action": "phone_control",
-                            "command": "set_mirror_quality",
-                            "tier": str(new_pwr_prof.get("tier", "auto")),
-                        }
-                    )
-                if self._is_feature_enabled("battery_alerts"):
-                    lp_pct = bat_info.get("battery_percent")
-                    if lp_pct is not None and int(lp_pct) > 0:
-                        pc_name = str(self.security.identity.get("device_name", "Laptop") or "Laptop")
-                        alerts = self.adaptive_ai.evaluate_laptop_battery(
-                            int(lp_pct), lp_chg, pc_name=pc_name
+                # Auto-skipped on Desktop PCs without an internal battery!
+                if pc_vis.get("laptop_battery_alerts", True):
+                    bat_info = await asyncio.to_thread(get_laptop_battery_info)
+                    lp_chg = bool(bat_info.get("is_charging", False))
+                    new_pwr_prof = self.adaptive_ai.apply_power_state_check(lp_chg)
+                    if new_pwr_prof is not None and self.mirror_quality_tier == "auto" and self.connected_clients:
+                        await self._forward_to_phone(
+                            {
+                                "action": "phone_control",
+                                "command": "set_mirror_quality",
+                                "tier": str(new_pwr_prof.get("tier", "auto")),
+                            }
                         )
-                        for alert in alerts:
-                            if self.connected_clients:
-                                await self._forward_to_phone(
-                                    {
-                                        "action": "laptop_battery_alert",
-                                        "threshold": alert["threshold"],
-                                        "percent": alert["percent"],
-                                        "is_charging": alert["is_charging"],
-                                        "title": alert["title"],
-                                        "body": alert["body"],
-                                    }
-                                )
+                    if self._is_feature_enabled("battery_alerts"):
+                        lp_pct = bat_info.get("battery_percent")
+                        if lp_pct is not None and int(lp_pct) > 0:
+                            pc_name = str(self.security.identity.get("device_name", "Laptop") or "Laptop")
+                            alerts = self.adaptive_ai.evaluate_laptop_battery(
+                                int(lp_pct), lp_chg, pc_name=pc_name
+                            )
+                            for alert in alerts:
+                                if self.connected_clients:
+                                    await self._forward_to_phone(
+                                        {
+                                            "action": "laptop_battery_alert",
+                                            "threshold": alert["threshold"],
+                                            "percent": alert["percent"],
+                                            "is_charging": alert["is_charging"],
+                                            "title": alert["title"],
+                                            "body": alert["body"],
+                                        }
+                                    )
 
                 # Deliver consolidated Missed-While-Away Smart Digest when focus mode ends
                 digest = self.adaptive_ai.pop_ready_digest()
@@ -1088,6 +1124,13 @@ class AllConnectServer:
                         app_name="All Connect Digest",
                         title=f"While You Were Focused ({digest['count']})",
                         text=digest["summary"],
+                        can_reply=False,
+                    )
+                for mc in self.adaptive_ai.pop_ready_missed_calls():
+                    self.notifications.show_notification(
+                        app_name="Missed Call",
+                        title=f"Call Back {mc['name']}",
+                        text=f"Missed call from {mc['number'] or mc['name']} while focused.",
                         can_reply=False,
                     )
 
@@ -1808,6 +1851,8 @@ class AllConnectServer:
                 opt_name = str(req.get("option", "")).strip()
                 opt_val = bool(req.get("enabled", False))
                 ok_opt, opts = self.adaptive_ai.set_option(opt_name, opt_val)
+                if opt_name == "call_ai_clear_voice":
+                    self.call_audio.set_clear_voice_enabled(opt_val)
                 resp = {"ok": ok_opt, "options": opts}
             elif action == "record_notification_feedback":
                 self.adaptive_ai.ml.notif_importance.record_feedback(
@@ -2060,11 +2105,6 @@ class AllConnectServer:
                     self._status_local_ip_cache = get_local_ip()
                     self._status_unlock_cache = self._get_unlock_status_summary()
                     self._status_cache_ts = now_st
-                    try:
-                        wl = "vlc_cinema" if self.vlc_cinema.state == "playing" else "normal"
-                        self.adaptive_ai.update_runtime_metrics(workload=wl)
-                    except Exception:
-                        pass
                 unlock_summary = self._status_unlock_cache
                 gw_mode = self._current_connection_mode()
                 cf_exe = getattr(self.global_tunnel, "cloudflared_exe", None)
@@ -2097,6 +2137,7 @@ class AllConnectServer:
                     "vcam_status": self.vcam.status(),
                     "vlc_cinema": self.vlc_cinema.status_summary(),
                     "unlock_status": unlock_summary,
+                    "hfp_status": dict(self._hfp_status),
                     "bt_connected": bt_conn,
                     "pc_bt_mac": self._pc_bt_mac,
                     "pc_bt_name": self._pc_bt_name,
@@ -2104,6 +2145,7 @@ class AllConnectServer:
                     "phone_bt_name": str(self.phone_state.get("phone_bt_name", "") or ""),
                     "bt_onboarding_verified": bool(self._bt_onboarding_verified),
                     "adaptive_profile": self.adaptive_ai.get_profile(),
+                    "pc_feature_visibility": self.adaptive_ai.get_pc_feature_visibility(),
                     "companion_panel_open": self.companion_panel.is_open(),
                     "mirror_quality_tier": self.mirror_quality_tier,
                     "mirror_live_fps": round(self.mirror_live_fps, 1),
@@ -2128,55 +2170,122 @@ class AllConnectServer:
                 elif not self.connected_clients:
                     resp = {"ok": False, "message": "Phone is offline"}
                 elif cmd == "answer_on_pc":
-                    self.notifications.dismiss_incoming_call()
+                    self._call_audio_handshake_until = time.monotonic() + 5.5
                     self.active_call["ignored"] = False
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "answer_on_pc"}
                     )
-                    await asyncio.sleep(0.45)
                     phone_name = self._combined_phone_bt_label()
-                    await self.bt_audio.try_winrt_bt_reconnect(
-                        mac=str(self.phone_state.get("phone_bt_mac", "")),
-                        name=phone_name,
-                        force=True,
+                    hfp_res = await self.bt_audio.ensure_windows_hfp_connected(
+                        phone_name,
+                        phone_bt_mac=str(self.phone_state.get("phone_bt_mac", "") or ""),
                     )
-                    ok_bridge, msg_bridge = await asyncio.to_thread(
-                        self.call_audio.start, phone_name
-                    )
-                    if not ok_bridge:
-                        await asyncio.sleep(0.6)
+                    self._hfp_status = dict(hfp_res) if isinstance(hfp_res, dict) else {}
+                    if isinstance(hfp_res, dict) and hfp_res.get("native_win_hfp_active"):
+                        from call_audio import _get_windows_default_audio_names
+                        defs = await asyncio.to_thread(_get_windows_default_audio_names)
+                        out_lbl = defs.get("comm_out") or defs.get("media_out") or "Windows Speakers"
+                        in_lbl = defs.get("comm_in") or defs.get("media_in") or "Windows Mic"
+                        self.active_call["state"] = "active"
+                        self.active_call["phase"] = "active"
+                        self.active_call["audio_on_pc"] = True
+                        self.active_call["output_device"] = out_lbl
+                        self.active_call["input_device"] = in_lbl
+                        self.phone_state["call_audio_on_pc"] = True
+                        self.phone_state["bt_call_audio_ready"] = True
+                        self.notifications.show_incoming_call(
+                            name=str(self.active_call.get("name") or "Active Call"),
+                            number=str(self.active_call.get("number") or ""),
+                            direction=str(self.active_call.get("direction") or "incoming"),
+                            phase="active",
+                            ts=int(self.active_call.get("started_ts") or time.time()),
+                            audio_on_pc=True,
+                            muted=bool(self.active_call.get("muted", False)),
+                            privacy_masked=bool(self.adaptive_ai.get_context_state().get("screen_share_active")),
+                        )
+                        resp = {
+                            "ok": True,
+                            "message": str(hfp_res.get("message") or "Native Windows 11 HFP Call Audio active"),
+                            "active_call": dict(self.active_call),
+                            "hfp_status": dict(self._hfp_status),
+                        }
+                    else:
+                        await asyncio.sleep(0.35)
                         ok_bridge, msg_bridge = await asyncio.to_thread(
                             self.call_audio.start, phone_name
                         )
-                    if ok_bridge:
-                        self.active_call["audio_on_pc"] = True
-                        self.active_call["output_device"] = (
-                            self.call_audio.output_device or "Laptop Speakers"
-                        )
-                        self.active_call["input_device"] = (
-                            self.call_audio.input_device or "Laptop Mic"
-                        )
-                        self.phone_state["call_audio_on_pc"] = True
-                        resp = {
-                            "ok": True,
-                            "message": msg_bridge,
-                            "active_call": dict(self.active_call),
-                        }
-                    else:
-                        await asyncio.to_thread(self.call_audio.stop)
+                        if ok_bridge:
+                            self.active_call["state"] = "active"
+                            self.active_call["phase"] = "active"
+                            self.active_call["audio_on_pc"] = True
+                            self.active_call["output_device"] = (
+                                self.call_audio.output_device or "Laptop Speakers"
+                            )
+                            self.active_call["input_device"] = (
+                                self.call_audio.input_device or "Laptop Mic"
+                            )
+                            self.phone_state["call_audio_on_pc"] = True
+                            self.notifications.show_incoming_call(
+                                name=str(self.active_call.get("name") or "Active Call"),
+                                number=str(self.active_call.get("number") or ""),
+                                direction=str(self.active_call.get("direction") or "incoming"),
+                                phase="active",
+                                ts=int(self.active_call.get("started_ts") or time.time()),
+                                audio_on_pc=True,
+                                muted=bool(self.active_call.get("muted", False)),
+                                privacy_masked=bool(self.adaptive_ai.get_context_state().get("screen_share_active")),
+                            )
+                            resp = {
+                                "ok": True,
+                                "message": msg_bridge,
+                                "active_call": dict(self.active_call),
+                                "hfp_status": dict(self._hfp_status),
+                            }
+                        else:
+                            await asyncio.to_thread(self.call_audio.stop)
+                            await self._forward_to_phone(
+                                {"action": "call_control", "cmd": "transfer_to_phone"}
+                            )
+                            self.active_call["audio_on_pc"] = False
+                            self.active_call["output_device"] = "Phone Earpiece"
+                            self.active_call["input_device"] = "Phone Mic"
+                            self.phone_state["call_audio_on_pc"] = False
+                            fallback_msg = (
+                                str(hfp_res.get("message") or "").strip()
+                                if isinstance(hfp_res, dict) and hfp_res.get("phone_link_conflict")
+                                else "Answered on phone (Reconnect PC Bluetooth for laptop call audio)"
+                            )
+                            resp = {
+                                "ok": sent,
+                                "message": fallback_msg,
+                                "active_call": dict(self.active_call),
+                                "hfp_status": dict(self._hfp_status),
+                            }
+                elif cmd == "decline_with_sms":
+                    self._call_end_cooldown_until = time.monotonic() + 2.5
+                    num = str(req.get("number") or self.active_call.get("number") or "").strip()
+                    msg_txt = str(req.get("message") or self.adaptive_ai.get_contextual_quick_reply()).strip()
+                    if num:
+                        self.adaptive_ai.ml.caller_risk.record_decline(num)
+                    self.notifications.dismiss_incoming_call()
+                    await asyncio.to_thread(self.call_audio.stop)
+                    self.active_call = self._default_active_call()
+                    self.phone_state["call_audio_on_pc"] = False
+                    sent = await self._forward_to_phone({"action": "call_control", "cmd": "decline"})
+                    if num and msg_txt:
                         await self._forward_to_phone(
-                            {"action": "call_control", "cmd": "transfer_to_phone"}
+                            {
+                                "action": "sms_request",
+                                "op": "send",
+                                "req_id": f"qs_{int(time.time() * 1000)}",
+                                "address": num,
+                                "body": msg_txt,
+                            }
                         )
-                        self.active_call["audio_on_pc"] = False
-                        self.active_call["output_device"] = "Phone Earpiece"
-                        self.active_call["input_device"] = "Phone Mic"
-                        self.phone_state["call_audio_on_pc"] = False
-                        resp = {
-                            "ok": sent,
-                            "message": "Answered on phone (Reconnect PC Bluetooth for laptop call audio)",
-                            "active_call": dict(self.active_call),
-                        }
+                    resp = {"ok": sent, "message": f"Declined & sent quick SMS to {num}" if num else "Call declined"}
                 elif cmd in ("decline", "end_call"):
+                    if cmd == "decline" and self.active_call.get("number"):
+                        self.adaptive_ai.ml.caller_risk.record_decline(str(self.active_call.get("number")))
                     self._call_end_cooldown_until = time.monotonic() + 2.5
                     self.notifications.dismiss_incoming_call()
                     await asyncio.to_thread(self.call_audio.stop)
@@ -2198,54 +2307,107 @@ class AllConnectServer:
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "transfer_to_phone"}
                     )
+                    if self.active_call.get("state") in ("active", "dialing"):
+                        self.notifications.show_incoming_call(
+                            name=str(self.active_call.get("name") or "Active Call"),
+                            number=str(self.active_call.get("number") or ""),
+                            direction=str(self.active_call.get("direction") or "incoming"),
+                            phase=str(self.active_call.get("phase") or "active"),
+                            ts=int(self.active_call.get("started_ts") or time.time()),
+                            audio_on_pc=False,
+                            muted=bool(self.active_call.get("muted", False)),
+                            privacy_masked=bool(self.adaptive_ai.get_context_state().get("screen_share_active")),
+                        )
                     resp = {
                         "ok": sent,
                         "message": "Call audio transferred to Phone",
                         "active_call": dict(self.active_call),
                     }
                 elif cmd == "switch_to_pc":
+                    self._call_audio_handshake_until = time.monotonic() + 5.5
                     phone_name = self._combined_phone_bt_label()
-                    await self.bt_audio.try_winrt_bt_reconnect(
-                        mac=str(self.phone_state.get("phone_bt_mac", "")),
-                        name=phone_name,
-                        force=True,
+                    hfp_res = await self.bt_audio.ensure_windows_hfp_connected(
+                        phone_name,
+                        phone_bt_mac=str(self.phone_state.get("phone_bt_mac", "") or ""),
                     )
+                    self._hfp_status = dict(hfp_res) if isinstance(hfp_res, dict) else {}
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "switch_to_pc"}
                     )
-                    await asyncio.sleep(0.35)
-                    ok_bridge, msg_bridge = await asyncio.to_thread(
-                        self.call_audio.start, phone_name
-                    )
-                    if ok_bridge:
+                    if isinstance(hfp_res, dict) and hfp_res.get("native_win_hfp_active"):
+                        from call_audio import _get_windows_default_audio_names
+                        defs = await asyncio.to_thread(_get_windows_default_audio_names)
+                        out_lbl = defs.get("comm_out") or defs.get("media_out") or "Windows Speakers"
+                        in_lbl = defs.get("comm_in") or defs.get("media_in") or "Windows Mic"
                         self.active_call["audio_on_pc"] = True
-                        self.active_call["output_device"] = (
-                            self.call_audio.output_device or "Laptop Speakers"
-                        )
-                        self.active_call["input_device"] = (
-                            self.call_audio.input_device or "Laptop Mic"
-                        )
+                        self.active_call["output_device"] = out_lbl
+                        self.active_call["input_device"] = in_lbl
                         self.phone_state["call_audio_on_pc"] = True
+                        self.phone_state["bt_call_audio_ready"] = True
+                        if self.active_call.get("state") in ("active", "dialing"):
+                            self.notifications.show_incoming_call(
+                                name=str(self.active_call.get("name") or "Active Call"),
+                                number=str(self.active_call.get("number") or ""),
+                                direction=str(self.active_call.get("direction") or "incoming"),
+                                phase=str(self.active_call.get("phase") or "active"),
+                                ts=int(self.active_call.get("started_ts") or time.time()),
+                                audio_on_pc=True,
+                                muted=bool(self.active_call.get("muted", False)),
+                                privacy_masked=bool(self.adaptive_ai.get_context_state().get("screen_share_active")),
+                            )
                         resp = {
                             "ok": True,
-                            "message": msg_bridge,
+                            "message": str(hfp_res.get("message") or "Native Windows 11 HFP Call Audio active"),
                             "active_call": dict(self.active_call),
+                            "hfp_status": dict(self._hfp_status),
                         }
                     else:
-                        # Dual-silence guard: immediately return audio to phone so call never goes silent!
-                        await asyncio.to_thread(self.call_audio.stop)
-                        await self._forward_to_phone(
-                            {"action": "call_control", "cmd": "transfer_to_phone"}
+                        await asyncio.sleep(0.35)
+                        ok_bridge, msg_bridge = await asyncio.to_thread(
+                            self.call_audio.start, phone_name
                         )
-                        self.active_call["audio_on_pc"] = False
-                        self.active_call["output_device"] = "Phone Earpiece"
-                        self.active_call["input_device"] = "Phone Mic"
-                        self.phone_state["call_audio_on_pc"] = False
-                        resp = {
-                            "ok": False,
-                            "message": "Reconnect PC Bluetooth for laptop call audio (kept on phone)",
-                            "active_call": dict(self.active_call),
-                        }
+                        if ok_bridge:
+                            self.active_call["audio_on_pc"] = True
+                            self.active_call["output_device"] = (
+                                self.call_audio.output_device or "Laptop Speakers"
+                            )
+                            self.active_call["input_device"] = (
+                                self.call_audio.input_device or "Laptop Mic"
+                            )
+                            self.phone_state["call_audio_on_pc"] = True
+                            if self.active_call.get("state") in ("active", "dialing"):
+                                self.notifications.show_incoming_call(
+                                    name=str(self.active_call.get("name") or "Active Call"),
+                                    number=str(self.active_call.get("number") or ""),
+                                    direction=str(self.active_call.get("direction") or "incoming"),
+                                    phase=str(self.active_call.get("phase") or "active"),
+                                    ts=int(self.active_call.get("started_ts") or time.time()),
+                                    audio_on_pc=True,
+                                    muted=bool(self.active_call.get("muted", False)),
+                                    privacy_masked=bool(self.adaptive_ai.get_context_state().get("screen_share_active")),
+                                )
+                            resp = {
+                                "ok": True,
+                                "message": msg_bridge,
+                                "active_call": dict(self.active_call),
+                                "hfp_status": dict(self._hfp_status),
+                            }
+                        else:
+                            # Dual-silence guard: immediately return audio to phone so call never goes silent!
+                            await asyncio.to_thread(self.call_audio.stop)
+                            await self._forward_to_phone(
+                                {"action": "call_control", "cmd": "transfer_to_phone"}
+                            )
+                            self.active_call["audio_on_pc"] = False
+                            self.active_call["output_device"] = "Phone Earpiece"
+                            self.active_call["input_device"] = "Phone Mic"
+                            self.phone_state["call_audio_on_pc"] = False
+                            resp = {
+                                "ok": False,
+                                "message": str(hfp_res.get("message") or msg_bridge) if isinstance(hfp_res, dict) and hfp_res.get("phone_link_conflict") else msg_bridge,
+                                "active_call": dict(self.active_call),
+                                "hfp_status": dict(self._hfp_status),
+                            }
                 elif cmd == "toggle_mute":
                     next_muted = not bool(self.active_call.get("muted", False))
                     self.active_call["muted"] = next_muted
@@ -2324,19 +2486,54 @@ class AllConnectServer:
                     elif cmd == "ring_phone":
                         self.phone_state["is_ringing"] = bool(req.get("ring", False))
                     elif cmd == "place_call":
+                        self._call_audio_handshake_until = time.monotonic() + 5.5
+                        dial_num = str(req.get("number") or "").strip()
+                        dial_name = self._resolve_caller_name("", dial_num)
                         self.phone_state["call_audio_on_pc"] = True
-                        self.active_call["audio_on_pc"] = True
+                        self.active_call = {
+                            "state": "active",
+                            "direction": "outgoing",
+                            "phase": "dialing",
+                            "name": dial_name or dial_num or "Outgoing Call",
+                            "number": dial_num,
+                            "ai_tag": "",
+                            "audio_on_pc": True,
+                            "muted": False,
+                            "output_device": "Connecting...",
+                            "input_device": "Connecting...",
+                            "started_ts": int(time.time()),
+                            "ignored": False,
+                        }
+                        self.notifications.show_incoming_call(
+                            name=self.active_call["name"],
+                            number=dial_num,
+                            direction="outgoing",
+                            phase="dialing",
+                            ts=self.active_call["started_ts"],
+                            audio_on_pc=True,
+                            muted=False,
+                            privacy_masked=bool(self.adaptive_ai.get_context_state().get("screen_share_active")),
+                        )
                         phone_name = self._combined_phone_bt_label()
-                        if not self.phone_state.get("bt_call_audio_ready"):
-                            asyncio.create_task(
-                                self.bt_audio.try_reconnect_profile(preferred_name=phone_name, force=True)
-                            )
                         if not self.call_audio.is_active:
                             async def _start_dial_bridge(p_name: str = phone_name) -> None:
+                                hfp_res = await self.bt_audio.ensure_windows_hfp_connected(
+                                    p_name,
+                                    phone_bt_mac=str(self.phone_state.get("phone_bt_mac", "") or ""),
+                                )
+                                self._hfp_status = dict(hfp_res) if isinstance(hfp_res, dict) else {}
+                                if isinstance(hfp_res, dict) and hfp_res.get("native_win_hfp_active"):
+                                    from call_audio import _get_windows_default_audio_names
+                                    defs = await asyncio.to_thread(_get_windows_default_audio_names)
+                                    self.active_call["output_device"] = defs.get("comm_out") or defs.get("media_out") or "Windows Speakers"
+                                    self.active_call["input_device"] = defs.get("comm_in") or defs.get("media_in") or "Windows Mic"
+                                    self.phone_state["bt_call_audio_ready"] = True
+                                    return
                                 ok_b, _ = await asyncio.to_thread(self.call_audio.start, p_name)
-                                if not ok_b and self.active_call.get("state") in ("ringing", "active"):
-                                    self.active_call["audio_on_pc"] = False
-                                    self.phone_state["call_audio_on_pc"] = False
+                                if not ok_b and self.active_call.get("state") in ("ringing", "dialing", "active"):
+                                    if time.monotonic() >= self._call_audio_handshake_until:
+                                        self.active_call["audio_on_pc"] = False
+                                        self.phone_state["call_audio_on_pc"] = False
                             asyncio.create_task(_start_dial_bridge())
 
                     forward_payload = {"action": "phone_control", "command": cmd}
@@ -3462,6 +3659,8 @@ class AllConnectServer:
 
         if action == "call_state_update":
             state = str(payload.get("state", "idle")).strip().lower()
+            direction = str(payload.get("direction", "")).strip().lower()
+            phase = str(payload.get("phase", "")).strip().lower()
             raw_number = str(payload.get("number", "")).strip()
             raw_name = str(payload.get("name", "")).strip()
             audio_on_pc = bool(payload.get("audio_on_pc", False))
@@ -3469,6 +3668,10 @@ class AllConnectServer:
             ts = int(payload.get("ts", 0) or time.time())
 
             resolved_name = self._resolve_caller_name(raw_name, raw_number)
+            ctx_ai = self.adaptive_ai.get_context_state()
+            privacy_masked = bool(ctx_ai.get("screen_share_active"))
+            risk_info = self.adaptive_ai.ml.caller_risk.score_caller(resolved_name, raw_number)
+            ai_tag = str(risk_info.get("tag") or "")
 
             if state == "ringing":
                 if self.adaptive_ai.on_phone_call_state_changed("ringing") == "pause":
@@ -3488,8 +3691,11 @@ class AllConnectServer:
                 ignored = bool(self.active_call.get("ignored", False)) if same_ring else False
                 self.active_call = {
                     "state": "ringing",
+                    "direction": "incoming",
+                    "phase": "ringing",
                     "name": resolved_name,
                     "number": raw_number,
+                    "ai_tag": ai_tag,
                     "audio_on_pc": False,
                     "muted": False,
                     "output_device": "",
@@ -3503,49 +3709,76 @@ class AllConnectServer:
                         name=resolved_name,
                         number=raw_number,
                         ts=ts,
+                        direction="incoming",
+                        phase="ringing",
+                        audio_on_pc=False,
+                        muted=False,
+                        ai_tag=ai_tag,
+                        quick_reply=self.adaptive_ai.get_contextual_quick_reply(),
+                        privacy_masked=privacy_masked,
                     )
-            elif state == "active":
-                self.notifications.dismiss_incoming_call()
+            elif state in ("active", "dialing"):
                 prev_state = self.active_call.get("state")
+                eff_dir = direction if direction in ("incoming", "outgoing") else (
+                    str(self.active_call.get("direction") or "incoming")
+                    if prev_state in ("ringing", "active", "dialing")
+                    else "outgoing"
+                )
+                eff_phase = phase if phase in ("dialing", "active") else (
+                    "dialing" if (eff_dir == "outgoing" and prev_state == "idle") else "active"
+                )
+                if prev_state == "idle":
+                    if self.adaptive_ai.on_phone_call_state_changed("active") == "pause":
+                        try:
+                            from controls import send_media_command
+                            await asyncio.to_thread(send_media_command, "play_pause")
+                        except Exception:
+                            pass
                 started_ts = (
                     int(self.active_call.get("started_ts") or 0)
-                    if prev_state == "active"
+                    if prev_state in ("active", "dialing")
                     else ts
                 )
                 if started_ts <= 0:
                     started_ts = int(time.time())
                 use_name = resolved_name
-                if use_name in ("Incoming Call", "Active Call", "") and self.active_call.get("name"):
+                if use_name in ("Incoming Call", "Outgoing Call", "Active Call", "") and self.active_call.get("name"):
                     use_name = str(self.active_call["name"])
                 use_number = raw_number or str(self.active_call.get("number", ""))
 
+                in_handshake = time.monotonic() < self._call_audio_handshake_until
                 self.phone_state["call_audio_on_pc"] = audio_on_pc
                 if audio_on_pc:
                     phone_name = self._combined_phone_bt_label()
                     ok_bridge = self.call_audio.is_active
                     if not ok_bridge:
                         ok_bridge, _ = await asyncio.to_thread(self.call_audio.start, phone_name)
-                    if not ok_bridge:
+                    if not ok_bridge and not in_handshake:
                         await asyncio.to_thread(self.call_audio.stop)
                         await self._forward_to_phone({"action": "call_control", "cmd": "transfer_to_phone"})
                         audio_on_pc = False
                         self.phone_state["call_audio_on_pc"] = False
                         out_dev = "Phone Earpiece"
                         in_dev = "Phone Mic"
-                    else:
+                    elif ok_bridge:
                         out_dev = self.call_audio.output_device or "Laptop Speakers"
                         in_dev = self.call_audio.input_device or "Laptop Mic"
+                    else:
+                        out_dev = "Connecting..."
+                        in_dev = "Connecting..."
                 else:
-                    # STRICT ON-DEMAND: Stay on Phone earpiece & stop bridge if running
-                    if self.call_audio.is_active:
+                    if not in_handshake and self.call_audio.is_active:
                         await asyncio.to_thread(self.call_audio.stop)
                     out_dev = "Phone Earpiece"
                     in_dev = "Phone Mic"
 
                 self.active_call = {
                     "state": "active",
-                    "name": use_name or "Active Call",
+                    "direction": eff_dir,
+                    "phase": eff_phase,
+                    "name": use_name or ("Outgoing Call" if eff_dir == "outgoing" else "Active Call"),
                     "number": use_number,
+                    "ai_tag": ai_tag,
                     "audio_on_pc": audio_on_pc,
                     "muted": muted,
                     "output_device": out_dev,
@@ -3553,7 +3786,29 @@ class AllConnectServer:
                     "started_ts": started_ts,
                     "ignored": False,
                 }
+                # Smoothly keep/transition floating Live Call Bar (NEVER blindly kill while active!)
+                self.notifications.show_incoming_call(
+                    name=self.active_call["name"],
+                    number=use_number,
+                    ts=started_ts,
+                    direction=eff_dir,
+                    phase=eff_phase,
+                    audio_on_pc=audio_on_pc,
+                    muted=muted,
+                    ai_tag=ai_tag,
+                    privacy_masked=privacy_masked,
+                )
             else:
+                prev_state = self.active_call.get("state")
+                if prev_state == "ringing" and (
+                    ctx_ai.get("game_mode_active")
+                    or ctx_ai.get("meeting_mode_active")
+                    or ctx_ai.get("screen_share_active")
+                ):
+                    self.adaptive_ai.queue_missed_call_reminder(
+                        str(self.active_call.get("name") or ""),
+                        str(self.active_call.get("number") or ""),
+                    )
                 if self.adaptive_ai.on_phone_call_state_changed("idle") == "resume":
                     try:
                         from controls import send_media_command

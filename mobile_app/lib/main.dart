@@ -26,10 +26,17 @@ import 'theme/mobile_glass_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  MediaKit.ensureInitialized();
-  await SystemChrome.setPreferredOrientations(const [
-    DeviceOrientation.portraitUp,
-  ]);
+  // Headless-first boot: register MethodChannel + reconnect BEFORE runApp() so
+  // KeepAliveService / BootReceiver restarts without an Activity stay connected!
+  unawaited(ConnectionService.instance.init());
+  try {
+    MediaKit.ensureInitialized();
+  } catch (_) {}
+  unawaited(
+    SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.portraitUp,
+    ]).catchError((_) {}),
+  );
   runApp(const AllConnectApp());
 }
 
@@ -699,6 +706,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
                   children: _orderedQuickActions
+                      .where(
+                        (item) =>
+                            item.actionId != 'photo_ocr' ||
+                            _connection.isPhoneFeatureVisible('camera_tools'),
+                      )
                       .map((item) => _buildDraggableQuickActionCard(item, isOnline))
                       .toList(),
                 ),
@@ -1301,7 +1313,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ],
         if (isOnline &&
             _connection.pcBtMac.isNotEmpty &&
-            !_connection.pcBtBonded) ...[
+            !_connection.pcBtBonded &&
+            _connection.isPhoneFeatureVisible('bluetooth_pairing_ui')) ...[
           const SizedBox(height: 8),
           SizedBox(
             width: double.infinity,

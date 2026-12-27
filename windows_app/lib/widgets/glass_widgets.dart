@@ -4,6 +4,11 @@ import 'package:flutter/material.dart';
 
 import '../theme/windows_glass_theme.dart';
 
+/// Global Windows glass blur switch auto-tuned from PC hardware tier (`heavy_glass_blur`).
+class WindowsGlassPerf {
+  static bool blurEnabled = true;
+}
+
 /// Multi-layered ambient aurora gradient backdrop with soft radial glows.
 class AuroraBackground extends StatelessWidget {
   final WindowsGlassThemeData theme;
@@ -201,7 +206,7 @@ class GlassContainer extends StatelessWidget {
       ),
     );
 
-    if (enableBlur) {
+    if (enableBlur && WindowsGlassPerf.blurEnabled) {
       content = ClipRRect(
         borderRadius: BorderRadius.circular(borderRadius),
         child: BackdropFilter(

@@ -129,6 +129,56 @@ def enable_per_monitor_dpi_v2() -> bool:
             return False
 
 
+def clamp_virtual_phone_size(
+    screen_w: int,
+    screen_h: int,
+    dpi_scale_pct: int = 100,
+    aspect: float = 9.0 / 19.5,
+    strip_w: int = 48,
+    min_strip_h: int = 360,
+    is_landscape: bool = False,
+    work_area_is_logical: bool = False,
+) -> dict[str, int]:
+    """
+    Computes DPI-safe Virtual Phone dimensions clamped to the active monitor work area
+    (rcWork) so neither the phone chassis nor the 7s hover control strip ever clips off-screen.
+    """
+    scale = 1.0 if work_area_is_logical else max(1.0, float(dpi_scale_pct or 100) / 100.0)
+    logical_w = max(480.0, float(screen_w or 1920) / scale)
+    logical_h = max(400.0, float(screen_h or 1080) / scale)
+    max_total_w = logical_w * 0.92
+    max_total_h = logical_h * 0.86
+    safe_aspect = max(0.38, min(2.6, float(aspect or (9.0 / 19.5))))
+
+    if is_landscape:
+        target_w = min(860.0, max_total_w - strip_w)
+        target_h = target_w / safe_aspect
+        if target_h > max_total_h:
+            target_h = max_total_h
+            target_w = target_h * safe_aspect
+        phone_w = int(max(360, min(920, round(target_w))))
+        phone_h = int(max(220, min(max_total_h, round(target_h))))
+    else:
+        target_h = min(760.0, max_total_h)
+        target_w = target_h * safe_aspect
+        if (target_w + strip_w) > max_total_w:
+            target_w = max(200.0, max_total_w - strip_w)
+            target_h = target_w / safe_aspect
+        phone_h = int(max(360, min(820, round(target_h))))
+        phone_w = int(max(200, min(max_total_w - strip_w, round(target_w))))
+
+    total_w = phone_w + int(strip_w)
+    total_h = max(phone_h, min(int(min_strip_h), int(logical_h * 0.92)))
+    return {
+        "logical_w": int(round(logical_w)),
+        "logical_h": int(round(logical_h)),
+        "phone_w": phone_w,
+        "phone_h": phone_h,
+        "total_w": total_w,
+        "total_h": total_h,
+    }
+
+
 def map_window_to_normalized(
     px: float,
     py: float,
@@ -568,6 +618,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self._aspect = 9.0 / 19.5
             self._phone_w = 340
             self._phone_h = 736
+            self._clamp_to_work_area(is_landscape=False)
             self._drag_mode: str | None = None
             self._drag_start_global: QPoint | None = None
             self._drag_start_pos: QPoint | None = None
@@ -655,6 +706,25 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             p = float(self.BEZEL_PAD)
             return QRectF(p, p, max(40.0, self._phone_w - 2 * p), max(40.0, self._phone_h - 2 * p))
 
+        def _clamp_to_work_area(self, is_landscape: bool = False) -> None:
+            try:
+                scr = QApplication.primaryScreen()
+                if scr is not None:
+                    geo = scr.availableGeometry()
+                    dims = clamp_virtual_phone_size(
+                        geo.width(),
+                        geo.height(),
+                        dpi_scale_pct=100,
+                        aspect=self._aspect,
+                        strip_w=self.STRIP_GAP + self.STRIP_W,
+                        is_landscape=is_landscape,
+                        work_area_is_logical=True,
+                    )
+                    self._phone_w = dims["phone_w"]
+                    self._phone_h = dims["phone_h"]
+            except Exception:
+                pass
+
         def _sync_window_geometry(self) -> None:
             strip_h = max(self._strip.sizeHint().height(), 360)
             total_w = self._phone_w + self.STRIP_GAP + self.STRIP_W
@@ -662,6 +732,16 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.setFixedSize(int(total_w), int(total_h))
             self._strip.move(self._phone_w + self.STRIP_GAP, 12)
             self._strip.setFixedWidth(self.STRIP_W)
+            try:
+                scr = QApplication.primaryScreen()
+                if scr is not None:
+                    geo = scr.availableGeometry()
+                    x = max(geo.left() + 8, min(self.x(), geo.right() - int(total_w) - 8))
+                    y = max(geo.top() + 8, min(self.y(), geo.bottom() - int(total_h) - 8))
+                    if x != self.x() or y != self.y():
+                        self.move(int(x), int(y))
+            except Exception:
+                pass
             self.update()
 
         def _toggle_pin(self) -> None:
@@ -704,6 +784,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self._rotation_deg = (self._rotation_deg + 90) % 360
             self._phone_w, self._phone_h = self._phone_h, self._phone_w
             self._aspect = self._phone_w / max(1.0, float(self._phone_h))
+            self._clamp_to_work_area(is_landscape=(self._phone_w > self._phone_h))
             self._sync_window_geometry()
 
         def _save_screenshot(self) -> None:
@@ -992,8 +1073,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 if abs(new_aspect - self._aspect) > 0.08:
                     self._aspect = new_aspect
                     if is_land != was_land:
-                        self._phone_w, self._phone_h = self._phone_h, self._phone_w
-                        self._phone_w = max(460, min(920, int(round(self._phone_h * new_aspect))))
+                        self._clamp_to_work_area(is_landscape=is_land)
                     self._sync_window_geometry()
             self.update()
 
@@ -1053,6 +1133,8 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             short = {"auto": "AI", "4k": "4K", "2k": "2K", "1080p": "FHD", "720p": "ECO"}.get(self._quality_tier, "AI")
             self._qual_btn.setText(short)
             self._start_ws()
+            self._clamp_to_work_area(is_landscape=(self._phone_w > self._phone_h))
+            self._sync_window_geometry()
             self.show()
             if not self._win32_icon_applied and app_icon_path is not None:
                 try:

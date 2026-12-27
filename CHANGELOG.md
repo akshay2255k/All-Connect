@@ -6,6 +6,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), fol
 
 > **Future Release Policy:** Every future feature addition or change MUST update both the English and Malayalam sections in `windows_app/lib/about_view.dart` and `mobile_app/lib/screens/about_screen.dart` before pushing.
 
+## [1.3.6] - 2026-12-27
+
+### Fixed & Upgraded
+- **Permanent Android Recents-Swipe Persistence Fix:** Headless-first `ConnectionService.init()` in `main()`, `MainActivity.getCachedEngineId()` honoring `shouldDestroyEngineWithHost() = false`, `NativeBridge` zombie-engine eviction & lifecycle guard, and `KeepAliveService`/`BootReceiver` live status preservation with bounded `PARTIAL_WAKE_LOCK`.
+- **Top-Level `Fix UPI Payment Block` Card (No Phone Restart Needed):** Moved directly onto the main Mobile Settings screen with live status pills (`Auto-Copy`, `Remote Control`, `Display over other apps`), **1-Click OFF** via Android's official `disableSelf()` API, direct `Display Over Apps` shortcut, and a clear 4-step GPay/PhonePe/Paytm unblock guide without duplicate Master controls.
+- **Windows 11 `tel:` & `callto:` Dialer Integration:** Zero-UAC auto-registration (`HKCU` + `OpenWithProgids` + `RegisteredApplications` + Inno Setup `[Registry]`), Win32 single-instance mutex + `WM_COPYDATA` URI forwarding with hidden/tray window restore, and automatic Calls tab pre-fill for 1-click dialing from any browser or app.
+- **Phone Link-Grade Calls, Caller Identity, Call AI & Bluetooth Lock:** Real-time Caller Name & Number extraction from Android dialer notifications, Outgoing & Active Floating Call Popup with live timer and controls, fixed `"realme"` smartphone vs headset audio filter, bundled WinRT Bluetooth/Calls namespaces + upgraded Sparse MSIX HFP Bridge (`AllConnectHfpBridge.exe`) + Phone Link conflict status pill, Strict Call-Time Bluetooth Lock (zero A2DP drops during calls), Call AI (Clear Voice DSP, BT Call-Shield, Contextual 1-Click SMS Reply, ML Unknown/Spam Tag, Missed-Call Callback Reminder, Call Privacy Mask, Auto Media Pause/Resume), and cleaned Windows Calls tab (`Auto AI` and `Virtual Phone` removed).
+- **Universal All-Laptop & All-Phone OEM/Hardware AI Auto-Optimization:** Real Windows OEM/GPU/RAM/Battery/DPI/Audio-Stack detection (HP, Acer, MSI, Dell, Lenovo, ASUS, Desktops) and Android OEM/ROM/5G/Telephony/Sensor/RAM detection (ColorOS, OxygenOS, HyperOS/MIUI, OneUI, Funtouch, Stock Android) with dynamic feature Hide/Unhide, Adaptive Glass Blur gating, DPI-safe Virtual Phone clamping, and core polling/diffing optimizations.
+- **Cloudflare Tunnel Watchdog Fix:** Replaced DNS-sensitive public polling with local `cloudflared --metrics` `/ready` health probes, 60s startup grace period, and network-switch debounce to eliminate false restart loops.
+
 ## [1.3.5] - 2026-12-26
 
 ### Added & Upgraded
