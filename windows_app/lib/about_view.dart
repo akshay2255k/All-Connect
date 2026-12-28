@@ -227,7 +227,7 @@ Future<void> showWindowsAboutDialog(
                             ),
                           ),
                           const Text(
-                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.3.6',
+                            'Seamless Encrypted Phone ↔ Windows PC Ecosystem • v1.3.7',
                             style: TextStyle(
                               fontSize: 11.5,
                               color: Color(0xFF00D2B8),

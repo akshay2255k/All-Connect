@@ -6,6 +6,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), fol
 
 > **Future Release Policy:** Every future feature addition or change MUST update both the English and Malayalam sections in `windows_app/lib/about_view.dart` and `mobile_app/lib/screens/about_screen.dart` before pushing.
 
+## [1.3.7] - 2026-12-28
+
+### Fixed & Upgraded
+- **Permanent Phone Screen Mirroring Fix & Local Wi-Fi Binary Stream:** Removed `android:noHistory="true"` from `ScreenPermissionHelperActivity`, added Android 14/15/16 `MediaProjectionConfig.createConfigForDefaultDisplay()` ("Entire Screen" default), fixed `finishSilently()` vs `startForeground()` race condition, added `ScreenCastService` crash guard, upgraded Local Wi-Fi screen mirroring to fast binary `/stream/phone_screen` WebSocket (eliminating double-Base64 lag), stabilized `Auto` tier to crisp 1440p/35fps (4K on demand), and fixed `maxDim`/`maxWidth` sync.
+- **Windows Single-Instance Port `8765` Split-Brain Protection:** Added per-port Windows mutex + `SO_EXCLUSIVEADDRUSE` socket guard so multiple PC engine instances can never split-bind port `8765`, plus tighter portrait aspect-ratio clamping in Frameless Virtual Phone.
+- **Permanent Android Recents-Swipe Persistence Fix:** Headless-first `ConnectionService.init()` in `main()`, `MainActivity.getCachedEngineId()` honoring `shouldDestroyEngineWithHost() = false`, `NativeBridge` zombie-engine eviction & lifecycle guard, and live notification status preservation.
+- **Top-Level `Fix UPI Payment Block` Card (No Restart Needed):** Placed directly on the main Mobile Settings screen with live status pills, 1-Click `disableSelf()` OFF for Auto-Copy & Remote Control, direct Display Over Apps button, and 4-step GPay/PhonePe/Paytm guide.
+- **Windows 11 `tel:` & `callto:` Dialer, Phone Link-Grade Calls & Call AI:** Zero-UAC `HKCU` + Inno Setup protocol registration, single-instance `WM_COPYDATA` URI forwarding with tray restore, real Caller Name/Number + Outgoing/Active Floating Call Popup, fixed `"realme"` headset filter, bundled WinRT Bluetooth/Calls + Sparse MSIX HFP Bridge (`AllConnectHfpBridge.exe`) + Phone Link conflict status pill, Strict Call-Time BT Lock, Call AI Clear Voice DSP & Contextual SMS Reply, and cleaned Calls tab.
+- **Universal All-Laptop & All-Phone OEM/Hardware AI Auto-Optimization & Cloudflare Watchdog Fix:** Real hardware/OEM detection across Windows laptops/desktops and Android OEMs with dynamic feature Hide/Unhide, Adaptive Glass Blur gating, DPI-safe Virtual Phone clamping, and local `cloudflared --metrics` `/ready` watchdog probes.
+
 ## [1.3.6] - 2026-12-27
 
 ### Fixed & Upgraded

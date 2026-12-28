@@ -130,7 +130,7 @@ object NativeBridge {
         }
     }
 
-    private fun invokeChannelSafe(context: Context, method: String, arguments: Any?) {
+    fun invokeChannelSafe(context: Context, method: String, arguments: Any?) {
         val appCtx = context.applicationContext
         if (!isEngineAlive(engineRef) || methodChannel == null) {
             getOrCreateEngine(appCtx)
@@ -615,6 +615,8 @@ object NativeBridge {
         try {
             CameraRequestNotifier.cancelWebcamApproval(appCtx)
             CameraRequestNotifier.cancelScanApproval(appCtx)
+            CameraRequestNotifier.cancelScreenCastApproval(appCtx)
+            pendingScreenCastOnAttach = false
         } catch (_: Exception) {
         }
         try {
@@ -915,7 +917,8 @@ object NativeBridge {
 
         ScreenCastService.onFrameBytes = { jpgBytes, w, h ->
             if (AppPowerState.isEnabled(appCtx)) {
-                methodChannel?.invokeMethod(
+                invokeChannelSafe(
+                    appCtx,
                     "onScreenFrame",
                     mapOf("jpg_bytes" to jpgBytes, "w" to w, "h" to h)
                 )
@@ -924,7 +927,8 @@ object NativeBridge {
 
         ScreenCastService.onFrameCaptured = { jpgB64, w, h ->
             if (AppPowerState.isEnabled(appCtx)) {
-                methodChannel?.invokeMethod(
+                invokeChannelSafe(
+                    appCtx,
                     "onScreenFrame",
                     mapOf("jpg_b64" to jpgB64, "w" to w, "h" to h)
                 )
@@ -932,7 +936,8 @@ object NativeBridge {
         }
 
         ScreenCastService.onStatusChanged = { active, w, h, message ->
-            methodChannel?.invokeMethod(
+            invokeChannelSafe(
+                appCtx,
                 "onScreenCastStatus",
                 mapOf("active" to active, "w" to w, "h" to h, "message" to message)
             )

@@ -1072,8 +1072,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 new_aspect = iw / float(ih)
                 if abs(new_aspect - self._aspect) > 0.08:
                     self._aspect = new_aspect
-                    if is_land != was_land:
-                        self._clamp_to_work_area(is_landscape=is_land)
+                    self._clamp_to_work_area(is_landscape=is_land)
                     self._sync_window_geometry()
             self.update()
 

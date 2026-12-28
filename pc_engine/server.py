@@ -6239,18 +6239,61 @@ class AllConnectServer:
 
                 await super().handshake(process_request, process_response, server_header)
 
+        import socket as _sock_mod
+
+        server_mutex_handle = None
+        if sys.platform == "win32":
+            try:
+                import ctypes as _ct
+                k32 = _ct.windll.kernel32
+                mutex_name = f"Local\\AllConnectEngineServer_{int(self.port)}"
+                server_mutex_handle = k32.CreateMutexW(None, True, mutex_name)
+                if server_mutex_handle and k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+                    print(f"[ENGINE] Another AllConnectEngine instance already owns port {self.port} — exiting cleanly.")
+                    k32.CloseHandle(server_mutex_handle)
+                    return
+            except Exception:
+                pass
+
+        listen_sock = None
+        if sys.platform == "win32":
+            try:
+                so_excl = getattr(_sock_mod, "SO_EXCLUSIVEADDRUSE", None)
+                s = _sock_mod.socket(_sock_mod.AF_INET, _sock_mod.SOCK_STREAM)
+                if so_excl is not None:
+                    s.setsockopt(_sock_mod.SOL_SOCKET, so_excl, 1)
+                s.bind((self.host, int(self.port)))
+                s.listen(128)
+                s.setblocking(False)
+                listen_sock = s
+            except OSError as exc:
+                print(f"[ENGINE] Port {self.port} already exclusively bound ({exc}) — exiting cleanly.")
+                if listen_sock is not None:
+                    try:
+                        listen_sock.close()
+                    except Exception:
+                        pass
+                if server_mutex_handle:
+                    try:
+                        ctypes.windll.kernel32.CloseHandle(server_mutex_handle)
+                    except Exception:
+                        pass
+                return
+
         try:
-            async with websockets.serve(
-                self._connection_handler,
-                self.host,
-                self.port,
-                max_size=12 * 1024 * 1024,
-                compression=None,
-                ping_interval=20,
-                ping_timeout=25,
-                open_timeout=None,
-                create_connection=_UnifiedGatewayConnection,
-            ):
+            serve_kwargs: dict = {
+                "max_size": 12 * 1024 * 1024,
+                "compression": None,
+                "ping_interval": 20,
+                "ping_timeout": 25,
+                "open_timeout": None,
+                "create_connection": _UnifiedGatewayConnection,
+            }
+            if listen_sock is not None:
+                serve_ctx = websockets.serve(self._connection_handler, sock=listen_sock, **serve_kwargs)
+            else:
+                serve_ctx = websockets.serve(self._connection_handler, self.host, self.port, **serve_kwargs)
+            async with serve_ctx:
                 if self.enable_global_tunnel:
                     await self.global_tunnel.start(
                         wait_timeout=10.0,
@@ -6309,6 +6352,11 @@ class AllConnectServer:
             await self.transfer_server.stop()
             if self.enable_discovery:
                 await self.discovery.async_stop()
+            if server_mutex_handle:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(server_mutex_handle)
+                except Exception:
+                    pass
 
 
 async def run_self_test() -> None:

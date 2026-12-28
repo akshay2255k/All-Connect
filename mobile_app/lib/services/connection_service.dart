@@ -2390,8 +2390,17 @@ class ConnectionService extends ChangeNotifier {
       }
       return cur;
     }
-    if (_connectionMode != 'global' ||
-        _globalWsUrl.isEmpty ||
+    String targetWsBase = '';
+    if (_connectionMode == 'global') {
+      targetWsBase = _globalWsUrl;
+    } else {
+      final ip = _activeLanIp.isNotEmpty ? _activeLanIp : (_pairedPc?.ip ?? '');
+      final port = _pairedPc?.port ?? 8765;
+      if (ip.isNotEmpty) {
+        targetWsBase = 'ws://$ip:$port';
+      }
+    }
+    if (targetWsBase.isEmpty ||
         _deviceId == null ||
         _sharedKeyBytes == null) {
       return null;
@@ -2411,7 +2420,7 @@ class ConnectionService extends ChangeNotifier {
         'w': w.toString(),
         'h': h.toString(),
       };
-      final baseWs = _wsWithPath(_globalWsUrl, '/stream/phone_screen');
+      final baseWs = _wsWithPath(targetWsBase, '/stream/phone_screen');
       final uri = Uri.parse(baseWs).replace(queryParameters: q);
       final sock = await WebSocket.connect(
         uri.toString(),
@@ -2514,9 +2523,10 @@ class ConnectionService extends ChangeNotifier {
         final w = (peekArgs['w'] as num?)?.toInt() ?? 0;
         final h = (peekArgs['h'] as num?)?.toInt() ?? 0;
 
-        if (_connectionMode == 'global' &&
-            _globalWsUrl.isNotEmpty &&
-            (jpgBytes != null || jpgB64.isNotEmpty)) {
+        final hasWsBase = _connectionMode == 'global'
+            ? _globalWsUrl.isNotEmpty
+            : (_activeLanIp.isNotEmpty || (_pairedPc?.ip.isNotEmpty ?? false));
+        if (hasWsBase && (jpgBytes != null || jpgB64.isNotEmpty)) {
           if (_phoneScreenInFlight >= 2) {
             if (_phoneScreenSendTimes.isNotEmpty &&
                 DateTime.now()
@@ -5909,7 +5919,9 @@ class ConnectionService extends ChangeNotifier {
       final quality = mode == 'quiet' ? 58 : (mode == 'performance' ? 84 : 72);
       final maxWidth = mode == 'quiet' ? 720 : (mode == 'performance' ? 1280 : 1024);
       await _nativeChannel.invokeMethod<bool>('setAdaptiveStreamQuality', {
+        'kind': 'screen',
         'quality': quality,
+        'maxDim': maxWidth,
         'maxWidth': maxWidth,
       });
       await _nativeChannel.invokeMethod<bool>('setPhonePerformanceMode', {

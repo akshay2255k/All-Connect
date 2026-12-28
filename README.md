@@ -12,26 +12,24 @@ Biometric PC Boot/Lock Unlock · Smart Calls & Bluetooth Audio · Live Notificat
 [![Tech Stack](https://img.shields.io/badge/Stack-Flutter%20%C2%B7%20Python%20%C2%B7%20Kotlin%20%C2%B7%20C%2B%2B-6366F1?style=for-the-badge)](https://github.com/akshay2255k/All-Connect)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
 
-[**Download Portal (Live Site)**](https://akshay2255k.github.io/All-Connect/) · [**Windows 11 Installer (.exe)**](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_Setup_v1.3.6.exe) · [**Android App (.apk)**](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_v1.3.6.apk) · [**All Releases**](https://github.com/akshay2255k/All-Connect/releases/latest)
+[**Download Portal (Live Site)**](https://akshay2255k.github.io/All-Connect/) · [**Windows 11 Installer (.exe)**](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_Setup_v1.3.7.exe) · [**Android App (.apk)**](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_v1.3.7.apk) · [**All Releases**](https://github.com/akshay2255k/All-Connect/releases/latest)
 
 </div>
 
 ---
 
-## Direct Downloads (v1.3.6)
+## Direct Downloads (v1.3.7)
 
 > Always download the latest binaries from [GitHub Releases](https://github.com/akshay2255k/All-Connect/releases/latest) and verify hashes with [SHA256SUMS.txt](https://github.com/akshay2255k/All-Connect/releases/latest/download/SHA256SUMS.txt).
 
-- **Windows 11 (x64):** [AllConnect_Setup_v1.3.6.exe](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_Setup_v1.3.6.exe)
-- **Android (7.0+ / API 24+):** [AllConnect_v1.3.6.apk](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_v1.3.6.apk)
+- **Windows 11 (x64):** [AllConnect_Setup_v1.3.7.exe](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_Setup_v1.3.7.exe)
+- **Android (7.0+ / API 24+):** [AllConnect_v1.3.7.apk](https://github.com/akshay2255k/All-Connect/releases/latest/download/AllConnect_v1.3.7.apk)
 - **Checksums:** [SHA256SUMS.txt](https://github.com/akshay2255k/All-Connect/releases/latest/download/SHA256SUMS.txt)
 
-### Highlights in v1.3.6
-- Permanent Android Recents-swipe persistence (`MainActivity.getCachedEngineId()`, zombie-engine eviction, and headless-first `ConnectionService.init()`).
-- Top-level `Fix UPI Payment Block` card on Mobile Settings with 1-Click `disableSelf()` OFF (no phone restart required).
-- Instant Windows 11 `tel:` & `callto:` single-instance dialer with tray restore and Calls tab pre-fill.
-- Phone Link-grade Calls, Outgoing/Active Floating Call Popup, Call AI (Clear Voice DSP, Quick SMS Decline, Caller Risk tag), Strict Call BT Lock, WinRT Bluetooth/Calls modules + Sparse MSIX HFP Bridge & Phone Link conflict pill.
-- Universal All-Laptop & All-Phone OEM/Hardware AI auto-optimization with dynamic Hide/Unhide, Adaptive Glass Blur gating, DPI-safe Virtual Phone clamping, and Cloudflare tunnel `--metrics` `/ready` watchdog fix.
+### Highlights in v1.3.7
+- Permanent Phone Screen Mirroring fix (`noHistory` removed, Android 14+ Entire Screen default, `finishSilently()` FGS race fix, crash guard) + fast Local Wi-Fi binary `/stream/phone_screen` streaming.
+- Windows single-instance per-port mutex + `SO_EXCLUSIVEADDRUSE` guard preventing port `8765` split-brain, plus tighter Virtual Phone aspect-ratio clamping.
+- Includes all `v1.3.6` upgrades: Recents-swipe persistence, Top-level UPI 1-Click OFF, `tel:`/`callto:` dialer, Calls/Call AI/Sparse MSIX HFP Bridge, Universal OEM/Hardware AI, and Cloudflare local `/ready` watchdog.
 
 > Zero Python or SDK setup required on end-user PCs — the standalone Windows installer bundles the frozen engine (`AllConnectEngine.exe`), `cloudflared.exe`, Windows Credential Provider DLLs, and virtual webcam components automatically.
 

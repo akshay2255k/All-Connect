@@ -139,9 +139,9 @@ class ScreenCastService : Service() {
                     adaptiveTargetFps = 24
                 }
                 "performance", "high", "ultra" -> {
-                    adaptiveMaxDim = 2160
-                    adaptiveJpegQuality = 92
-                    adaptiveTargetFps = 42
+                    adaptiveMaxDim = 1440
+                    adaptiveJpegQuality = 86
+                    adaptiveTargetFps = 35
                 }
                 else -> {
                     adaptiveMaxDim = DEFAULT_MAX_DIM
@@ -190,8 +190,11 @@ class ScreenCastService : Service() {
                 @Suppress("DEPRECATION")
                 val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
                 if (resultCode == Activity.RESULT_OK && resultData != null) {
-                    startForegroundForProjection()
-                    startCasting(resultCode, resultData)
+                    if (startForegroundForProjection()) {
+                        startCasting(resultCode, resultData)
+                    } else {
+                        stopSelf()
+                    }
                 } else {
                     notifyStatus(false, 0, 0, "Screen capture permission denied")
                     stopSelf()
@@ -270,7 +273,7 @@ class ScreenCastService : Service() {
         }
     }
 
-    private fun startForegroundForProjection() {
+    private fun startForegroundForProjection(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val ch = NotificationChannel(
@@ -289,9 +292,24 @@ class ScreenCastService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            try {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                return true
+            } catch (e: SecurityException) {
+                notifyStatus(false, 0, 0, "Screen mirror foreground start failed: ${e.message}")
+                return false
+            } catch (e: Exception) {
+                notifyStatus(false, 0, 0, "Screen mirror foreground start failed: ${e.message}")
+                return false
+            }
         } else {
-            startForeground(NOTIF_ID, notif)
+            return try {
+                startForeground(NOTIF_ID, notif)
+                true
+            } catch (e: Exception) {
+                notifyStatus(false, 0, 0, "Screen mirror foreground start failed: ${e.message}")
+                false
+            }
         }
     }
 
