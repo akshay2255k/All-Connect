@@ -158,9 +158,10 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
-  final UpdateService _updateService = UpdateService();
+  final UpdateService _updateService = UpdateService.instance;
   Map<String, dynamic> _upiPerms = const {};
   bool _disablingUpiAccess = false;
+  bool _reEnrolling = false;
 
   @override
   void initState() {
@@ -194,7 +195,6 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   @override
   void dispose() {
-    _updateService.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -203,9 +203,6 @@ class _SettingsScreenState extends State<SettingsScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _refreshUpiStatus();
-      if (widget.connection.appServiceEnabled) {
-        widget.connection.syncPhoneWallpaperNow(force: true);
-      }
     }
   }
 
@@ -437,34 +434,39 @@ class _SettingsScreenState extends State<SettingsScreen>
                             ? null
                             : () async {
                                 setState(() => _disablingUpiAccess = true);
-                                final res = await widget.connection
-                                    .disableAllConnectAccessibility();
-                                await Future<void>.delayed(
-                                  const Duration(milliseconds: 350),
-                                );
-                                await _refreshUpiStatus();
-                                if (!context.mounted) return;
-                                setState(() => _disablingUpiAccess = false);
-                                final rem = (res['remaining'] as num?)?.toInt() ?? 0;
-                                if (rem > 0) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                      content: Text(
-                                        'Opening Accessibility Settings to turn off remaining service...',
+                                try {
+                                  final res = await widget.connection
+                                      .disableAllConnectAccessibility();
+                                  await Future<void>.delayed(
+                                    const Duration(milliseconds: 350),
+                                  );
+                                  await _refreshUpiStatus();
+                                  if (!context.mounted) return;
+                                  final rem = (res['remaining'] as num?)?.toInt() ?? 0;
+                                  if (rem > 0) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Opening Accessibility Settings to turn off remaining service...',
+                                        ),
                                       ),
-                                    ),
-                                  );
-                                  await widget.connection.openPermissionSetting(
-                                    'openAccessibilitySettings',
-                                  );
-                                } else {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                      content: Text(
-                                        'Auto-Copy & Remote Control turned OFF instantly!',
+                                    );
+                                    await widget.connection.openPermissionSetting(
+                                      'openAccessibilitySettings',
+                                    );
+                                  } else {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Auto-Copy & Remote Control turned OFF instantly!',
+                                        ),
                                       ),
-                                    ),
-                                  );
+                                    );
+                                  }
+                                } finally {
+                                  if (mounted) {
+                                    setState(() => _disablingUpiAccess = false);
+                                  }
                                 }
                               },
                         icon: const Icon(Icons.power_off_rounded, size: 17),
@@ -580,9 +582,17 @@ class _SettingsScreenState extends State<SettingsScreen>
                           ),
                         ],
                         selected: {
-                          widget.connection.performanceAuto
-                              ? widget.connection.effectivePerformanceMode
-                              : widget.connection.manualPerformanceMode,
+                          const {'quiet', 'balanced', 'performance'}.contains(
+                            (widget.connection.performanceAuto
+                                    ? widget.connection.effectivePerformanceMode
+                                    : widget.connection.manualPerformanceMode)
+                                .toLowerCase(),
+                          )
+                              ? (widget.connection.performanceAuto
+                                      ? widget.connection.effectivePerformanceMode
+                                      : widget.connection.manualPerformanceMode)
+                                  .toLowerCase()
+                              : 'balanced',
                         },
                         onSelectionChanged: (sel) {
                           if (sel.isNotEmpty) {
@@ -913,26 +923,35 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 : 'Enroll this phone for Boot / Lock Screen unlock',
                             style: TextStyle(fontSize: 12, color: p.textSecondary),
                           ),
-                          onTap: () async {
-                            final messenger = ScaffoldMessenger.of(context);
-                            messenger.showSnackBar(
-                              const SnackBar(
-                                content: Text('Confirm enrollment prompt on your PC...'),
-                                duration: Duration(seconds: 2),
-                              ),
-                            );
-                            final res = await widget.connection
-                                .enrollBiometricUnlock(reset: true);
-                            if (!context.mounted) return;
-                            final msg = (res['message'] ??
-                                    (res['ok'] == true
-                                        ? 'Biometric unlock re-enrolled!'
-                                        : 'Re-enrollment failed'))
-                                .toString();
-                            messenger.showSnackBar(
-                              SnackBar(content: Text(msg)),
-                            );
-                          },
+                          onTap: _reEnrolling
+                              ? null
+                              : () async {
+                                  setState(() => _reEnrolling = true);
+                                  final messenger = ScaffoldMessenger.of(context);
+                                  try {
+                                    messenger.showSnackBar(
+                                      const SnackBar(
+                                        content: Text('Confirm enrollment prompt on your PC...'),
+                                        duration: Duration(seconds: 2),
+                                      ),
+                                    );
+                                    final res = await widget.connection
+                                        .enrollBiometricUnlock(reset: true);
+                                    if (!context.mounted) return;
+                                    final msg = (res['message'] ??
+                                            (res['ok'] == true
+                                                ? 'Biometric unlock re-enrolled!'
+                                                : 'Re-enrollment failed'))
+                                        .toString();
+                                    messenger.showSnackBar(
+                                      SnackBar(content: Text(msg)),
+                                    );
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() => _reEnrolling = false);
+                                    }
+                                  }
+                                },
                         ),
                       ],
                       Divider(
@@ -1051,6 +1070,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 content: Text('Laptop unpaired successfully'),
                               ),
                             );
+                            Navigator.of(context).popUntil((route) => route.isFirst);
                           }
                         },
                       ),
@@ -1195,7 +1215,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 12),
                     Text(
-                      'All Connect • Version 1.3.8',
+                      'All Connect • Version ${UpdateService.currentVersion}',
                       style: TextStyle(fontSize: 13, color: p.textPrimary),
                     ),
                   ],
@@ -1284,7 +1304,18 @@ class FeatureControllerScreen extends StatelessWidget {
                     ],
                   ),
                 ),
-              ..._allFeatures.map((item) {
+              ..._allFeatures.where((item) {
+                if (item.keyName == 'sms_sync') {
+                  return connection.isPhoneFeatureVisible('calls_and_sms');
+                }
+                if (item.keyName == 'phone_camera') {
+                  return connection.isPhoneFeatureVisible('camera_tools');
+                }
+                if (item.keyName == 'remote_pc_unlock') {
+                  return connection.isPhoneFeatureVisible('biometric_unlock_prompt');
+                }
+                return true;
+              }).map((item) {
                 final enabled =
                     appEnabled && (connection.toggles[item.keyName] ?? false);
 

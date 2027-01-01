@@ -2466,7 +2466,10 @@ class AllConnectServer:
                     )
                     self.active_call["speaker_on"] = next_spk
                     if next_spk:
+                        if self.call_audio.is_active:
+                            await asyncio.to_thread(self.call_audio.stop)
                         self.active_call["audio_on_pc"] = False
+                        self.phone_state["call_audio_on_pc"] = False
                     sent = await self._forward_to_phone(
                         {"action": "call_control", "cmd": "set_speaker", "speaker_on": next_spk}
                     )
@@ -2554,6 +2557,9 @@ class AllConnectServer:
                             "ai_tag": "",
                             "audio_on_pc": True,
                             "muted": False,
+                            "speaker_on": False,
+                            "mute_supported": bool(self._phone_call_caps.get("mute_supported", True)),
+                            "speaker_supported": bool(self._phone_call_caps.get("speaker_supported", True)),
                             "output_device": "Connecting...",
                             "input_device": "Connecting...",
                             "started_ts": int(time.time()),
@@ -3460,9 +3466,10 @@ class AllConnectServer:
             if prev_hb is not None:
                 gap_ms = max(0.0, (now_hb - prev_hb - 8.0) * 1000.0)
                 self.adaptive_ai.ml.network_drop.observe(gap_ms)
-            pc_locked, hb_ips = await asyncio.gather(
+            pc_locked, hb_ips, hb_bat = await asyncio.gather(
                 asyncio.to_thread(is_windows_workstation_locked),
                 asyncio.to_thread(get_all_local_ips),
+                asyncio.to_thread(get_laptop_battery_info),
             )
             await self._send_encrypted(
                 websocket,
@@ -3474,7 +3481,7 @@ class AllConnectServer:
                     "pc_id": self.security.identity["device_id"],
                     "pc_name": self.security.identity["device_name"],
                     "local_ips": hb_ips,
-                    "laptop_battery": get_laptop_battery_info(),
+                    "laptop_battery": hb_bat,
                     "pc_locked": pc_locked,
                     "adaptive_ai": self.adaptive_ai.get_sync_summary(),
                     "global_ws_url": self.global_tunnel.wss_url,
@@ -3840,23 +3847,29 @@ class AllConnectServer:
                 in_handshake = time.monotonic() < self._call_audio_handshake_until
                 self.phone_state["call_audio_on_pc"] = audio_on_pc
                 if audio_on_pc:
-                    phone_name = self._combined_phone_bt_label()
-                    ok_bridge = self.call_audio.is_active
-                    if not ok_bridge:
-                        ok_bridge, _ = await asyncio.to_thread(self.call_audio.start, phone_name)
-                    if not ok_bridge and not in_handshake:
-                        await asyncio.to_thread(self.call_audio.stop)
-                        await self._forward_to_phone({"action": "call_control", "cmd": "transfer_to_phone"})
-                        audio_on_pc = False
-                        self.phone_state["call_audio_on_pc"] = False
-                        out_dev = "Phone Speaker" if speaker_on else "Phone Earpiece"
-                        in_dev = "Phone Mic"
-                    elif ok_bridge:
-                        out_dev = self.call_audio.output_device or "Laptop Speakers"
-                        in_dev = self.call_audio.input_device or "Laptop Mic"
+                    if bool(self._hfp_status.get("native_win_hfp_active")):
+                        # Preserve native Win11 HFP call audio — never start software bridge
+                        # or send transfer_to_phone after handshake window.
+                        out_dev = str(self.active_call.get("output_device") or "Windows Speakers")
+                        in_dev = str(self.active_call.get("input_device") or "Windows Mic")
                     else:
-                        out_dev = "Connecting..."
-                        in_dev = "Connecting..."
+                        phone_name = self._combined_phone_bt_label()
+                        ok_bridge = self.call_audio.is_active
+                        if not ok_bridge:
+                            ok_bridge, _ = await asyncio.to_thread(self.call_audio.start, phone_name)
+                        if not ok_bridge and not in_handshake:
+                            await asyncio.to_thread(self.call_audio.stop)
+                            await self._forward_to_phone({"action": "call_control", "cmd": "transfer_to_phone"})
+                            audio_on_pc = False
+                            self.phone_state["call_audio_on_pc"] = False
+                            out_dev = "Phone Speaker" if speaker_on else "Phone Earpiece"
+                            in_dev = "Phone Mic"
+                        elif ok_bridge:
+                            out_dev = self.call_audio.output_device or "Laptop Speakers"
+                            in_dev = self.call_audio.input_device or "Laptop Mic"
+                        else:
+                            out_dev = "Connecting..."
+                            in_dev = "Connecting..."
                 else:
                     if not in_handshake and self.call_audio.is_active:
                         await asyncio.to_thread(self.call_audio.stop)
@@ -4689,11 +4702,15 @@ class AllConnectServer:
             dest = self.transfer_server.save_dir / safe_name
             if dest.exists():
                 stem, suf = dest.stem, dest.suffix
+                found_unique = False
                 for idx in range(1, 500):
                     cand = self.transfer_server.save_dir / f"{stem}_{idx}{suf}"
                     if not cand.exists():
                         dest = cand
+                        found_unique = True
                         break
+                if not found_unique:
+                    dest = self.transfer_server.save_dir / f"{stem}_{secrets.token_hex(4)}{suf}"
 
             await asyncio.to_thread(dest.write_bytes, raw_bytes)
 
@@ -4831,7 +4848,8 @@ class AllConnectServer:
                     "action": "enroll_unlock_result",
                     "ok": ok_enroll,
                     "message": enroll_msg,
-                    "pc_id": self.security.identity.get("device_name", "PC"),
+                    "pc_id": self.security.get_pc_id(),
+                    "pc_name": self.security.identity.get("device_name", "PC"),
                     "vault_ready": vault_ready,
                 },
             )
@@ -5030,9 +5048,9 @@ class AllConnectServer:
 
         if not self._is_feature_enabled("file_sharing"):
             await self._send_http_json_response(
-                write_fn, 403, {"ok": False, "error": "File Sharing is OFF in Settings"}, keep_alive=keep_alive
+                write_fn, 403, {"ok": False, "error": "File Sharing is OFF in Settings"}, keep_alive=False
             )
-            return keep_alive
+            return False
 
         clen_raw = headers.get("content-length", "").strip()
         clen = 0
@@ -5067,13 +5085,35 @@ class AllConnectServer:
             safe_ok, dir_path, path_err = is_safe_pc_path(raw_dir)
             if not safe_ok or dir_path is None:
                 await self._send_http_json_response(
-                    write_fn, 403, {"ok": False, "error": path_err}, keep_alive=keep_alive
+                    write_fn, 403, {"ok": False, "error": path_err}, keep_alive=False
                 )
-                return keep_alive
+                return False
             dir_path.mkdir(parents=True, exist_ok=True)
             save_dir = dir_path
         else:
             save_dir = get_default_save_dir()
+
+        import shutil as _shutil
+        try:
+            free_bytes = _shutil.disk_usage(save_dir).free
+            if clen > 0 and free_bytes < (clen + 16 * 1024 * 1024):
+                await self._send_http_json_response(
+                    write_fn,
+                    507,
+                    {"ok": False, "error": "Insufficient disk space on PC"},
+                    keep_alive=False,
+                )
+                return False
+            if free_bytes < (16 * 1024 * 1024):
+                await self._send_http_json_response(
+                    write_fn,
+                    507,
+                    {"ok": False, "error": "Insufficient disk space on PC"},
+                    keep_alive=False,
+                )
+                return False
+        except OSError:
+            pass
 
         if headers.get("expect", "").strip().lower() == "100-continue":
             await write_fn(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -5084,6 +5124,7 @@ class AllConnectServer:
         written = 0
         t_start = time.perf_counter()
 
+        chunk_error_msg = ""
         try:
             with open(part_path, "wb") as fh:
                 if "chunked" in te:
@@ -5096,12 +5137,25 @@ class AllConnectServer:
                         sz_str = line.decode("ascii", errors="ignore").split(";", 1)[0].strip()
                         if not sz_str:
                             continue
-                        sz = int(sz_str, 16)
+                        try:
+                            sz = int(sz_str, 16)
+                        except ValueError:
+                            chunk_error_msg = "Malformed chunk size"
+                            break
+                        if sz < 0:
+                            chunk_error_msg = "Negative chunk size"
+                            break
                         if sz == 0:
                             await asyncio.wait_for(reader.readline(), timeout=5.0)
                             if resume_read_fn is not None:
                                 resume_read_fn()
                             break
+                        try:
+                            if _shutil.disk_usage(save_dir).free < (sz + 8 * 1024 * 1024):
+                                raise OSError(28, "Insufficient disk space during upload")
+                        except OSError as disk_exc:
+                            if getattr(disk_exc, "errno", None) == 28:
+                                raise
                         rem = sz
                         while rem > 0:
                             piece = await asyncio.wait_for(
@@ -5130,15 +5184,28 @@ class AllConnectServer:
                         await asyncio.to_thread(fh.write, piece)
                         written += len(piece)
                         rem -= len(piece)
+            if chunk_error_msg:
+                try:
+                    part_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                await self._send_http_json_response(
+                    write_fn,
+                    400,
+                    {"ok": False, "error": chunk_error_msg},
+                    keep_alive=False,
+                )
+                return False
             os.replace(part_path, dest_path)
         except Exception as exc:
             try:
                 part_path.unlink(missing_ok=True)
             except Exception:
                 pass
+            err_status = 507 if getattr(exc, "errno", None) == 28 else 500
             try:
                 await self._send_http_json_response(
-                    write_fn, 500, {"ok": False, "error": f"Upload failed: {exc}"}, keep_alive=False
+                    write_fn, err_status, {"ok": False, "error": f"Upload failed: {exc}"}, keep_alive=False
                 )
             except Exception:
                 pass
@@ -5335,7 +5402,11 @@ class AllConnectServer:
             scope = str(req_j.get("scope", "cinema")).strip()
             target = str(req_j.get("target", ""))
             max_ttl = 14400 if scope.lower() == "cinema" else 3600
-            ttl = min(max_ttl, max(60, int(req_j.get("ttl", 900) or 900)))
+            try:
+                raw_ttl = int(req_j.get("ttl", 900) or 900)
+            except (ValueError, TypeError):
+                raw_ttl = 900
+            ttl = min(max_ttl, max(60, raw_ttl))
             tok = self.security.mint_scoped_token(dev_id, scope=scope, target=target, ttl_seconds=ttl)
             await self._send_http_json_response(
                 write_fn, 200, {"ok": True, "token": tok, "expires_in": ttl}, keep_alive=keep_alive
@@ -5494,6 +5565,9 @@ class AllConnectServer:
         ack_task = asyncio.create_task(_ack_reader())
         try:
             while not closed_by_reader:
+                if not self._is_feature_enabled("remote_pc_on_phone"):
+                    await websocket.close(code=4003, reason="Feature disabled")
+                    break
                 t0 = time.monotonic()
                 if len(send_times) >= max_inflight:
                     oldest_age = time.monotonic() - send_times[0]
@@ -5556,6 +5630,9 @@ class AllConnectServer:
         self.phone_state["vcam_active"] = True
         try:
             async for msg in websocket:
+                if not self._is_feature_enabled("phone_camera"):
+                    await websocket.close(code=4003, reason="Feature disabled")
+                    break
                 if isinstance(msg, str):
                     try:
                         ctrl = json.loads(msg)
@@ -5608,6 +5685,9 @@ class AllConnectServer:
         self._active_phone_screen_ws = websocket
         try:
             async for msg in websocket:
+                if not self._is_feature_enabled("remote_phone_on_pc"):
+                    await websocket.close(code=4003, reason="Feature disabled")
+                    break
                 if isinstance(msg, str):
                     try:
                         meta = json.loads(msg)

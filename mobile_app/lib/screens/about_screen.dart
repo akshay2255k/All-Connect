@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/connection_service.dart';
+import '../services/update_service.dart';
 import '../theme/mobile_glass_theme.dart';
 
 class SocialLinksRow extends StatelessWidget {
@@ -269,7 +270,7 @@ class _AboutScreenState extends State<AboutScreen> {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        'Version 1.3.8',
+                        'Version ${UpdateService.currentVersion}',
                         style: TextStyle(fontSize: 11.5, color: p.textSecondary),
                       ),
                     ],
@@ -370,7 +371,7 @@ const List<(String, String)> _mobileFeaturesEn = [
   ('Desktop Companion Mini Side Panel (Ctrl + Alt + A) with Live ON/OFF State', 'Open a sleek right-edge quick drawer for toggles, notifications, replies, and drag-and-drop file send with a live Panel ON/OFF indicator.'),
   ('Smart Phone & Laptop Utilities (Find My Phone, DND, Battery Alerts, Live Telemetry, Wallpaper Sync)', 'Ring your phone at max volume, toggle DND, monitor battery alerts, and view live phone status and wallpaper.'),
   ('Additional Features Store (On-Demand Cloud Packs, Zero Bloat)', 'Download optional feature packs separately from the cloud only when you want them.'),
-  ('AI Clarity Ultra Pro Volume Booster (900% PC / 500% Phone + OEM Audio Protection)', 'Boost laptop audio up to 900% and phone audio up to 500% with AI Clarity Ultra Pro and automatic Acer TrueHarmony™ / OEM audio restore when OFF.'),
+  ('AI Clarity Ultra Pro Volume Booster (900% PC / 900% Phone + OEM Audio Protection)', 'Boost laptop audio up to 900% and phone audio up to 500% with AI Clarity Ultra Pro and automatic Acer TrueHarmony™ / OEM audio restore when OFF.'),
   ('True Multi-App Virtual Display (v1.0.0 Cloud Pack)', 'Run multiple Android apps simultaneously in separate 60 FPS Windows desktop windows via ADB / Wireless Debugging with automatic Pop-Out fallback.'),
   ('Offline Bluetooth Instant Hotspot, Animated Blue Wi-Fi & Live Dual-SIM Signal', 'Trigger phone hotspot over Bluetooth when offline, toggle animated blue Wi-Fi, use the icon-only Companion Panel pill, and view live Dual-SIM signal bars.'),
   ('Universal Control (Ctrl + Alt + P) with Precision Touchpad + Mouse', 'Control your phone seamlessly using your laptop Precision Touchpad and mouse with zero-stuck modifier handling.'),
@@ -408,7 +409,7 @@ const List<(String, String)> _mobileFeaturesMl = [
   ('ഡെസ്ക്ടോപ്പ് കമ്പാനിയൻ മിനി സൈഡ് പാനൽ (Ctrl + Alt + A) — ലൈവ് ON/OFF സ്റ്റാറ്റസ്', 'വലതുവശത്ത് തുറക്കുന്ന ഗ്ലാസ് പാനലിൽ ടോഗിളുകൾ, നോട്ടിഫിക്കേഷനുകൾ, ഡ്രാഗ്-ഡ്രോപ്പ് ഫയൽ സെൻഡ് എന്നിവയും Panel ON/OFF സൂചനയും ലഭ്യമാണ്.'),
   ('സ്മാർട്ട് ഫോൺ & ലാപ്‌ടോപ്പ് യൂട്ടിലിറ്റികൾ (Find My Phone, DND, ബാറ്ററി അലേർട്ട്, വാൾപേപ്പർ സിങ്ക്)', 'ഫോൺ റിംഗ് ചെയ്യിക്കാനും DND മാറ്റാനും ബാറ്ററി അലേർട്ടുകളും ലൈവ് സ്റ്റാറ്റസും കാണാനും സാധിക്കും.'),
   ('അഡീഷണൽ ഫീച്ചേഴ്സ് സ്റ്റോർ (ഓൺ-ഡിമാൻഡ് ക്ലൗഡ് പാക്കുകൾ)', 'ആവശ്യമുള്ളപ്പോൾ മാത്രം ക്ലൗഡിൽ നിന്ന് അധിക ഫീച്ചർ പാക്കുകൾ ഡൗൺലോഡ് ചെയ്യാം.'),
-  ('AI ക്ലാരിറ്റി അൾട്രാ പ്രോ വോളിയം ബൂസ്റ്റർ (900% PC / 500% ഫോൺ + OEM ഓഡിയോ സംരക്ഷണം)', 'AI ക്ലാരിറ്റി അൾട്രാ പ്രോയോടെ ലാപ്‌ടോപ്പ് 900%-ഉം ഫോൺ 500%-ഉം വരെ ശബ്ദം കൂട്ടാം; OFF ചെയ്യുമ്പോൾ TrueHarmony / OEM ഓഡിയോ പൂർണ്ണമായി തിരികെ ലഭിക്കും.'),
+  ('AI ക്ലാരിറ്റി അൾട്രാ പ്രോ വോളിയം ബൂസ്റ്റർ (900% PC / 900% ഫോൺ + OEM ഓഡിയോ സംരക്ഷണം)', 'AI ക്ലാരിറ്റി അൾട്രാ പ്രോയോടെ ലാപ്‌ടോപ്പ് 900%-ഉം ഫോൺ 500%-ഉം വരെ ശബ്ദം കൂട്ടാം; OFF ചെയ്യുമ്പോൾ TrueHarmony / OEM ഓഡിയോ പൂർണ്ണമായി തിരികെ ലഭിക്കും.'),
   ('ട്രൂ മൾട്ടി-ആപ്പ് വെർച്വൽ ഡിസ്‌പ്ലേ (v1.0.0 ക്ലൗഡ് പാക്ക്)', 'ADB / വയർലെസ് ഡീബഗ്ഗിംഗ് വഴി ഒന്നിലധികം ആൻഡ്രോയിഡ് ആപ്പുകൾ ഒരേസമയം 60 FPS Windows വിൻഡോകളിൽ ഓട്ടോ പോപ്പ്-ഔട്ട് ഫാൾബാക്കോടെ പ്രവർത്തിപ്പിക്കാം.'),
   ('ഓഫ്‌ലൈൻ ബ്ലൂടൂത്ത് ഇൻസ്റ്റന്റ് ഹോട്ട്‌സ്‌പോട്ട്, ബ്ലൂ Wi-Fi ടോഗിൾ & ഡ്യുവൽ-സിം സിഗ്നൽ', 'ഇന്റർനെറ്റ് ഇല്ലാതെയും ബ്ലൂടൂത്ത് വഴി ഫോൺ ഹോട്ട്‌സ്‌പോട്ട് ഓണാക്കാം, ആനിമേറ്റഡ് ബ്ലൂ Wi-Fi ടോഗിൾ, ഐക്കൺ-ഒൺലി പാനൽ പിൽ, ഡ്യുവൽ-സിം സിഗ്നൽ എന്നിവയും ഉപയോഗിക്കാം.'),
   ('യൂണിവേഴ്സൽ കൺട്രോൾ (Ctrl + Alt + P) — പ്രിസിഷൻ ടച്ച്പാഡ് & മൗസ്', 'ലാപ്‌ടോപ്പ് പ്രിസിഷൻ ടച്ച്പാഡും മൗസും ഉപയോഗിച്ച് ഫോൺ സുഗമമായി നിയന്ത്രിക്കാം.'),
@@ -453,12 +454,14 @@ class _SectionCard extends StatelessWidget {
             children: [
               Icon(icon, color: p.primary, size: 19),
               const SizedBox(width: 9),
-              Text(
-                title,
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: p.textPrimary,
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: p.textPrimary,
+                  ),
                 ),
               ),
             ],

@@ -23,6 +23,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   final FocusNode _keyFocusNode = FocusNode();
 
   final Map<int, Offset> _activePointers = <int, Offset>{};
+  final Set<String> _pressedButtons = <String>{};
   int _maxPointersInGesture = 0;
   DateTime? _gestureStartTime;
   double _totalMovement = 0.0;
@@ -43,18 +44,30 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   void initState() {
     super.initState();
     _resetInputController();
-    _flushTimer = Timer.periodic(
+  }
+
+  void _startFlushTimerIfNeeded() {
+    _flushTimer ??= Timer.periodic(
       const Duration(milliseconds: 16),
       (_) => _flushPendingMovement(),
     );
   }
 
+  void _stopFlushTimer() {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+  }
+
   @override
   void dispose() {
-    _flushTimer?.cancel();
-    if (_dragLocked) {
+    _stopFlushTimer();
+    if (_dragLocked || _pressedButtons.contains('left')) {
       widget.connection.sendMouseButton('left', 'up');
     }
+    if (_pressedButtons.contains('right')) {
+      widget.connection.sendMouseButton('right', 'up');
+    }
+    _pressedButtons.clear();
     _keyController.dispose();
     _keyFocusNode.dispose();
     super.dispose();
@@ -99,6 +112,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       _totalMovement = 0.0;
       _maxPointersInGesture = 1;
       _scrollAccum = 0.0;
+      _startFlushTimerIfNeeded();
     }
     _activePointers[event.pointer] = event.position;
     if (_activePointers.length > _maxPointersInGesture) {
@@ -120,7 +134,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       _pendingDx += delta.dx * _sensitivity;
       _pendingDy += delta.dy * _sensitivity;
     } else if (_activePointers.length >= 2) {
-      _scrollAccum += delta.dy;
+      _scrollAccum += delta.dy / _activePointers.length;
       const threshold = 14.0;
       while (_scrollAccum.abs() >= threshold) {
         final step = _scrollAccum > 0 ? 60 : -60;
@@ -133,6 +147,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   void _onPointerUp(PointerUpEvent event) {
     _activePointers.remove(event.pointer);
     if (_activePointers.isEmpty) {
+      _stopFlushTimer();
       _flushPendingMovement();
       final elapsed = _gestureStartTime == null
           ? 999
@@ -159,6 +174,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   void _onPointerCancel(PointerCancelEvent event) {
     _activePointers.remove(event.pointer);
     if (_activePointers.isEmpty) {
+      _stopFlushTimer();
       _maxPointersInGesture = 0;
       _scrollAccum = 0.0;
     }
@@ -395,54 +411,76 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                     children: [
                       _ShortcutChip(
                         label: 'Esc',
-                        onTap: () => widget.connection.sendKeyboardKey('esc'),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection.sendKeyboardKey('esc'),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Tab',
-                        onTap: () => widget.connection.sendKeyboardKey('tab'),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection.sendKeyboardKey('tab'),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Win',
-                        onTap: () => widget.connection.sendKeyboardKey('win'),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection.sendKeyboardKey('win'),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Alt+Tab',
-                        onTap: () => widget.connection
-                            .sendKeyboardShortcut(['alt', 'tab']),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection
+                              .sendKeyboardShortcut(['alt', 'tab']),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Copy',
-                        onTap: () => widget.connection
-                            .sendKeyboardShortcut(['ctrl', 'c']),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection
+                              .sendKeyboardShortcut(['ctrl', 'c']),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Paste',
-                        onTap: () => widget.connection
-                            .sendKeyboardShortcut(['ctrl', 'v']),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection
+                              .sendKeyboardShortcut(['ctrl', 'v']),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Undo',
-                        onTap: () => widget.connection
-                            .sendKeyboardShortcut(['ctrl', 'z']),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection
+                              .sendKeyboardShortcut(['ctrl', 'z']),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Select All',
-                        onTap: () => widget.connection
-                            .sendKeyboardShortcut(['ctrl', 'a']),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection
+                              .sendKeyboardShortcut(['ctrl', 'a']),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Desktop',
-                        onTap: () => widget.connection
-                            .sendKeyboardShortcut(['win', 'd']),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection
+                              .sendKeyboardShortcut(['win', 'd']),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Refresh',
-                        onTap: () => widget.connection.sendKeyboardKey('f5'),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection.sendKeyboardKey('f5'),
+                        ),
                       ),
                       _ShortcutChip(
                         label: 'Close',
-                        onTap: () => widget.connection
-                            .sendKeyboardShortcut(['alt', 'f4']),
+                        onTap: () => _enqueueKeyAction(
+                          () => widget.connection
+                              .sendKeyboardShortcut(['alt', 'f4']),
+                        ),
                       ),
                     ],
                   ),
@@ -530,40 +568,45 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                         Expanded(
                           child: _ArrowKeyButton(
                             icon: Icons.keyboard_arrow_left_rounded,
-                            onTap: () =>
-                                widget.connection.sendKeyboardKey('left'),
+                            onTap: () => _enqueueKeyAction(
+                              () => widget.connection.sendKeyboardKey('left'),
+                            ),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: _ArrowKeyButton(
                             icon: Icons.keyboard_arrow_up_rounded,
-                            onTap: () =>
-                                widget.connection.sendKeyboardKey('up'),
+                            onTap: () => _enqueueKeyAction(
+                              () => widget.connection.sendKeyboardKey('up'),
+                            ),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: _ArrowKeyButton(
                             icon: Icons.keyboard_arrow_down_rounded,
-                            onTap: () =>
-                                widget.connection.sendKeyboardKey('down'),
+                            onTap: () => _enqueueKeyAction(
+                              () => widget.connection.sendKeyboardKey('down'),
+                            ),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: _ArrowKeyButton(
                             icon: Icons.keyboard_arrow_right_rounded,
-                            onTap: () =>
-                                widget.connection.sendKeyboardKey('right'),
+                            onTap: () => _enqueueKeyAction(
+                              () => widget.connection.sendKeyboardKey('right'),
+                            ),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: _ArrowKeyButton(
                             icon: Icons.delete_outline_rounded,
-                            onTap: () =>
-                                widget.connection.sendKeyboardKey('delete'),
+                            onTap: () => _enqueueKeyAction(
+                              () => widget.connection.sendKeyboardKey('delete'),
+                            ),
                           ),
                         ),
                       ],
@@ -582,15 +625,18 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                         child: GestureDetector(
                           onTapDown: (_) {
                             HapticFeedback.selectionClick();
+                            _pressedButtons.add('left');
                             widget.connection.sendMouseButton('left', 'down');
                           },
                           onTapUp: (_) {
+                            _pressedButtons.remove('left');
                             widget.connection.sendMouseButton('left', 'up');
                             if (_dragLocked) {
                               setState(() => _dragLocked = false);
                             }
                           },
                           onTapCancel: () {
+                            _pressedButtons.remove('left');
                             widget.connection.sendMouseButton('left', 'up');
                             if (_dragLocked) {
                               setState(() => _dragLocked = false);
@@ -611,7 +657,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                               style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: p.textSecondary,
+                                color: p.textPrimary,
                               ),
                             ),
                           ),
@@ -628,22 +674,17 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                             alignment: Alignment.center,
                             decoration: BoxDecoration(
                               color: _dragLocked
-                                  ? const Color(0xFF00D2B8)
-                                      .withValues(alpha: 0.2)
-                                  : const Color(0xFF131B2E),
+                                  ? p.primary.withValues(alpha: 0.2)
+                                  : p.glassFill,
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
-                                color: _dragLocked
-                                    ? const Color(0xFF00D2B8)
-                                    : Colors.white.withValues(alpha: 0.1),
+                                color: _dragLocked ? p.primary : p.glassBorder,
                               ),
                             ),
                             child: Icon(
                               Icons.pan_tool_alt_rounded,
                               size: 20,
-                              color: _dragLocked
-                                  ? const Color(0xFF00D2B8)
-                                  : Colors.white54,
+                              color: _dragLocked ? p.primary : p.textSecondary,
                             ),
                           ),
                         ),
@@ -654,30 +695,33 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                         child: GestureDetector(
                           onTapDown: (_) {
                             HapticFeedback.selectionClick();
+                            _pressedButtons.add('right');
                             widget.connection.sendMouseButton('right', 'down');
                           },
                           onTapUp: (_) {
+                            _pressedButtons.remove('right');
                             widget.connection.sendMouseButton('right', 'up');
                           },
                           onTapCancel: () {
+                            _pressedButtons.remove('right');
                             widget.connection.sendMouseButton('right', 'up');
                           },
                           child: Container(
                             height: 48,
                             alignment: Alignment.center,
                             decoration: BoxDecoration(
-                              color: const Color(0xFF131B2E),
+                              color: p.glassFill,
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.1),
+                                color: p.glassBorder,
                               ),
                             ),
-                            child: const Text(
+                            child: Text(
                               'Right Click',
                               style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: Colors.white70,
+                                color: p.textPrimary,
                               ),
                             ),
                           ),
@@ -809,10 +853,11 @@ class _ShortcutChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: Material(
-        color: const Color(0xFF131B2E),
+        color: p.glassFill,
         borderRadius: BorderRadius.circular(10),
         child: InkWell(
           borderRadius: BorderRadius.circular(10),
@@ -825,16 +870,14 @@ class _ShortcutChip extends StatelessWidget {
             alignment: Alignment.center,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.09),
-              ),
+              border: Border.all(color: p.glassBorder),
             ),
             child: Text(
               label,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
-                color: Colors.white70,
+                color: p.textPrimary,
               ),
             ),
           ),
@@ -852,8 +895,9 @@ class _ArrowKeyButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return Material(
-      color: const Color(0xFF131B2E),
+      color: p.glassFill,
       borderRadius: BorderRadius.circular(12),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
@@ -866,11 +910,9 @@ class _ArrowKeyButton extends StatelessWidget {
           alignment: Alignment.center,
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: Colors.white.withValues(alpha: 0.08),
-            ),
+            border: Border.all(color: p.glassBorder),
           ),
-          child: Icon(icon, size: 22, color: Colors.white70),
+          child: Icon(icon, size: 22, color: p.textPrimary),
         ),
       ),
     );
@@ -892,10 +934,11 @@ class _CompactKeyButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return Tooltip(
       message: tooltip,
       child: Material(
-        color: accent ? const Color(0xFF00D2B8) : const Color(0xFF131B2E),
+        color: accent ? p.primary : p.glassFill,
         borderRadius: BorderRadius.circular(14),
         child: InkWell(
           borderRadius: BorderRadius.circular(14),
@@ -909,7 +952,7 @@ class _CompactKeyButton extends StatelessWidget {
             child: Icon(
               icon,
               size: 20,
-              color: accent ? const Color(0xFF0B101B) : Colors.white70,
+              color: accent ? const Color(0xFF0B101B) : p.textPrimary,
             ),
           ),
         ),

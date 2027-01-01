@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import socket
 import time
 import uuid
@@ -228,12 +229,20 @@ class AuthRateLimiter:
 
 
 def is_safe_pc_path(raw_path: str) -> tuple[bool, Path | None, str]:
-    """Canonicalizes PC path and blocks traversal, null bytes, and protected OS/vault locations."""
+    """Canonicalizes PC path and blocks traversal, null bytes, ADS, and protected OS/vault locations."""
     if not raw_path or "\x00" in raw_path:
         return False, None, "Invalid path"
+    # Reject NTFS Alternate Data Streams and colons after drive-letter index 1
+    if ":" in raw_path[2:]:
+        return False, None, "Alternate Data Streams / invalid colon denied"
     norm_raw = raw_path.replace("\\", "/")
-    if any(part == ".." for part in norm_raw.split("/")):
+    parts = norm_raw.split("/")
+    if any(part == ".." for part in parts):
         return False, None, "Path traversal denied"
+    # Reject trailing dots or spaces on Windows path segments
+    for part in parts:
+        if part and part != "." and part != part.rstrip(". "):
+            return False, None, "Invalid trailing dot or space in path"
     try:
         expanded = Path(raw_path).expanduser()
         if not expanded.is_absolute():
@@ -249,6 +258,7 @@ def is_safe_pc_path(raw_path: str) -> tuple[bool, Path | None, str]:
     progdata = get_programdata_dir()
     unlock_dir = str(progdata / "unlock").lower().replace("/", "\\")
     apo_dir = str(progdata / "audio_apo").lower().replace("/", "\\")
+    data_dir = str(get_data_dir()).lower().replace("/", "\\")
     local_packs_dir = str(get_data_dir() / "additional_packs").lower().replace("/", "\\")
     localappdata_packs_dir = str(
         Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
@@ -264,6 +274,7 @@ def is_safe_pc_path(raw_path: str) -> tuple[bool, Path | None, str]:
     ).lower().replace("/", "\\")
     win_dir = os.environ.get("WINDIR", r"C:\Windows").lower().replace("/", "\\")
     forbidden_prefixes = [
+        data_dir,
         unlock_dir,
         apo_dir,
         local_packs_dir,
@@ -300,7 +311,7 @@ class SecurityManager:
 
     def _atomic_write_json(self, path: Path, payload: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=4)
         os.replace(tmp, path)
@@ -436,8 +447,13 @@ class SecurityManager:
             self._active_pairing_tokens.pop(submitted_token, None)
             return False, "QR pairing token expired. Refresh QR on PC."
 
-        phone_pub_raw = b64d(phone_public_key_b64)
-        token_raw = b64d(submitted_token)
+        try:
+            phone_pub_raw = b64d(phone_public_key_b64)
+            token_raw = b64d(submitted_token)
+        except Exception:
+            return False, "Invalid base64 encoding in pairing request."
+        if len(phone_pub_raw) != 32:
+            return False, "Invalid X25519 public key length (expected 32 bytes)."
         aes_key = derive_shared_key(self._get_private_key(), phone_pub_raw, token_raw)
 
         self.paired_devices[phone_id] = {
@@ -497,15 +513,15 @@ class SecurityManager:
         nonce = str(headers.get("x-ac-nonce", "")).strip()
         sig = str(headers.get("x-ac-sig", "")).strip()
 
-        for rk in (peer_ip, dev_id):
+        rate_keys = (peer_ip, dev_id) if peer_ip else (dev_id or "unknown_local",)
+        for rk in rate_keys:
             blocked, rem = self.http_rate_limiter.is_blocked(rk)
             if blocked:
                 return False, dev_id, f"Rate limited. Retry in {rem}s"
 
         key = self.get_hmac_key(dev_id)
         if key is None:
-            if peer_ip:
-                self.http_rate_limiter.record_failure(peer_ip)
+            self.http_rate_limiter.record_failure(peer_ip or dev_id or "unknown_local")
             return False, dev_id, "Unknown or untrusted device"
 
         ok, msg = verify_hmac_signature(
@@ -519,14 +535,12 @@ class SecurityManager:
             seen_nonces=self._seen_nonces,
         )
         if not ok:
-            if peer_ip:
-                self.http_rate_limiter.record_failure(peer_ip)
-            elif dev_id:
-                self.http_rate_limiter.record_failure(dev_id)
+            self.http_rate_limiter.record_failure(peer_ip or dev_id or "unknown_local")
             return False, dev_id, msg
 
         self.http_rate_limiter.clear(peer_ip)
         self.http_rate_limiter.clear(dev_id)
+        self.http_rate_limiter.clear("unknown_local")
         return True, dev_id, "OK"
 
     def mint_scoped_token(
@@ -577,7 +591,7 @@ class SecurityManager:
             return False, "", "Token expired"
         if str(payload.get("scope", "")) != required_scope:
             return False, "", "Invalid token scope"
-        if target and str(payload.get("target", "")) not in ("", target):
+        if target and str(payload.get("target", "")) != target:
             return False, "", "Token target mismatch"
         dev_id = str(payload.get("device_id", ""))
         if not self.is_trusted_device(dev_id):

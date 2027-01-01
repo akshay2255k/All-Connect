@@ -34,10 +34,12 @@ class _WindowsSetupAndUnlockCardsState
   bool _busyReconnectTunnel = false;
   bool _busySyncKeys = false;
   bool _busySaveCreds = false;
+  bool _busyEnrollPhone = false;
   bool _obscurePwd = true;
   bool _editingSavedCreds = false;
   String _unlockFeedback = '';
   bool _unlockFeedbackOk = true;
+  final List<Timer> _refreshTimers = [];
 
   final TextEditingController _userCtrl = TextEditingController();
   final TextEditingController _pwdCtrl = TextEditingController();
@@ -50,46 +52,66 @@ class _WindowsSetupAndUnlockCardsState
 
   @override
   void dispose() {
+    for (final t in _refreshTimers) {
+      t.cancel();
+    }
+    _refreshTimers.clear();
     _userCtrl.dispose();
     _pwdCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _refreshAll() async {
-    final results = await Future.wait<dynamic>([
-      widget.sendIpc(
-        {'action': 'get_system_setup_status'},
-        timeout: const Duration(seconds: 6),
-      ),
-      widget.sendIpc(
-        {'action': 'get_unlock_setup_status'},
-        timeout: const Duration(seconds: 6),
-      ),
-      widget.sendIpc(
-        {'action': 'get_status'},
-        timeout: const Duration(seconds: 5),
-      ),
-    ]);
-    final sys = results[0];
-    final unlock = results[1];
-    final gw = results[2];
-    if (!mounted) return;
-    setState(() {
-      _loading = false;
-      if (sys is Map && sys['ok'] == true) {
-        _sysStatus = Map<String, dynamic>.from(sys);
-      }
-      if (unlock is Map && unlock['ok'] == true) {
-        _unlockStatus = Map<String, dynamic>.from(unlock);
-        final detected = (_unlockStatus['detected_username'] ?? '').toString();
-        if (_userCtrl.text.trim().isEmpty && detected.isNotEmpty) {
-          _userCtrl.text = detected;
-        }
-      }
-      if (gw is Map && gw['ok'] == true) {
-        _gwStatus = Map<String, dynamic>.from(gw);
+  void _scheduleRefresh(Duration delay) {
+    final t = Timer(delay, () {
+      if (mounted) {
+        unawaited(_refreshAll());
       }
     });
+    _refreshTimers.add(t);
+  }
+
+  Future<void> _refreshAll() async {
+    try {
+      final results = await Future.wait<dynamic>([
+        widget.sendIpc(
+          {'action': 'get_system_setup_status'},
+          timeout: const Duration(seconds: 6),
+        ),
+        widget.sendIpc(
+          {'action': 'get_unlock_setup_status'},
+          timeout: const Duration(seconds: 6),
+        ),
+        widget.sendIpc(
+          {'action': 'get_status'},
+          timeout: const Duration(seconds: 5),
+        ),
+      ]);
+      final sys = results[0];
+      final unlock = results[1];
+      final gw = results[2];
+      if (!mounted) return;
+      setState(() {
+        if (sys is Map && sys['ok'] == true) {
+          _sysStatus = Map<String, dynamic>.from(sys);
+        }
+        if (unlock is Map && unlock['ok'] == true) {
+          _unlockStatus = Map<String, dynamic>.from(unlock);
+          final detected = (_unlockStatus['detected_username'] ?? '').toString();
+          if (_userCtrl.text.trim().isEmpty && detected.isNotEmpty) {
+            _userCtrl.text = detected;
+          }
+        }
+        if (gw is Map && gw['ok'] == true) {
+          _gwStatus = Map<String, dynamic>.from(gw);
+        }
+      });
+    } catch (_) {
+      // Keep last known state and stop loading spinner in finally.
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
+    }
   }
 
   Future<void> _reconnectGlobalTunnel() async {
@@ -103,8 +125,8 @@ class _WindowsSetupAndUnlockCardsState
       final msg = (res is Map ? res['message']?.toString() : null) ??
           'Global Cloud tunnel reconnect triggered.';
       widget.showBanner(msg);
-      Future<void>.delayed(const Duration(seconds: 2), _refreshAll);
-      Future<void>.delayed(const Duration(seconds: 5), _refreshAll);
+      _scheduleRefresh(const Duration(seconds: 2));
+      _scheduleRefresh(const Duration(seconds: 5));
     } finally {
       if (mounted) setState(() => _busyReconnectTunnel = false);
     }
@@ -121,8 +143,8 @@ class _WindowsSetupAndUnlockCardsState
       final msg = (res is Map ? res['message']?.toString() : null) ??
           'Unlock key sync requested.';
       widget.showBanner(msg);
-      Future<void>.delayed(const Duration(seconds: 1), _refreshAll);
-      Future<void>.delayed(const Duration(seconds: 4), _refreshAll);
+      _scheduleRefresh(const Duration(seconds: 1));
+      _scheduleRefresh(const Duration(seconds: 4));
     } finally {
       if (mounted) setState(() => _busySyncKeys = false);
     }
@@ -139,15 +161,23 @@ class _WindowsSetupAndUnlockCardsState
       final msg = (res is Map ? res['message']?.toString() : null) ??
           'Elevated setup launched.';
       widget.showBanner(msg);
-      Future<void>.delayed(const Duration(seconds: 4), _refreshAll);
-      Future<void>.delayed(const Duration(seconds: 9), _refreshAll);
+      _scheduleRefresh(const Duration(seconds: 4));
+      _scheduleRefresh(const Duration(seconds: 9));
     } finally {
       if (mounted) setState(() => _busySetup = false);
     }
   }
 
   Future<void> _saveCredentials() async {
+    final user = _userCtrl.text.trim();
     final pwd = _pwdCtrl.text;
+    if (user.isEmpty) {
+      setState(() {
+        _unlockFeedbackOk = false;
+        _unlockFeedback = 'Enter your Windows account username first.';
+      });
+      return;
+    }
     if (pwd.isEmpty) {
       setState(() {
         _unlockFeedbackOk = false;
@@ -163,7 +193,7 @@ class _WindowsSetupAndUnlockCardsState
       final res = await widget.sendIpc(
         {
           'action': 'save_unlock_credentials',
-          'username': _userCtrl.text.trim(),
+          'username': user,
           'password': pwd,
         },
         timeout: const Duration(seconds: 15),
@@ -175,15 +205,39 @@ class _WindowsSetupAndUnlockCardsState
       setState(() {
         _unlockFeedbackOk = ok;
         _unlockFeedback = msg;
-        if (ok) _pwdCtrl.clear();
+        if (ok) {
+          _pwdCtrl.clear();
+          _editingSavedCreds = false;
+        }
       });
-      Future<void>.delayed(const Duration(seconds: 2), _refreshAll);
+      _scheduleRefresh(const Duration(seconds: 2));
     } finally {
       if (mounted) setState(() => _busySaveCreds = false);
     }
   }
 
   Future<void> _clearCredentials() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Reset Unlock Vault?'),
+        content: const Text(
+          'This will clear your saved Windows login credentials from the DPAPI vault. Remote Boot/Lock unlock will be disabled until you re-save them.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Reset / Clear'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
     setState(() => _busySaveCreds = true);
     try {
       final res = await widget.sendIpc(
@@ -197,21 +251,28 @@ class _WindowsSetupAndUnlockCardsState
         _unlockFeedbackOk = ok;
         _unlockFeedback = msg;
       });
-      Future<void>.delayed(const Duration(seconds: 2), _refreshAll);
+      _scheduleRefresh(const Duration(seconds: 2));
     } finally {
       if (mounted) setState(() => _busySaveCreds = false);
     }
   }
 
   Future<void> _triggerPhoneEnroll() async {
-    final res = await widget.sendIpc(
-      {'action': 'trigger_phone_biometric_enroll'},
-      timeout: const Duration(seconds: 6),
-    );
-    if (!mounted) return;
-    final msg = (res is Map ? res['message']?.toString() : null) ??
-        'Enrollment prompt sent to phone.';
-    widget.showBanner(msg);
+    if (_busyEnrollPhone) return;
+    setState(() => _busyEnrollPhone = true);
+    try {
+      final res = await widget.sendIpc(
+        {'action': 'trigger_phone_biometric_enroll'},
+        timeout: const Duration(seconds: 6),
+      );
+      if (!mounted) return;
+      final msg = (res is Map ? res['message']?.toString() : null) ??
+          'Enrollment prompt sent to phone.';
+      widget.showBanner(msg);
+      _scheduleRefresh(const Duration(seconds: 3));
+    } finally {
+      if (mounted) setState(() => _busyEnrollPhone = false);
+    }
   }
 
   @override
@@ -225,8 +286,7 @@ class _WindowsSetupAndUnlockCardsState
     final rawPcId = (_gwStatus['pc_id'] ?? '').toString().trim();
     final shortPcId = rawPcId.length > 14 ? '${rawPcId.substring(0, 14)}…' : rawPcId;
     final tunnelHealth = (_gwStatus['global_tunnel_health'] ?? '').toString();
-    final tunnelConnected = tunnelHealth == 'connected' ||
-        (_gwStatus['global_ws_url'] ?? '').toString().trim().isNotEmpty;
+    final tunnelConnected = tunnelHealth == 'connected';
     final bootReady = (_gwStatus['boot_unlock_ready'] == true) ||
         (_sysStatus['unlock_service'] == true &&
             _sysStatus['credential_provider'] == true &&
@@ -354,7 +414,7 @@ class _WindowsSetupAndUnlockCardsState
                     ),
                     _statusPill(
                       'Win11 Sign-In',
-                      _sysStatus['windows_hello_ready'] != false,
+                      _sysStatus.isNotEmpty && _sysStatus['windows_hello_ready'] == true,
                     ),
                     _statusPill('Virtual Camera', _sysStatus['vcam_ready'] == true),
                     _statusPill('Share Sheet', _sysStatus['share_target'] == true),
@@ -436,9 +496,9 @@ class _WindowsSetupAndUnlockCardsState
                 ),
                 if (widget.phoneConnected && !phoneEnrolled)
                   OutlinedButton.icon(
-                    onPressed: _triggerPhoneEnroll,
+                    onPressed: _busyEnrollPhone ? null : _triggerPhoneEnroll,
                     icon: const Icon(Icons.phonelink_lock_rounded, size: 16),
-                    label: const Text('Enroll Connected Phone'),
+                    label: Text(_busyEnrollPhone ? 'Sending...' : 'Enroll Connected Phone'),
                   ),
                 OutlinedButton.icon(
                   onPressed: () => setState(() => _editingSavedCreds = true),
@@ -584,9 +644,9 @@ class _WindowsSetupAndUnlockCardsState
                   ),
                   if (widget.phoneConnected && !phoneEnrolled)
                     OutlinedButton.icon(
-                      onPressed: _triggerPhoneEnroll,
+                      onPressed: _busyEnrollPhone ? null : _triggerPhoneEnroll,
                       icon: const Icon(Icons.phonelink_lock_rounded, size: 17),
-                      label: const Text('Enroll Connected Phone'),
+                      label: Text(_busyEnrollPhone ? 'Sending...' : 'Enroll Connected Phone'),
                     ),
                   if (credsSaved)
                     OutlinedButton.icon(

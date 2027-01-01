@@ -344,8 +344,42 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   String _mmsImageName = '';
   final Map<String, Uint8List> _mmsMediaCache = {};
   final Map<String, bool> _iconFileExistsCache = {};
+  final Set<String> _pullingPhonePaths = {};
+  DateTime? _onboardingGraceUntil;
+  bool _openingAppWindow = false;
+  bool _offlineHotspotBusy = false;
+  int _smsListGen = 0;
+  int _smsThreadGen = 0;
+  final ScrollController _smsThreadScrollCtrl = ScrollController();
   final ValueNotifier<int> _mediaUiTick = ValueNotifier<int>(0);
   final ValueNotifier<int> _packsUiTick = ValueNotifier<int>(0);
+
+  String _safeInitial(String s, {String fallback = '?'}) {
+    final trimmed = s.trim();
+    if (trimmed.isEmpty) return fallback;
+    final firstRune = trimmed.runes.first;
+    return String.fromCharCode(firstRune).toUpperCase();
+  }
+
+  Uint8List? _decodeMmsMediaCached(String b64) {
+    if (b64.isEmpty) return null;
+    final sig = '${b64.length}:${b64.hashCode}';
+    final cached = _mmsMediaCache.remove(sig);
+    if (cached != null) {
+      _mmsMediaCache[sig] = cached;
+      return cached;
+    }
+    try {
+      final bytes = base64Decode(b64);
+      if (_mmsMediaCache.length >= 30) {
+        _mmsMediaCache.remove(_mmsMediaCache.keys.first);
+      }
+      _mmsMediaCache[sig] = bytes;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
 
   final WindowsUpdateService _updateService = WindowsUpdateService();
 
@@ -524,6 +558,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
     _phoneFsSearchCtrl.dispose();
     _smsSearchCtrl.dispose();
     _smsReplyCtrl.dispose();
+    _smsThreadScrollCtrl.dispose();
     _appsSearchCtrl.dispose();
     super.dispose();
   }
@@ -983,7 +1018,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         _bootUnlockReady = status['boot_unlock_ready'] == true;
         _securityMode =
             (status['security_mode'] ?? 'LAN Strict HMAC').toString();
+        final prevPhoneConnected = _phoneConnected;
         _phoneConnected = devices.isNotEmpty;
+        if (prevPhoneConnected != _phoneConnected) {
+          _mediaUiTick.value++;
+        }
         if (!_phoneConnected) {
           _batteryPercent = 0;
           _isCharging = false;
@@ -1406,8 +1445,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   Future<void> _dismissNotification(PhoneNotificationEntry item) async {
     final entryKey = item.id.isNotEmpty ? item.id : item.notifKey;
     _replyControllers.remove(entryKey)?.dispose();
-    _sendingReplyIds.remove(item.id);
-    _replyStatusHints.remove(item.id);
+    _sendingReplyIds.remove(entryKey);
+    _replyStatusHints.remove(entryKey);
     setState(() {
       _notifications = _notifications
           .where((n) =>
@@ -1430,8 +1469,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   }
 
   Future<void> _sendNotificationReply(PhoneNotificationEntry item) async {
-    if (!item.canReply || _sendingReplyIds.contains(item.id)) return;
     final entryKey = item.id.isNotEmpty ? item.id : item.notifKey;
+    if (!item.canReply || _sendingReplyIds.contains(entryKey)) return;
     final controller = _replyControllerFor(entryKey);
     final replyText = controller.text.trim();
     if (replyText.isEmpty) {
@@ -1440,8 +1479,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
     }
 
     setState(() {
-      _sendingReplyIds.add(item.id);
-      _replyStatusHints.remove(item.id);
+      _sendingReplyIds.add(entryKey);
+      _replyStatusHints.remove(entryKey);
     });
 
     final resp = await _sendIpc({
@@ -1456,12 +1495,12 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         (ok ? 'Reply sent!' : 'Could not send reply');
 
     setState(() {
-      _sendingReplyIds.remove(item.id);
+      _sendingReplyIds.remove(entryKey);
       if (ok) {
         controller.clear();
-        _replyStatusHints[item.id] = 'Reply sent to ${item.appName}';
+        _replyStatusHints[entryKey] = 'Reply sent to ${item.appName}';
       } else {
-        _replyStatusHints[item.id] = msg;
+        _replyStatusHints[entryKey] = msg;
       }
     });
     _showBanner(ok ? 'Reply sent to ${item.appName}' : msg);
@@ -1473,24 +1512,28 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
       _showBanner('Type or select a phone number first');
       return;
     }
-    _dialController.text = number;
+    _dialController.value = TextEditingValue(
+      text: number,
+      selection: TextSelection.collapsed(offset: number.length),
+    );
     final resp = await _sendPhoneControl(
       'place_call',
       extra: {'number': number},
     );
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
+      final hfpReady = _btCallAudioReady && _hfpStatus['restricted'] != true;
       setState(() {
         _inCall = true;
-        _callAudioOnPc = true;
+        _callAudioOnPc = hfpReady;
         _activeCallNumber = number;
         _activeCallName = displayName.trim();
       });
       final label = displayName.isNotEmpty ? displayName : number;
       _showBanner(
-        _btCallAudioReady
+        hfpReady
             ? 'Calling $label (Audio: ${_callOutputDevice.isNotEmpty ? _callOutputDevice : "Laptop / BT Headset"})'
-            : 'Calling $label (routing audio to Laptop)...',
+            : 'Calling $label (PC HFP audio restricted — audio stays on phone)',
       );
     } else {
       final msg = (resp is Map ? resp['message'] : null) ?? 'Call failed';
@@ -1509,7 +1552,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
     });
     _syncCallDurationTimer();
     _showBanner('Call ended');
-    Future<void>.delayed(const Duration(seconds: 3), () => _pollCallsData());
+    Future<void>.delayed(const Duration(seconds: 3), () {
+      if (mounted) _pollCallsData();
+    });
   }
 
   void _syncCallDurationTimer() {
@@ -1529,7 +1574,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   }
 
   Future<void> _sendCallAction(String command) async {
-    if (_callActionBusy) return;
+    if (_callActionBusy && command != 'end_call') return;
     setState(() => _callActionBusy = true);
     try {
       final resp = await _sendIpc(
@@ -1616,16 +1661,18 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
       timeout: const Duration(seconds: 5),
     );
     if (!mounted) return;
-    if (!_callAudioOnPc) {
-      await _sendCallAction('switch_to_pc');
-    } else if (resp is Map && resp['ok'] == true) {
-      setState(() {
-        _selectedCallAudioOut = choice;
+    setState(() {
+      _selectedCallAudioOut = choice;
+      if (resp is Map && resp['ok'] == true) {
         final outDev = (resp['output_device'] ?? '').toString();
         if (outDev.isNotEmpty) _callOutputDevice = outDev;
         final inDev = (resp['input_device'] ?? '').toString();
         if (inDev.isNotEmpty) _callInputDevice = inDev;
-      });
+      }
+    });
+    if (!_callAudioOnPc) {
+      await _sendCallAction('switch_to_pc');
+    } else if (resp is Map && resp['ok'] == true) {
       _showBanner('Audio routed to ${_callOutputDevice.isNotEmpty ? _callOutputDevice : choice}');
     }
   }
@@ -1668,8 +1715,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   }
 
   Future<void> _sendPhoneMediaControl(String command) async {
-    if (!_phoneConnected || _mediaBusy) return;
-    setState(() => _mediaBusy = true);
+    if (!_phoneConnected) return;
+    final isSkip = command == 'next' || command == 'prev' || command == 'previous';
+    if (!isSkip && _mediaBusy) return;
+    if (!isSkip) setState(() => _mediaBusy = true);
     try {
       final resp = await _sendIpc(
         {'action': 'phone_media_control', 'command': command},
@@ -1684,7 +1733,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         _showBanner(msg);
       }
     } finally {
-      if (mounted) setState(() => _mediaBusy = false);
+      if (!isSkip && mounted) setState(() => _mediaBusy = false);
     }
   }
 
@@ -1827,6 +1876,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         );
       },
     );
+    _draggingMediaSlider = false;
+    _draggingRingSlider = false;
   }
 
   Future<void> _refreshPcSelfBoostBadge() async {
@@ -1967,7 +2018,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
     if (idx == 1) {
       _pollCallsData();
       Future<void>.delayed(const Duration(milliseconds: 120), () {
-        if (mounted) _dialFocusNode.requestFocus();
+        if (mounted && FocusScope.of(context).focusedChild == null) {
+          _dialFocusNode.requestFocus();
+        }
       });
     } else if (idx == 2) {
       unawaited(_ensureScreenViewerSocket());
@@ -2045,7 +2098,13 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
       );
     }
 
-    if (!_hasPairedDevices || !_btOnboardingVerified) {
+    final pcProf = _adaptiveProfile['pc'];
+    final hasPcBluetooth =
+        pcProf is! Map || pcProf['has_pc_bluetooth'] != false;
+    final inOnboardingGrace = _onboardingGraceUntil != null &&
+        DateTime.now().isBefore(_onboardingGraceUntil!);
+    if (!inOnboardingGrace &&
+        (!_hasPairedDevices || (hasPcBluetooth && !_btOnboardingVerified))) {
       return OnboardingWizard(
         sendIpc: _sendIpc,
         pcName: _pcName,
@@ -2064,6 +2123,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
           setState(() {
             _hasPairedDevices = true;
             _btOnboardingVerified = true;
+            _onboardingGraceUntil =
+                DateTime.now().add(const Duration(seconds: 6));
           });
         },
       );
@@ -2582,12 +2643,16 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                             children: [
                               Icon(routeBadgeIcon, size: 12.5, color: routeBadgeColor),
                               const SizedBox(width: 5),
-                              Text(
-                                'Audio: $routeBadgeLabel',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: routeBadgeColor,
+                              Flexible(
+                                child: Text(
+                                  'Audio: $routeBadgeLabel',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: routeBadgeColor,
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 3),
@@ -3565,10 +3630,16 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                       if (_phoneConnected) {
                         _sendDebouncedPhoneToggle('toggle_hotspot');
                       } else {
-                        final resp = await _sendIpc({'action': 'offline_bt_hotspot'});
-                        if (!mounted) return;
-                        if (resp is Map && resp['message'] != null) {
-                          _showBanner(resp['message'].toString());
+                        if (_offlineHotspotBusy) return;
+                        setState(() => _offlineHotspotBusy = true);
+                        try {
+                          final resp = await _sendIpc({'action': 'offline_bt_hotspot'});
+                          if (!mounted) return;
+                          if (resp is Map && resp['message'] != null) {
+                            _showBanner(resp['message'].toString());
+                          }
+                        } finally {
+                          if (mounted) setState(() => _offlineHotspotBusy = false);
                         }
                       }
                     },
@@ -3653,12 +3724,14 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                             _screenFrameBytes!,
                             fit: BoxFit.cover,
                             gaplessPlayback: true,
+                            errorBuilder: (_, _, _) => const SizedBox.shrink(),
                           )
                         else if (_phoneWallpaperBytes != null)
                           Image.memory(
                             _phoneWallpaperBytes!,
                             fit: BoxFit.cover,
                             gaplessPlayback: true,
+                            errorBuilder: (_, _, _) => const SizedBox.shrink(),
                           )
                         else
                           const DecoratedBox(
@@ -5638,6 +5711,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         );
       },
     );
+    _draggingMediaSlider = false;
+    _draggingRingSlider = false;
   }
 
   Widget _buildContactsList(List<PhoneContactEntry> contacts, ColorScheme cs) {
@@ -5682,9 +5757,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
       separatorBuilder: (_, _) => const SizedBox(height: 6),
       itemBuilder: (context, index) {
         final contact = contacts[index];
-        final initial = contact.name.isNotEmpty
-            ? contact.name.trim()[0].toUpperCase()
-            : '#';
+        final initial = _safeInitial(contact.name, fallback: '#');
         final avatarCol =
             avatarColors[contact.name.hashCode.abs() % avatarColors.length];
 
@@ -5694,7 +5767,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
           child: InkWell(
             borderRadius: BorderRadius.circular(12),
             onTap: () {
-              _dialController.text = contact.number;
+              _dialController.value = TextEditingValue(
+                text: contact.number,
+                selection: TextSelection.collapsed(offset: contact.number.length),
+              );
               _dialFocusNode.requestFocus();
             },
             child: Padding(
@@ -5764,6 +5840,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         );
       },
     );
+    _draggingMediaSlider = false;
+    _draggingRingSlider = false;
   }
 
   Widget _buildDialerPanel(ColorScheme cs, bool isDark) {
@@ -6190,14 +6268,20 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                       child: Listener(
                                         behavior: HitTestBehavior.opaque,
                                         onPointerDown: (ev) {
+                                          if ((ev.buttons & 1) == 0) return;
                                           _pointerDownPos = ev.localPosition;
                                           _pointerDownTime = DateTime.now();
                                         },
                                         onPointerUp: (ev) {
+                                          if (_pointerDownPos == null) return;
                                           _handleScreenPointerUp(
                                             ev.localPosition,
                                             stageSize,
                                           );
+                                        },
+                                        onPointerCancel: (_) {
+                                          _pointerDownPos = null;
+                                          _pointerDownTime = null;
                                         },
                                         onPointerSignal: (ev) {
                                           if (ev is PointerScrollEvent) {
@@ -6209,6 +6293,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                           fit: BoxFit.contain,
                                           gaplessPlayback: true,
                                           filterQuality: FilterQuality.high,
+                                          errorBuilder: (_, _, _) => const SizedBox.shrink(),
                                         ),
                                       ),
                                     );
@@ -6497,18 +6582,22 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   // -------------------- TAB 3: PHONE FILES (WIRELESS STORAGE EXPLORER) --------------------
 
   Future<void> _loadPhoneDirectory([String path = '']) async {
-    if (_phoneFsLoading) return;
     final gen = ++_phoneFsGen;
+    final changingFolder = path.isNotEmpty && path != _phoneFsPath;
     setState(() {
       _phoneFsLoading = true;
       _phoneFsError = '';
+      if (changingFolder) {
+        _phoneFsSearch = '';
+        _phoneFsSearchCtrl.clear();
+      }
     });
 
     final resp = await _sendIpc(
       {'action': 'phone_fs_list', 'path': path},
       timeout: const Duration(seconds: 12),
     );
-    if (!mounted) return;
+    if (!mounted || gen != _phoneFsGen) return;
 
     if (resp is Map && resp['ok'] == true) {
       final rawShortcuts = resp['shortcuts'];
@@ -6554,49 +6643,68 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
     List<JsonMap> entries,
     int gen,
   ) async {
-    int fetched = 0;
+    final targets = <String>[];
     for (final entry in entries) {
-      if (!mounted || gen != _phoneFsGen || fetched >= 24) break;
+      if (targets.length >= 24) break;
       final isMedia = entry['is_image'] == true || entry['is_video'] == true;
       final path = (entry['path'] ?? '').toString();
       if (!isMedia || path.isEmpty || _phoneFsThumbs.containsKey(path)) {
         continue;
       }
-      fetched++;
-      final resp = await _sendIpc(
-        {'action': 'phone_fs_thumb', 'path': path},
-        timeout: const Duration(seconds: 8),
-      );
+      targets.add(path);
+    }
+    const batchSize = 4;
+    for (var i = 0; i < targets.length; i += batchSize) {
       if (!mounted || gen != _phoneFsGen) return;
-      if (resp is Map && resp['ok'] == true) {
-        final b64 = resp['image_b64']?.toString() ?? '';
-        if (b64.isNotEmpty) {
-          try {
-            setState(() {
-              if (_phoneFsThumbs.length >= 120) {
-                _phoneFsThumbs.remove(_phoneFsThumbs.keys.first);
-              }
-              _phoneFsThumbs[path] = base64Decode(b64);
-            });
-          } catch (_) {}
-        }
-      }
+      final batch = targets.sublist(
+        i,
+        (i + batchSize).clamp(0, targets.length),
+      );
+      await Future.wait(
+        batch.map((path) async {
+          final resp = await _sendIpc(
+            {'action': 'phone_fs_thumb', 'path': path},
+            timeout: const Duration(seconds: 8),
+          );
+          if (!mounted || gen != _phoneFsGen) return;
+          if (resp is Map && resp['ok'] == true) {
+            final b64 = resp['image_b64']?.toString() ?? '';
+            if (b64.isNotEmpty) {
+              try {
+                final decoded = base64Decode(b64);
+                setState(() {
+                  if (_phoneFsThumbs.length >= 120) {
+                    _phoneFsThumbs.remove(_phoneFsThumbs.keys.first);
+                  }
+                  _phoneFsThumbs[path] = decoded;
+                });
+              } catch (_) {}
+            }
+          }
+        }),
+      );
     }
   }
 
   Future<void> _pullPhoneFileToPc(String path, String name) async {
-    _showBanner('Copying $name to Downloads\\All Connect...');
-    final resp = await _sendIpc(
-      {
-        'action': 'phone_fs_pull',
-        'paths': [path],
-      },
-      timeout: const Duration(seconds: 10),
-    );
-    if (!mounted) return;
-    final msg = (resp is Map ? resp['message'] : null)?.toString() ??
-        'Transfer started';
-    _showBanner(msg);
+    if (_pullingPhonePaths.contains(path)) return;
+    _pullingPhonePaths.add(path);
+    try {
+      _showBanner('Copying $name to Downloads\\All Connect...');
+      final resp = await _sendIpc(
+        {
+          'action': 'phone_fs_pull',
+          'paths': [path],
+        },
+        timeout: const Duration(seconds: 10),
+      );
+      if (!mounted) return;
+      final msg = (resp is Map ? resp['message'] : null)?.toString() ??
+          'Transfer started';
+      _showBanner(msg);
+    } finally {
+      _pullingPhonePaths.remove(path);
+    }
   }
 
   Future<void> _pushPcFilesToPhoneFolder() async {
@@ -6610,7 +6718,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         'pick_files': true,
         'target_dir': _phoneFsPath,
       },
-      timeout: const Duration(seconds: 60),
+      timeout: const Duration(seconds: 185),
     );
     if (!mounted) return;
     final msg = (resp is Map ? resp['message'] : null)?.toString() ??
@@ -6901,6 +7009,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                               width: 42,
                                               height: 42,
                                               fit: BoxFit.cover,
+                                              errorBuilder: (_, _, _) => Icon(
+                                                Icons.broken_image_outlined,
+                                                color: cs.onSurfaceVariant,
+                                              ),
                                             ),
                                           )
                                         : Container(
@@ -7108,6 +7220,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
       });
       return;
     }
+    final gen = ++_smsListGen;
     final qText = (query ?? _smsSearchCtrl.text).trim();
     setState(() {
       _smsLoading = true;
@@ -7121,7 +7234,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
       },
       timeout: const Duration(seconds: 16),
     );
-    if (!mounted) return;
+    if (!mounted || gen != _smsListGen) return;
     if (resp is Map && resp['ok'] == true) {
       final raw = (resp['threads'] as List?) ?? const [];
       final threads = raw
@@ -7178,6 +7291,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
     String address,
     String name,
   ) async {
+    final gen = ++_smsThreadGen;
     setState(() {
       _selectedSmsThreadId = threadId;
       _selectedSmsAddress = address;
@@ -7192,7 +7306,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
       },
       timeout: const Duration(seconds: 16),
     );
-    if (!mounted) return;
+    if (!mounted || gen != _smsThreadGen) return;
     if (resp is Map && resp['ok'] == true) {
       final raw = (resp['messages'] as List?) ?? const [];
       setState(() {
@@ -7201,6 +7315,15 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
             .whereType<Map>()
             .map((e) => Map<String, dynamic>.from(e))
             .toList();
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_smsThreadScrollCtrl.hasClients) {
+          _smsThreadScrollCtrl.animateTo(
+            _smsThreadScrollCtrl.position.maxScrollExtent,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+          );
+        }
       });
     } else {
       setState(() {
@@ -7216,7 +7339,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   Future<void> _pickMmsImage() async {
     final resp = await _sendIpc(
       {'action': 'pick_mms_image'},
-      timeout: const Duration(seconds: 60),
+      timeout: const Duration(seconds: 185),
     );
     if (!mounted) return;
     if (resp is Map && resp['ok'] == true) {
@@ -7261,11 +7384,12 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                 onTap: () {
                   final text = _smsReplyCtrl.text;
                   final sel = _smsReplyCtrl.selection;
-                  final pos = sel.isValid && sel.start >= 0 ? sel.start : text.length;
-                  final next = text.substring(0, pos) + e + text.substring(pos);
+                  final start = sel.isValid && sel.start >= 0 ? sel.start : text.length;
+                  final end = sel.isValid && sel.end >= start ? sel.end : start;
+                  final next = text.replaceRange(start, end, e);
                   _smsReplyCtrl.value = TextEditingValue(
                     text: next,
-                    selection: TextSelection.collapsed(offset: pos + e.length),
+                    selection: TextSelection.collapsed(offset: start + e.length),
                   );
                   Navigator.of(ctx).pop();
                 },
@@ -7308,8 +7432,6 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
     if (!mounted) return;
     setState(() => _smsSending = false);
     if (resp is Map && resp['ok'] == true) {
-      final sentThreadId = _selectedSmsThreadId;
-      final sentName = _selectedSmsName;
       _smsReplyCtrl.clear();
       setState(() {
         _mmsImageB64 = '';
@@ -7333,12 +7455,18 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
           },
         ];
       });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_smsThreadScrollCtrl.hasClients) {
+          _smsThreadScrollCtrl.animateTo(
+            _smsThreadScrollCtrl.position.maxScrollExtent,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+          );
+        }
+      });
       Future<void>.delayed(const Duration(milliseconds: 700), () {
         if (!mounted) return;
         unawaited(_loadSmsThreads(forceRefresh: true));
-        if (sentThreadId == _selectedSmsThreadId && addr == _selectedSmsAddress) {
-          unawaited(_openSmsThread(sentThreadId, addr, sentName));
-        }
       });
     } else {
       _showBanner(
@@ -7349,72 +7477,14 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   }
 
   Future<void> _showNewSmsDialog() async {
-    final numCtrl = TextEditingController();
-    final msgCtrl = TextEditingController();
-    String? errText;
-    final ok = await showDialog<bool>(
+    final result = await showDialog<(String, String)>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
-          title: const Text('New SMS Message'),
-          content: SizedBox(
-            width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: numCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Phone Number',
-                    hintText: '+91...',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: msgCtrl,
-                  maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: 'Message',
-                    hintText: 'Type SMS text...',
-                  ),
-                ),
-                if (errText != null) ...[
-                  const SizedBox(height: 8),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      errText!,
-                      style: const TextStyle(color: Colors.redAccent, fontSize: 12),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (numCtrl.text.trim().isEmpty || msgCtrl.text.trim().isEmpty) {
-                  setDlg(() => errText = 'Enter both a phone number and message.');
-                  return;
-                }
-                Navigator.of(ctx).pop(true);
-              },
-              child: const Text('Send'),
-            ),
-          ],
-        ),
-      ),
+      builder: (_) => const _NewSmsDialog(),
     );
-    final addr = numCtrl.text.trim();
-    final body = msgCtrl.text.trim();
-    numCtrl.dispose();
-    msgCtrl.dispose();
-    if (ok != true || addr.isEmpty || body.isEmpty) return;
+    if (result == null) return;
+    final addr = result.$1;
+    final body = result.$2;
+    if (addr.isEmpty || body.isEmpty) return;
 
     final resp = await _sendIpc(
       {
@@ -7446,11 +7516,12 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
       setState(() => _appsError = 'Connect your phone to view apps');
       return;
     }
+    if (_appsLoading) return;
     setState(() {
       _appsLoading = true;
       _appsError = '';
     });
-    final favFut = _sendIpc({'action': 'get_favorite_apps'});
+    final favFut = _sendIpc({'action': 'get_favorite_apps'}).catchError((_) => null);
     final resp = await _sendIpc(
       {
         'action': 'get_phone_apps',
@@ -7477,6 +7548,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         final iconB64 = (item['icon_b64'] ?? '').toString();
         if (pkg.isNotEmpty && iconB64.isNotEmpty) {
           try {
+            if (_phoneAppIcons.length >= 200) {
+              _phoneAppIcons.remove(_phoneAppIcons.keys.first);
+            }
             _phoneAppIcons[pkg] = base64Decode(iconB64);
           } catch (_) {}
         }
@@ -7805,9 +7879,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                     backgroundColor:
                                         cs.primary.withValues(alpha: 0.16),
                                     child: Text(
-                                      _selectedSmsName.isNotEmpty
-                                          ? _selectedSmsName[0].toUpperCase()
-                                          : '?',
+                                      _safeInitial(_selectedSmsName),
                                       style: TextStyle(
                                         fontWeight: FontWeight.w800,
                                         color: cs.primary,
@@ -7846,6 +7918,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                         child: CircularProgressIndicator(),
                                       )
                                     : ListView.builder(
+                                        controller: _smsThreadScrollCtrl,
                                         itemCount: _smsMessages.length,
                                         itemBuilder: (_, i) {
                                           final m = _smsMessages[i];
@@ -7904,26 +7977,31 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                                     const SizedBox(height: 3),
                                                   ],
                                                   if (mediaB64.isNotEmpty) ...[
-                                                    ClipRRect(
-                                                      borderRadius:
-                                                          BorderRadius.circular(
-                                                              10),
-                                                      child: Image.memory(
-                                                        _mmsMediaCache.putIfAbsent(
-                                                          mediaB64,
-                                                          () => base64Decode(mediaB64),
-                                                        ),
-                                                        width: 220,
-                                                        fit: BoxFit.cover,
-                                                        gaplessPlayback: true,
-                                                        errorBuilder:
-                                                            (_, _, _) =>
+                                                    Builder(
+                                                      builder: (_) {
+                                                        final mediaBytes = _decodeMmsMediaCached(mediaB64);
+                                                        if (mediaBytes == null) {
+                                                          return const Icon(
+                                                            Icons.broken_image_outlined,
+                                                            size: 32,
+                                                          );
+                                                        }
+                                                        return ClipRRect(
+                                                          borderRadius:
+                                                              BorderRadius.circular(10),
+                                                          child: Image.memory(
+                                                            mediaBytes,
+                                                            width: 220,
+                                                            fit: BoxFit.cover,
+                                                            gaplessPlayback: true,
+                                                            errorBuilder: (_, _, _) =>
                                                                 const Icon(
-                                                          Icons
-                                                              .broken_image_outlined,
-                                                          size: 32,
-                                                        ),
-                                                      ),
+                                                              Icons.broken_image_outlined,
+                                                              size: 32,
+                                                            ),
+                                                          ),
+                                                        );
+                                                      },
                                                     ),
                                                     if (body.isNotEmpty)
                                                       const SizedBox(height: 6),
@@ -7978,25 +8056,40 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                     children: [
                                       ClipRRect(
                                         borderRadius: BorderRadius.circular(6),
-                                        child: Image.memory(
-                                          _mmsImageBytes ??=
-                                              base64Decode(_mmsImageB64),
-                                          width: 32,
-                                          height: 32,
-                                          fit: BoxFit.cover,
-                                          gaplessPlayback: true,
-                                          errorBuilder: (_, _, _) => const Icon(
-                                            Icons.broken_image_outlined,
-                                            size: 18,
-                                          ),
+                                        child: Builder(
+                                          builder: (_) {
+                                            final b = _mmsImageBytes ??
+                                                _decodeMmsMediaCached(_mmsImageB64);
+                                            if (b == null) {
+                                              return const Icon(
+                                                Icons.broken_image_outlined,
+                                                size: 18,
+                                              );
+                                            }
+                                            return Image.memory(
+                                              b,
+                                              width: 32,
+                                              height: 32,
+                                              fit: BoxFit.cover,
+                                              gaplessPlayback: true,
+                                              errorBuilder: (_, _, _) => const Icon(
+                                                Icons.broken_image_outlined,
+                                                size: 18,
+                                              ),
+                                            );
+                                          },
                                         ),
                                       ),
                                       const SizedBox(width: 8),
-                                      Text(
-                                        _mmsImageName,
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          color: cs.onSurface,
+                                      Flexible(
+                                        child: Text(
+                                          _mmsImageName,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: cs.onSurface,
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(width: 6),
@@ -8090,14 +8183,20 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   // -------------------- TAB 5: PHONE APP LAUNCHER --------------------
 
   Future<void> _openAppInWindow(String pkg, String name) async {
-    final resp = await _sendIpc(
-      {'action': 'open_app_in_window', 'package': pkg, 'name': name},
-      timeout: const Duration(seconds: 15),
-    );
-    if (!mounted) return;
-    final msg = (resp is Map ? resp['message'] : null)?.toString() ??
-        'Opened $name in window';
-    _showBanner(msg);
+    if (_openingAppWindow) return;
+    _openingAppWindow = true;
+    try {
+      final resp = await _sendIpc(
+        {'action': 'open_app_in_window', 'package': pkg, 'name': name},
+        timeout: const Duration(seconds: 15),
+      );
+      if (!mounted) return;
+      final msg = (resp is Map ? resp['message'] : null)?.toString() ??
+          'Opened $name in window';
+      _showBanner(msg);
+    } finally {
+      _openingAppWindow = false;
+    }
   }
 
   Widget _buildAppsWorkspace(ColorScheme cs, bool isDark) {
@@ -8241,6 +8340,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                             width: 26,
                                             height: 26,
                                             fit: BoxFit.contain,
+                                            errorBuilder: (_, _, _) => Icon(
+                                              Icons.android_rounded,
+                                              size: 24,
+                                              color: cs.primary,
+                                            ),
                                           )
                                         : Icon(
                                             Icons.android_rounded,
@@ -8291,7 +8395,16 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                 )
               : _appsLoading && _phoneApps.isEmpty
                   ? const Center(child: CircularProgressIndicator())
-                  : GridView.builder(
+                  : filtered.isEmpty
+                      ? Center(
+                          child: Text(
+                            q.isEmpty
+                                ? 'No phone apps found'
+                                : 'No apps matching "$q"',
+                            style: TextStyle(color: cs.onSurfaceVariant),
+                          ),
+                        )
+                      : GridView.builder(
                       gridDelegate:
                           const SliverGridDelegateWithMaxCrossAxisExtent(
                         maxCrossAxisExtent: 144,
@@ -8338,6 +8451,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                                                 width: 44,
                                                 height: 44,
                                                 fit: BoxFit.contain,
+                                                errorBuilder: (_, _, _) => Icon(
+                                                  Icons.android_rounded,
+                                                  size: 40,
+                                                  color: cs.primary,
+                                                ),
                                               )
                                             : Icon(
                                                 Icons.android_rounded,
@@ -8491,7 +8609,13 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                 icon: Icon(Icons.bolt_rounded, size: 16),
               ),
             ],
-            selected: {activeSelection},
+            selected: {
+              const {'quiet', 'balanced', 'performance'}.contains(
+                activeSelection.toLowerCase(),
+              )
+                  ? activeSelection.toLowerCase()
+                  : 'balanced',
+            },
             onSelectionChanged: (sel) {
               if (sel.isNotEmpty) {
                 unawaited(_setPerformanceMode(auto: false, mode: sel.first));
@@ -8799,7 +8923,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                   if (rel != null) ...[
                     const SizedBox(height: 12),
                     Text(
-                      WindowsUpdateService.formatReleaseNotes(rel.changelog),
+                      rel.changelog,
                       style: TextStyle(
                         fontSize: 12,
                         color: cs.onSurfaceVariant,
@@ -9040,14 +9164,94 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         timeout: const Duration(seconds: 5),
       );
     } catch (_) {}
+    await Future<void>.delayed(const Duration(milliseconds: 350));
     try {
       await Process.start(
         Platform.resolvedExecutable,
-        const [],
+        ['--wait-pid', '$pid'],
         mode: ProcessStartMode.detached,
       );
     } catch (_) {}
     await Future<void>.delayed(const Duration(milliseconds: 200));
     exit(0);
+  }
+}
+
+class _NewSmsDialog extends StatefulWidget {
+  const _NewSmsDialog();
+
+  @override
+  State<_NewSmsDialog> createState() => _NewSmsDialogState();
+}
+
+class _NewSmsDialogState extends State<_NewSmsDialog> {
+  final TextEditingController _numCtrl = TextEditingController();
+  final TextEditingController _msgCtrl = TextEditingController();
+  String? _errText;
+
+  @override
+  void dispose() {
+    _numCtrl.dispose();
+    _msgCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('New SMS Message'),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _numCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Phone Number',
+                hintText: '+91...',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _msgCtrl,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                labelText: 'Message',
+                hintText: 'Type SMS text...',
+              ),
+            ),
+            if (_errText != null) ...[
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _errText!,
+                  style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final addr = _numCtrl.text.trim();
+            final body = _msgCtrl.text.trim();
+            if (addr.isEmpty || body.isEmpty) {
+              setState(() => _errText = 'Enter both a phone number and message.');
+              return;
+            }
+            Navigator.of(context).pop((addr, body));
+          },
+          child: const Text('Send'),
+        ),
+      ],
+    );
   }
 }

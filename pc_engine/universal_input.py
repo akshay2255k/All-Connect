@@ -532,6 +532,9 @@ class UniversalInputManager:
                 if wParam == WM_RBUTTONDOWN:
                     self._push_event({"cmd": "universal_click", "button": "back"})
                     return 1
+                # Never swallow mouse-button-UP events so Windows buttons never get stuck down
+                if wParam in (0x0202, 0x0205, 0x0208):  # WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP
+                    return user32.CallNextHookEx(self._mouse_hook, nCode, wParam, lParam)
                 if wParam == WM_MOUSEWHEEL:
                     return 1
                 return 1

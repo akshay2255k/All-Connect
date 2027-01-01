@@ -427,7 +427,41 @@ class LiquidGlassCard extends StatelessWidget {
         child: InkWell(
           borderRadius: BorderRadius.circular(borderRadius),
           onTap: onTap,
-          child: card,
+          child: Ink(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(borderRadius),
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: tintOverride != null
+                    ? [
+                        fill,
+                        fill.withValues(alpha: (fill.a * 0.85).clamp(0.0, 1.0)),
+                      ]
+                    : (p.isDark
+                        ? [
+                            fill,
+                            const Color(0xA614161C),
+                          ]
+                        : [
+                            fill,
+                            const Color(0x88EDF3FC),
+                          ]),
+              ),
+              border: Border.all(color: border, width: 1.2),
+              boxShadow: [
+                BoxShadow(
+                  color: p.shadowColor,
+                  blurRadius: 18,
+                  offset: const Offset(0, 8),
+                ),
+              ],
+            ),
+            child: Padding(
+              padding: padding ?? EdgeInsets.zero,
+              child: child,
+            ),
+          ),
         ),
       );
     }
@@ -528,15 +562,21 @@ class _AnimatedLiquidButtonState extends State<AnimatedLiquidButton> {
     }
 
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTapDown: enabled ? (_) => setState(() => _pressed = true) : null,
-      onTapUp: enabled
-          ? (_) {
+      onTap: enabled
+          ? () {
               setState(() => _pressed = false);
               widget.onTap?.call();
             }
           : null,
+      onTapUp: enabled ? (_) => setState(() => _pressed = false) : null,
       onTapCancel: () => setState(() => _pressed = false),
-      child: Opacity(opacity: enabled ? 1.0 : 0.55, child: pill),
+      child: Semantics(
+        button: true,
+        enabled: enabled,
+        child: Opacity(opacity: enabled ? 1.0 : 0.55, child: pill),
+      ),
     );
   }
 }
@@ -588,23 +628,33 @@ Future<T?> showLiquidGlassBottomSheet<T>({
   final p = MobileGlassPalette.of(context);
   return showModalBottomSheet<T>(
     context: context,
+    useSafeArea: true,
     isScrollControlled: isScrollControlled,
     backgroundColor: Colors.transparent,
-    builder: (ctx) => ClipRRect(
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-        child: Container(
-          decoration: BoxDecoration(
-            color: p.glassFillStrong,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-            border: Border(
-              top: BorderSide(color: p.glassBorder, width: 1.2),
-            ),
+    builder: (ctx) {
+      final bottomInset = MediaQuery.viewInsetsOf(ctx).bottom;
+      final sheet = Container(
+        decoration: BoxDecoration(
+          color: p.glassFillStrong,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+          border: Border(
+            top: BorderSide(color: p.glassBorder, width: 1.2),
           ),
+        ),
+        child: Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
           child: builder(ctx),
         ),
-      ),
-    ),
+      );
+      return ClipRRect(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+        child: MobileGlassPerf.blurEnabled
+            ? BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                child: sheet,
+              )
+            : sheet,
+      );
+    },
   );
 }

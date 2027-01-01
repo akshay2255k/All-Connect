@@ -9,6 +9,8 @@ static SERVICE_STATUS g_status = {};
 static SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
 static HANDLE g_stopEvent = nullptr;
 static HANDLE g_childProcess = nullptr;
+static CRITICAL_SECTION g_procCs;
+static volatile LONG g_procCsInit = 0;
 
 static std::wstring GetExeDir() {
     wchar_t path[MAX_PATH] = {};
@@ -51,7 +53,11 @@ static DWORD WINAPI ServiceCtrlHandler(DWORD ctrl, DWORD, LPVOID, LPVOID) {
         case SERVICE_CONTROL_SHUTDOWN:
             ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
             if (g_stopEvent) SetEvent(g_stopEvent);
-            if (g_childProcess) TerminateProcess(g_childProcess, 0);
+            if (InterlockedCompareExchange(&g_procCsInit, 1, 1) == 1) {
+                EnterCriticalSection(&g_procCs);
+                if (g_childProcess) TerminateProcess(g_childProcess, 0);
+                LeaveCriticalSection(&g_procCs);
+            }
             return NO_ERROR;
         default:
             return NO_ERROR;
@@ -59,6 +65,9 @@ static DWORD WINAPI ServiceCtrlHandler(DWORD ctrl, DWORD, LPVOID, LPVOID) {
 }
 
 static void WINAPI ServiceMain(DWORD, LPWSTR*) {
+    if (InterlockedCompareExchange(&g_procCsInit, 1, 0) == 0) {
+        InitializeCriticalSection(&g_procCs);
+    }
     g_statusHandle = RegisterServiceCtrlHandlerExW(SERVICE_NAME, ServiceCtrlHandler, nullptr);
     if (!g_statusHandle) return;
 
@@ -92,10 +101,14 @@ static void WINAPI ServiceMain(DWORD, LPWSTR*) {
         std::wstring mutableCmd = cmd;
         if (CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, exeDir.c_str(), &si, &pi)) {
             if (hJob) AssignProcessToJobObject(hJob, pi.hProcess);
+            EnterCriticalSection(&g_procCs);
             g_childProcess = pi.hProcess;
+            LeaveCriticalSection(&g_procCs);
             HANDLE waits[2] = { g_stopEvent, pi.hProcess };
             DWORD res = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            EnterCriticalSection(&g_procCs);
             g_childProcess = nullptr;
+            LeaveCriticalSection(&g_procCs);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
             if (res == WAIT_OBJECT_0) break;

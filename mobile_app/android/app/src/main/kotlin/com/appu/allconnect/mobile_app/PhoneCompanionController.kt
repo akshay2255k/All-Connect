@@ -92,7 +92,7 @@ object PhoneCompanionController {
             0.0
         }
         val wifiEnabled = isWifiEnabled(context)
-        val wifiConnected = isWifiConnected(context) || wifiEnabled
+        val wifiConnected = isWifiConnected(context)
         val bluetoothConnected = isBluetoothReady(context)
         val hfpCallAudioReady = isBluetoothHfpConnected(context)
         val btPcInRange = isPairedPcBluetoothNearby(context)
@@ -662,17 +662,31 @@ object PhoneCompanionController {
                     dev.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.COMPUTER
                 }
             }
-            if (computers.isEmpty()) return true
+            if (computers.isEmpty()) return false
+            val hfpConnected = adapter.getProfileConnectionState(BluetoothProfile.HEADSET) == BluetoothProfile.STATE_CONNECTED
+            val a2dpConnected = adapter.getProfileConnectionState(BluetoothProfile.A2DP) == BluetoothProfile.STATE_CONNECTED
+            val gattConnected = try {
+                bm.getConnectedDevices(BluetoothProfile.GATT)?.any { gDev ->
+                    val gAddr = try { gDev.address?.trim()?.uppercase() ?: "" } catch (_: Exception) { "" }
+                    computers.any { c ->
+                        val cAddr = try { c.address?.trim()?.uppercase() ?: "" } catch (_: Exception) { "" }
+                        cAddr.isNotEmpty() && cAddr == gAddr
+                    }
+                } == true
+            } catch (_: Exception) {
+                false
+            }
+            if (gattConnected) return true
             computers.any { dev ->
                 try {
                     val m = dev.javaClass.getMethod("isConnected")
                     (m.invoke(dev) as? Boolean) == true
                 } catch (_: Exception) {
-                    true
+                    hfpConnected || a2dpConnected
                 }
             }
         } catch (_: Exception) {
-            true
+            false
         }
     }
 
@@ -822,7 +836,17 @@ object PhoneCompanionController {
                 }
             }
 
-            val finalSource = srcBitmap ?: return null
+            var finalSource = srcBitmap ?: return null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && finalSource.config == Bitmap.Config.HARDWARE) {
+                val swCopy = finalSource.copy(Bitmap.Config.ARGB_8888, false)
+                if (swCopy != null) {
+                    if (ownedSrcBitmap) {
+                        try { finalSource.recycle() } catch (_: Exception) {}
+                    }
+                    finalSource = swCopy
+                    ownedSrcBitmap = true
+                }
+            }
 
             val maxW = 480f
             val maxH = 960f
@@ -1288,8 +1312,11 @@ object PhoneCompanionController {
 
                 var startedPlayer = false
                 for (uri in candidateUris) {
+                    var candidate: MediaPlayer? = null
                     try {
-                        val player = MediaPlayer().apply {
+                        val player = MediaPlayer()
+                        candidate = player
+                        player.apply {
                             setAudioAttributes(
                                 AudioAttributes.Builder()
                                     .setUsage(AudioAttributes.USAGE_ALARM)
@@ -1305,6 +1332,10 @@ object PhoneCompanionController {
                         startedPlayer = true
                         break
                     } catch (_: Exception) {
+                        try {
+                            candidate?.release()
+                        } catch (_: Exception) {
+                        }
                     }
                 }
 

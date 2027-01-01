@@ -1,6 +1,6 @@
 ; Inno Setup 6 Script for All Connect (Windows 11)
 #define MyAppName "All Connect"
-#define MyAppVersion "1.3.8"
+#define MyAppVersion "1.3.9"
 #define MyAppPublisher "Across"
 #define MyAppURL "https://github.com/akshay2255k/All-Connect"
 #define MyAppExeName "AllConnect.exe"

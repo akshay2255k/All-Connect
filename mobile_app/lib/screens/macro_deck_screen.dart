@@ -183,153 +183,18 @@ class _MacroDeckScreenState extends State<MacroDeckScreen> {
   }
 
   Future<void> _openEditor({MacroButtonItem? existing}) async {
-    final titleCtrl = TextEditingController(text: existing?.title ?? '');
-    final valueCtrl = TextEditingController(text: existing?.value ?? '');
-    var macroType = existing?.macroType ?? 'app';
-    var colorHex = existing?.colorHex ?? _macroColors.first;
-    var iconKey = existing?.iconKey ?? 'bolt';
-
     final saved = await showDialog<MacroButtonItem>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialog) => AlertDialog(
-          backgroundColor: const Color(0xFF131B2E),
-          title: Text(existing == null ? 'Add Macro Button' : 'Edit Macro'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: titleCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Button Title',
-                    hintText: 'e.g. VS Code / Screenshot',
-                  ),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: macroType,
-                  decoration: const InputDecoration(labelText: 'Action Type'),
-                  items: const [
-                    DropdownMenuItem(value: 'app', child: Text('Launch App')),
-                    DropdownMenuItem(value: 'url', child: Text('Open Website URL')),
-                    DropdownMenuItem(value: 'shortcut', child: Text('Keyboard Shortcut')),
-                    DropdownMenuItem(value: 'command', child: Text('Terminal Command')),
-                    DropdownMenuItem(value: 'media', child: Text('Media Control')),
-                  ],
-                  onChanged: (v) => setDialog(() => macroType = v ?? 'app'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: valueCtrl,
-                  decoration: InputDecoration(
-                    labelText: 'Value',
-                    hintText: switch (macroType) {
-                      'app' => 'vscode, chrome, explorer, or .exe path',
-                      'url' => 'https://github.com',
-                      'shortcut' => 'ctrl+shift+esc or win+shift+s',
-                      'command' => 'e.g. ipconfig or python script.py',
-                      _ => 'play_pause, mute, vol_up, vol_down, next',
-                    },
-                  ),
-                ),
-                const SizedBox(height: 14),
-                const Text('Color', style: TextStyle(fontSize: 12, color: Colors.white70)),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  children: _macroColors.map((hex) {
-                    final sel = colorHex == hex;
-                    return GestureDetector(
-                      onTap: () => setDialog(() => colorHex = hex),
-                      child: Container(
-                        width: 26,
-                        height: 26,
-                        decoration: BoxDecoration(
-                          color: Color(hex),
-                          shape: BoxShape.circle,
-                          border: sel
-                              ? Border.all(color: Colors.white, width: 2.5)
-                              : null,
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 12),
-                const Text('Icon', style: TextStyle(fontSize: 12, color: Colors.white70)),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: _macroIcons.entries.map((e) {
-                    final sel = iconKey == e.key;
-                    return InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: () => setDialog(() => iconKey = e.key),
-                      child: Container(
-                        padding: const EdgeInsets.all(6),
-                        decoration: BoxDecoration(
-                          color: sel
-                              ? Color(colorHex).withValues(alpha: 0.25)
-                              : Colors.white10,
-                          borderRadius: BorderRadius.circular(8),
-                          border: sel
-                              ? Border.all(color: Color(colorHex))
-                              : null,
-                        ),
-                        child: Icon(e.value, size: 18, color: Colors.white),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            if (existing != null)
-              TextButton(
-                onPressed: () {
-                  setState(() => _macros.removeWhere((m) => m.id == existing.id));
-                  _saveMacros();
-                  Navigator.of(ctx).pop();
-                },
-                child: const Text(
-                  'Delete',
-                  style: TextStyle(color: Colors.redAccent),
-                ),
-              ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final t = titleCtrl.text.trim();
-                final v = valueCtrl.text.trim();
-                if (t.isEmpty || v.isEmpty) return;
-                Navigator.of(ctx).pop(
-                  MacroButtonItem(
-                    id: existing?.id ??
-                        'm-${DateTime.now().millisecondsSinceEpoch}',
-                    title: t,
-                    macroType: macroType,
-                    value: v,
-                    colorHex: colorHex,
-                    iconKey: iconKey,
-                  ),
-                );
+      builder: (ctx) => _MacroEditorDialog(
+        existing: existing,
+        onDelete: existing == null
+            ? null
+            : () {
+                setState(() => _macros.removeWhere((m) => m.id == existing.id));
+                _saveMacros();
               },
-              child: const Text('Save'),
-            ),
-          ],
-        ),
       ),
     );
-    titleCtrl.dispose();
-    valueCtrl.dispose();
-
     if (saved == null) return;
     setState(() {
       final idx = _macros.indexWhere((m) => m.id == saved.id);
@@ -339,6 +204,11 @@ class _MacroDeckScreenState extends State<MacroDeckScreen> {
         _macros.add(saved);
       }
     });
+    await _saveMacros();
+  }
+
+  Future<void> _restoreDefaults() async {
+    setState(() => _macros = List<MacroButtonItem>.from(_defaultMacros));
     await _saveMacros();
   }
 
@@ -358,94 +228,312 @@ class _MacroDeckScreenState extends State<MacroDeckScreen> {
       ),
       body: Column(
         children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
             child: Text(
               'Tap any tile to execute on your laptop immediately. Long-press any tile to edit or delete.',
-              style: TextStyle(fontSize: 12, color: Colors.white60),
+              style: TextStyle(fontSize: 12, color: p.textSecondary),
             ),
           ),
           Expanded(
-            child: GridView.builder(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 2,
-                crossAxisSpacing: 12,
-                mainAxisSpacing: 12,
-                childAspectRatio: 1.38,
-              ),
-              itemCount: _macros.length,
-              itemBuilder: (ctx, i) {
-                final item = _macros[i];
-                final accent = Color(item.colorHex);
-                final icon = _macroIcons[item.iconKey] ?? Icons.bolt_rounded;
-                return Material(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(18),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(18),
-                    onTap: () {
-                      HapticFeedback.mediumImpact();
-                      widget.connection.runMacro(
-                        item.macroType,
-                        item.value,
-                        label: item.title,
-                      );
-                    },
-                    onLongPress: () => _openEditor(existing: item),
-                    child: Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: accent.withValues(alpha: 0.4),
-                        ),
-                      ),
+            child: _macros.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Container(
-                            padding: const EdgeInsets.all(9),
-                            decoration: BoxDecoration(
-                              color: accent.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(12),
+                          Icon(Icons.grid_view_rounded, size: 42, color: p.textSecondary),
+                          const SizedBox(height: 10),
+                          Text(
+                            'No macro buttons yet',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: p.textPrimary,
                             ),
-                            child: Icon(icon, color: accent, size: 22),
                           ),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                item.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              Text(
-                                '${item.macroType.toUpperCase()} • ${item.value}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  color: Colors.white54,
-                                ),
-                              ),
-                            ],
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            onPressed: _restoreDefaults,
+                            icon: const Icon(Icons.restore_rounded, size: 18),
+                            label: const Text('Restore Defaults'),
                           ),
                         ],
                       ),
                     ),
+                  )
+                : GridView.builder(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
+                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      crossAxisSpacing: 12,
+                      mainAxisSpacing: 12,
+                      childAspectRatio: 1.38,
+                    ),
+                    itemCount: _macros.length,
+                    itemBuilder: (ctx, i) {
+                      final item = _macros[i];
+                      final accent = Color(item.colorHex);
+                      final icon = _macroIcons[item.iconKey] ?? Icons.bolt_rounded;
+                      return LiquidGlassCard(
+                        borderRadius: 18,
+                        padding: EdgeInsets.zero,
+                        borderOverride: accent.withValues(alpha: 0.4),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(18),
+                          onTap: () {
+                            HapticFeedback.mediumImpact();
+                            widget.connection.runMacro(
+                              item.macroType,
+                              item.value,
+                              label: item.title,
+                            );
+                          },
+                          onLongPress: () => _openEditor(existing: item),
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.all(9),
+                                  decoration: BoxDecoration(
+                                    color: accent.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Icon(icon, color: accent, size: 22),
+                                ),
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      item.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.bold,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${item.macroType.toUpperCase()} • ${item.value}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: p.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
                   ),
-                );
-              },
-            ),
           ),
         ],
       ),
+    );
+  }
+}
+
+class _MacroEditorDialog extends StatefulWidget {
+  final MacroButtonItem? existing;
+  final VoidCallback? onDelete;
+
+  const _MacroEditorDialog({this.existing, this.onDelete});
+
+  @override
+  State<_MacroEditorDialog> createState() => _MacroEditorDialogState();
+}
+
+class _MacroEditorDialogState extends State<_MacroEditorDialog> {
+  static const _validTypes = ['app', 'url', 'shortcut', 'command', 'media', 'power'];
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _valueCtrl;
+  late String _macroType;
+  late int _colorHex;
+  late String _iconKey;
+  String? _validationError;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleCtrl = TextEditingController(text: widget.existing?.title ?? '');
+    _valueCtrl = TextEditingController(text: widget.existing?.value ?? '');
+    final rawType = widget.existing?.macroType ?? 'app';
+    _macroType = _validTypes.contains(rawType) ? rawType : 'app';
+    _colorHex = widget.existing?.colorHex ?? _macroColors.first;
+    _iconKey = widget.existing?.iconKey ?? 'bolt';
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _valueCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
+    return AlertDialog(
+      backgroundColor: p.glassFillStrong,
+      title: Text(
+        widget.existing == null ? 'Add Macro Button' : 'Edit Macro',
+        style: TextStyle(color: p.textPrimary),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _titleCtrl,
+              style: TextStyle(color: p.textPrimary),
+              decoration: const InputDecoration(
+                labelText: 'Button Title',
+                hintText: 'e.g. VS Code / Screenshot',
+              ),
+              onChanged: (_) {
+                if (_validationError != null) {
+                  setState(() => _validationError = null);
+                }
+              },
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String>(
+              initialValue: _macroType,
+              decoration: const InputDecoration(labelText: 'Action Type'),
+              items: const [
+                DropdownMenuItem(value: 'app', child: Text('Launch App')),
+                DropdownMenuItem(value: 'url', child: Text('Open Website URL')),
+                DropdownMenuItem(value: 'shortcut', child: Text('Keyboard Shortcut')),
+                DropdownMenuItem(value: 'command', child: Text('Terminal Command')),
+                DropdownMenuItem(value: 'media', child: Text('Media Control')),
+                DropdownMenuItem(value: 'power', child: Text('Power Command')),
+              ],
+              onChanged: (v) => setState(() => _macroType = v ?? 'app'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _valueCtrl,
+              style: TextStyle(color: p.textPrimary),
+              decoration: InputDecoration(
+                labelText: 'Value',
+                hintText: switch (_macroType) {
+                  'app' => 'vscode, chrome, explorer, or .exe path',
+                  'url' => 'https://github.com',
+                  'shortcut' => 'ctrl+shift+esc or win+shift+s',
+                  'command' => 'e.g. ipconfig or python script.py',
+                  'power' => 'lock, sleep, restart, shutdown',
+                  _ => 'play_pause, mute, vol_up, vol_down, next',
+                },
+              ),
+              onChanged: (_) {
+                if (_validationError != null) {
+                  setState(() => _validationError = null);
+                }
+              },
+            ),
+            if (_validationError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _validationError!,
+                style: TextStyle(fontSize: 12, color: p.danger, fontWeight: FontWeight.w600),
+              ),
+            ],
+            const SizedBox(height: 14),
+            Text('Color', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              children: _macroColors.map((hex) {
+                final sel = _colorHex == hex;
+                return GestureDetector(
+                  onTap: () => setState(() => _colorHex = hex),
+                  child: Container(
+                    width: 26,
+                    height: 26,
+                    decoration: BoxDecoration(
+                      color: Color(hex),
+                      shape: BoxShape.circle,
+                      border: sel ? Border.all(color: p.textPrimary, width: 2.5) : null,
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 12),
+            Text('Icon', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _macroIcons.entries.map((e) {
+                final sel = _iconKey == e.key;
+                return InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => setState(() => _iconKey = e.key),
+                  child: Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: sel
+                          ? Color(_colorHex).withValues(alpha: 0.25)
+                          : p.glassFill,
+                      borderRadius: BorderRadius.circular(8),
+                      border: sel ? Border.all(color: Color(_colorHex)) : null,
+                    ),
+                    child: Icon(e.value, size: 18, color: p.textPrimary),
+                  ),
+                );
+              }).toList(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        if (widget.onDelete != null)
+          TextButton(
+            onPressed: () {
+              widget.onDelete?.call();
+              Navigator.of(context).pop();
+            },
+            child: Text('Delete', style: TextStyle(color: p.danger)),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final t = _titleCtrl.text.trim();
+            final v = _valueCtrl.text.trim();
+            if (t.isEmpty || v.isEmpty) {
+              setState(() => _validationError = 'Please enter both title and value.');
+              return;
+            }
+            Navigator.of(context).pop(
+              MacroButtonItem(
+                id: widget.existing?.id ??
+                    'm-${DateTime.now().millisecondsSinceEpoch}',
+                title: t,
+                macroType: _macroType,
+                value: v,
+                colorHex: _colorHex,
+                iconKey: _iconKey,
+              ),
+            );
+          },
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

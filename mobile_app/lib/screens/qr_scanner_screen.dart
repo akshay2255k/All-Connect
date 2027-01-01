@@ -15,15 +15,18 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
     formats: const [BarcodeFormat.qrCode],
   );
   bool _scanned = false;
+  bool _disposing = false;
 
   void _onDetect(BarcodeCapture capture) {
-    if (_scanned) return;
+    if (_scanned || _disposing) return;
     for (final barcode in capture.barcodes) {
       final value = barcode.rawValue;
       if (value != null && value.isNotEmpty) {
         _scanned = true;
-        _controller.stop();
-        Navigator.of(context).pop(value);
+        _controller.stop().catchError((_) {});
+        if (mounted) {
+          Navigator.of(context).pop(value);
+        }
         return;
       }
     }
@@ -31,6 +34,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
 
   @override
   void dispose() {
+    _disposing = true;
     _controller.dispose();
     super.dispose();
   }
@@ -49,7 +53,11 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
           IconButton(
             icon: const Icon(Icons.flash_on_rounded),
             tooltip: 'Toggle Flash',
-            onPressed: () => _controller.toggleTorch(),
+            onPressed: () async {
+              try {
+                await _controller.toggleTorch();
+              } catch (_) {}
+            },
           ),
         ],
       ),
@@ -58,6 +66,39 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
           MobileScanner(
             controller: _controller,
             onDetect: _onDetect,
+            errorBuilder: (ctx, error) => Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.videocam_off_rounded,
+                      color: Colors.white70,
+                      size: 48,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      error.errorCode == MobileScannerErrorCode.permissionDenied
+                          ? 'Camera permission is required to scan the QR code.'
+                          : 'Could not start camera (${error.errorCode.name}).',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    FilledButton.icon(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      icon: const Icon(Icons.arrow_back_rounded),
+                      label: const Text('Go Back'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
           Center(
             child: Container(

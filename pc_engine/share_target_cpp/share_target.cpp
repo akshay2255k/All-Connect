@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -277,6 +278,20 @@ fs::path GetShareTempFolder() {
     fs::path dir = base / L"AllConnect" / L"share_tmp";
     std::error_code ec;
     fs::create_directories(dir, ec);
+    // Prune stale temp share files older than 24h
+    try {
+        const auto now = fs::file_time_type::clock::now();
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            std::error_code entryEc;
+            if (!entry.is_regular_file(entryEc) || entryEc) continue;
+            auto ftime = entry.last_write_time(entryEc);
+            if (!entryEc && (now - ftime) > std::chrono::hours(24)) {
+                fs::remove(entry.path(), entryEc);
+            }
+        }
+    } catch (...) {
+    }
     return dir;
 }
 
@@ -593,7 +608,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         std::vector<std::wstring> cliPaths;
         for (const auto& a : allArgs) {
-            if (fs::exists(fs::path(a))) {
+            std::error_code ec;
+            if (fs::exists(fs::path(a), ec) && !ec) {
                 cliPaths.emplace_back(a);
             }
         }

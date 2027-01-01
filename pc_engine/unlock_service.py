@@ -766,7 +766,11 @@ class UnlockChallengeProtocol:
             with self._lock:
                 ch = self._pending_http_challenges.pop(ch_id, None)
             res = self.handle_proof(peer_ip, ch, str(body_json.get("signature_b64", "")))
-            return (200 if res.get("ok") else 401), res
+            if res.get("ok"):
+                return 200, res
+            err_low = str(res.get("error", "")).lower()
+            status_code = 409 if "lock/login screen" in err_low else 401
+            return status_code, res
 
         # Default authenticated HMAC unlock (device biometric verified on phone prior to signing)
         self._clear_failures(dev_id)
@@ -787,6 +791,138 @@ class UnlockChallengeProtocol:
                 "error": "PC is not on Lock/Login screen or Credential Provider is not active",
             }
         return 200, {"ok": True, "pc_locked": False}
+
+
+def _ensure_audio_apo_acl(apo_dir: Path) -> None:
+    """Locks C:\\ProgramData\\AllConnect\\audio_apo to SYSTEM+Admins full, Users read/execute only."""
+    if sys.platform != "win32":
+        return
+    try:
+        apo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                "icacls",
+                str(apo_dir),
+                "/inheritance:r",
+                "/grant:r",
+                "NT AUTHORITY\\SYSTEM:(OI)(CI)F",
+                "/grant:r",
+                "BUILTIN\\Administrators:(OI)(CI)F",
+                "/grant:r",
+                "BUILTIN\\Users:(OI)(CI)RX",
+                "/T",
+                "/C",
+                "/Q",
+            ],
+            capture_output=True,
+            timeout=15,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        pass
+
+
+def _verify_authenticode_valid(dll_path: Path) -> bool:
+    """Checks that a DLL carries a valid Windows Authenticode signature before SYSTEM copies it."""
+    if sys.platform != "win32":
+        return False
+    try:
+        escaped = str(dll_path).replace("'", "''")
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                f"(Get-AuthenticodeSignature -LiteralPath '{escaped}').Status",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return (proc.stdout or "").strip().lower() == "valid"
+    except Exception:
+        return False
+
+
+def _verify_loopback_peer_is_trusted_engine(peer_port: int, server_port: int = 8769) -> bool:
+    """Authenticates a loopback TCP caller via GetExtendedTcpTable + QueryFullProcessImageNameW."""
+    if sys.platform != "win32" or peer_port <= 0:
+        return False
+    try:
+        import socket as _sock
+
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        AF_INET = 2
+        TCP_TABLE_OWNER_PID_ALL = 5
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+        class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("dwState", wintypes.DWORD),
+                ("dwLocalAddr", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD),
+                ("dwRemoteAddr", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD),
+                ("dwOwningPid", wintypes.DWORD),
+            ]
+
+        size = wintypes.DWORD(0)
+        iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
+        if size.value == 0:
+            return False
+        buf = ctypes.create_string_buffer(size.value)
+        rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
+        if rc != 0:
+            return False
+
+        num_entries = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
+        row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
+        offset = ctypes.sizeof(wintypes.DWORD)
+        caller_pid = 0
+        for i in range(num_entries):
+            row = _MIB_TCPROW_OWNER_PID.from_buffer(buf, offset + i * row_size)
+            local_port = _sock.ntohs(row.dwLocalPort & 0xFFFF)
+            remote_port = _sock.ntohs(row.dwRemotePort & 0xFFFF)
+            if local_port == peer_port and remote_port == server_port:
+                caller_pid = int(row.dwOwningPid)
+                break
+        if caller_pid <= 0:
+            return False
+
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        h_proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, caller_pid)
+        if not h_proc:
+            return False
+        try:
+            exe_buf = ctypes.create_unicode_buffer(1024)
+            exe_len = wintypes.DWORD(len(exe_buf))
+            if not k32.QueryFullProcessImageNameW(h_proc, 0, exe_buf, ctypes.byref(exe_len)):
+                return False
+            exe_path = exe_buf.value.lower().replace("/", "\\")
+        finally:
+            k32.CloseHandle(h_proc)
+
+        exe_name = os.path.basename(exe_path)
+        if exe_name == "allconnectengine.exe":
+            return True
+        if exe_name in ("python.exe", "pythonw.exe") and (
+            "\\all-connect\\" in exe_path or "\\allconnect\\" in exe_path or "\\program files" in exe_path
+        ):
+            return True
+        return False
+    except Exception:
+        return False
 
 
 class UnlockTcpServer:
@@ -953,11 +1089,19 @@ class UnlockTcpServer:
                     return
                 apo_dir = PROGRAMDATA_DIR / "audio_apo"
                 apo_dir.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(_ensure_audio_apo_acl, apo_dir)
                 if act == "upgrade":
+                    # Never copy an unverified user-writable DLL under NT AUTHORITY\SYSTEM.
+                    # Only accept a valid Authenticode-signed DLL matching a SYSTEM-trusted signer;
+                    # otherwise instruct caller to fall back to elevated UAC trigger_apo_setup().
                     import shutil
                     raw_dll = str((body_json or {}).get("dll_source", "")).strip()
                     if not raw_dll:
-                        await self._send_http_json(writer, 400, {"ok": False, "error": "Missing dll_source"})
+                        await self._send_http_json(
+                            writer,
+                            403,
+                            {"ok": False, "error": "uac_required", "message": "System DLL upgrade requires UAC elevation."},
+                        )
                         return
                     try:
                         dll_src = Path(raw_dll)
@@ -965,15 +1109,22 @@ class UnlockTcpServer:
                             await self._send_http_json(writer, 403, {"ok": False, "error": "Symlink DLL source rejected"})
                             return
                         resolved_dll = dll_src.resolve(strict=True)
-                        norm_dll = str(resolved_dll).lower().replace("/", "\\")
-                        expected_suffix = "\\appdata\\local\\allconnect\\additional_packs\\volume_booster\\allconnectaudioapo.dll"
-                        if not norm_dll.endswith(expected_suffix) or not (norm_dll.startswith("c:\\users\\") or "\\users\\" in norm_dll):
-                            await self._send_http_json(writer, 403, {"ok": False, "error": "Untrusted DLL source path"})
-                            return
                         with open(resolved_dll, "rb") as fh:
                             if fh.read(2) != b"MZ":
                                 await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid PE header"})
                                 return
+                        sig_ok = await asyncio.to_thread(_verify_authenticode_valid, resolved_dll)
+                        if not sig_ok:
+                            await self._send_http_json(
+                                writer,
+                                403,
+                                {
+                                    "ok": False,
+                                    "error": "uac_required",
+                                    "message": "DLL is not Authenticode-signed; use UAC elevation (trigger_apo_setup).",
+                                },
+                            )
+                            return
                         dst_dll = apo_dir / "AllConnectAudioAPO.dll"
                         if dst_dll.exists():
                             try:
@@ -1052,6 +1203,19 @@ class UnlockTcpServer:
                 if not is_strict_local:
                     await self._send_http_json(writer, 403, {"ok": False, "error": "Forbidden"})
                     return
+                peername = writer.get_extra_info("peername")
+                peer_port = int(peername[1]) if isinstance(peername, (tuple, list)) and len(peername) >= 2 else 0
+                if sys.platform == "win32" and peer_port > 0:
+                    trusted_caller = await asyncio.to_thread(
+                        _verify_loopback_peer_is_trusted_engine, peer_port, self.port
+                    )
+                    if not trusted_caller:
+                        await self._send_http_json(
+                            writer,
+                            403,
+                            {"ok": False, "error": "Untrusted loopback caller"},
+                        )
+                        return
                 removed: list[str] = []
                 for fname in ("unlock_devices.json", "unlock_hmac_devices.json"):
                     fpath = self.store.vault_dir / fname

@@ -18,7 +18,11 @@ class FirstTimeConnectScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = MobileGlassPalette.of(context);
-    return LiquidGlassScaffold(
+    return ListenableBuilder(
+      listenable: connection,
+      builder: (context, _) {
+        final isConnecting = connection.status == ConnectionStatus.connecting;
+        return LiquidGlassScaffold(
       body: ListView(
         padding: const EdgeInsets.fromLTRB(20, 18, 20, 32),
         children: [
@@ -116,27 +120,75 @@ class FirstTimeConnectScreen extends StatelessWidget {
                     height: 1.4,
                   ),
                 ),
+                if (isConnecting || connection.statusMessage.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: (isConnecting ? p.primary : p.glassFill)
+                          .withValues(alpha: isConnecting ? 0.14 : 0.7),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: isConnecting
+                            ? p.primary.withValues(alpha: 0.45)
+                            : p.glassBorder,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (isConnecting) ...[
+                          SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: p.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                        ],
+                        Flexible(
+                          child: Text(
+                            connection.statusMessage.isNotEmpty
+                                ? connection.statusMessage
+                                : 'Connecting to laptop...',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: isConnecting ? p.primary : p.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 18),
                 SizedBox(
                   width: double.infinity,
                   child: AnimatedLiquidButton(
-                    onTap: onScanQr,
+                    onTap: isConnecting ? null : onScanQr,
                     borderRadius: 16,
                     tintOverride: p.primary,
                     borderOverride: p.primary,
                     padding: const EdgeInsets.symmetric(vertical: 15),
-                    child: const Row(
+                    child: Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Icon(
-                          Icons.qr_code_scanner_rounded,
+                          isConnecting
+                              ? Icons.hourglass_top_rounded
+                              : Icons.qr_code_scanner_rounded,
                           size: 22,
                           color: Colors.white,
                         ),
-                        SizedBox(width: 10),
+                        const SizedBox(width: 10),
                         Text(
-                          'Scan QR Code',
-                          style: TextStyle(
+                          isConnecting ? 'Pairing...' : 'Scan QR Code',
+                          style: const TextStyle(
                             fontSize: 15.5,
                             fontWeight: FontWeight.w800,
                             color: Colors.white,
@@ -232,6 +284,8 @@ class FirstTimeConnectScreen extends StatelessWidget {
           ),
         ],
       ),
+    );
+      },
     );
   }
 }

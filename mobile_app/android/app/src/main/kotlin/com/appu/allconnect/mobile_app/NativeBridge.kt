@@ -1303,6 +1303,10 @@ object NativeBridge {
                         mainHandler.post { result.success(res) }
                     }
                 }
+                "clearSentIconCache" -> {
+                    PhoneNotificationListenerService.clearSentIconCache()
+                    result.success(true)
+                }
                 "getPhoneWallpaper" -> {
                     bgExecutor.execute {
                         val b64 = PhoneCompanionController.getWallpaperBase64(appCtx)

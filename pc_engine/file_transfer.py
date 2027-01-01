@@ -97,6 +97,7 @@ class _DualFileSlot:
     use_dual: bool
     lock: threading.Lock = field(default_factory=threading.Lock)
     bytes_written: int = 0
+    expected_size: int = 0
     primary_eof: bool = False
     secondary_eof: bool = False
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -108,6 +109,7 @@ class _DualReceiveSession:
     total_files: int
     total_bytes: int
     start_time: float
+    device_id: str = ""
     secondary_joined: asyncio.Event = field(default_factory=asyncio.Event)
     secondary_alive: bool = False
     used_dual: bool = False
@@ -122,6 +124,7 @@ class _DualReceiveSession:
 @dataclass
 class _DualSendSession:
     batch_id: str
+    device_id: str = ""
     secondary_joined: asyncio.Event = field(default_factory=asyncio.Event)
     finished_event: asyncio.Event = field(default_factory=asyncio.Event)
     secondary_alive: bool = False
@@ -429,6 +432,16 @@ class FileTransferServer:
                     raise ValueError("Expected file_start packet")
 
                 raw_name = str(file_meta.get("name", f"file_{file_idx}"))
+                expected_file_size = int(file_meta.get("size", 0) or 0)
+                if expected_file_size > 0:
+                    try:
+                        free_bytes = shutil.disk_usage(self.save_dir).free
+                        if free_bytes < expected_file_size + (16 * 1024 * 1024):
+                            raise OSError("Insufficient disk space on PC")
+                    except OSError:
+                        raise
+                    except Exception:
+                        pass
                 safe_name = sanitize_filename(raw_name, file_idx)
                 final_path = unique_destination_path(self.save_dir, safe_name)
                 current_part_path = final_path.with_name(
@@ -489,6 +502,12 @@ class FileTransferServer:
 
                 await asyncio.to_thread(current_fh.close)
                 current_fh = None
+                if expected_file_size > 0 and file_received != expected_file_size:
+                    current_part_path.unlink(missing_ok=True)
+                    current_part_path = None
+                    raise ValueError(
+                        f"Incomplete file transfer ({file_received}/{expected_file_size} bytes)"
+                    )
                 current_part_path.replace(final_path)
                 current_part_path = None
                 files_received += 1
@@ -804,7 +823,7 @@ class FileTransferServer:
                     )
             elif msg_type == "dual_send_join":
                 await self._handle_dual_receive_secondary(
-                    reader, writer, aesgcm, nonces, first_msg
+                    reader, writer, aesgcm, nonces, first_msg, device_id=device_id
                 )
             elif msg_type == "batch_pull":
                 if first_msg.get("dual_channel") is True:
@@ -817,7 +836,7 @@ class FileTransferServer:
                     )
             elif msg_type == "dual_pull_join":
                 await self._handle_dual_send_secondary(
-                    writer, aesgcm, nonces, first_msg
+                    writer, aesgcm, nonces, first_msg, device_id=device_id
                 )
         except Exception as exc:
             print(f"[TRANSFER ERROR] {exc}")
@@ -895,6 +914,16 @@ class FileTransferServer:
                     raise ValueError("Expected file_start packet")
 
                 raw_name = str(file_meta.get("name", f"file_{file_idx}"))
+                expected_file_size = int(file_meta.get("size", 0) or 0)
+                if expected_file_size > 0:
+                    try:
+                        free_bytes = shutil.disk_usage(self.save_dir).free
+                        if free_bytes < expected_file_size + (16 * 1024 * 1024):
+                            raise OSError("Insufficient disk space on PC")
+                    except OSError:
+                        raise
+                    except Exception:
+                        pass
                 safe_name = sanitize_filename(raw_name, file_idx)
                 final_path = unique_destination_path(self.save_dir, safe_name)
                 current_part_path = final_path.with_name(
@@ -956,6 +985,12 @@ class FileTransferServer:
 
                 await asyncio.to_thread(current_fh.close)
                 current_fh = None
+                if expected_file_size > 0 and file_received != expected_file_size:
+                    current_part_path.unlink(missing_ok=True)
+                    current_part_path = None
+                    raise ValueError(
+                        f"Incomplete file transfer ({file_received}/{expected_file_size} bytes)"
+                    )
                 current_part_path.replace(final_path)
                 current_part_path = None
                 files_received += 1
@@ -1016,6 +1051,10 @@ class FileTransferServer:
             print(f"[TRANSFER IN ERROR] {exc}")
             if popup_started:
                 self.popup.show_error(batch_id, "Transfer verification failed")
+        except OSError as exc:
+            print(f"[TRANSFER IN IO ERROR] {exc}")
+            if popup_started:
+                self.popup.show_error(batch_id, f"Disk error: {exc}")
         finally:
             if current_fh is not None:
                 try:
@@ -1077,7 +1116,11 @@ class FileTransferServer:
             if slot.primary_eof:
                 slot.done_event.set()
         else:
-            if slot.primary_eof and (slot.secondary_eof or not session.secondary_alive):
+            if slot.primary_eof and (
+                slot.secondary_eof
+                or not session.secondary_alive
+                or (slot.expected_size > 0 and slot.bytes_written >= slot.expected_size)
+            ):
                 slot.done_event.set()
 
     async def _handle_dual_receive_secondary(
@@ -1087,12 +1130,18 @@ class FileTransferServer:
         aesgcm: AESGCM,
         nonces: _NonceGenerator,
         join_msg: dict,
+        device_id: str = "",
     ) -> None:
         batch_id = str(join_msg.get("batch_id", ""))
         session = self._dual_recv_sessions.get(batch_id)
         if session is None:
             await self._send_encrypted_json(
                 writer, aesgcm, nonces, {"ok": False, "message": "Session not found"}
+            )
+            return
+        if session.device_id and device_id and session.device_id != device_id:
+            await self._send_encrypted_json(
+                writer, aesgcm, nonces, {"ok": False, "message": "Device mismatch"}
             )
             return
 
@@ -1103,7 +1152,9 @@ class FileTransferServer:
 
         try:
             while True:
-                plain = await self._read_encrypted_frame(reader, aesgcm)
+                plain = await asyncio.wait_for(
+                    self._read_encrypted_frame(reader, aesgcm), timeout=15.0
+                )
                 if not plain:
                     continue
                 tag = plain[0]
@@ -1164,6 +1215,7 @@ class FileTransferServer:
                 total_files=total_files,
                 total_bytes=total_bytes,
                 start_time=time.perf_counter(),
+                device_id=device_id,
             )
             self._dual_recv_sessions[batch_id] = session
 
@@ -1229,6 +1281,7 @@ class FileTransferServer:
                     part_path=part_path,
                     fh=fh,
                     use_dual=use_dual,
+                    expected_size=expected_file_size,
                 )
                 session.open_files[file_idx] = slot
                 with session.stats_lock:
@@ -1346,6 +1399,10 @@ class FileTransferServer:
             print(f"[TRANSFER IN ERROR] {exc}")
             if popup_started:
                 self.popup.show_error(batch_id, "Transfer verification failed")
+        except OSError as exc:
+            print(f"[TRANSFER IN IO ERROR] {exc}")
+            if popup_started:
+                self.popup.show_error(batch_id, f"Disk error: {exc}")
         finally:
             self._dual_recv_sessions.pop(batch_id, None)
             if session is not None:
@@ -1553,12 +1610,18 @@ class FileTransferServer:
         aesgcm: AESGCM,
         nonces: _NonceGenerator,
         join_msg: dict,
+        device_id: str = "",
     ) -> None:
         batch_id = str(join_msg.get("batch_id", ""))
         session = self._dual_send_sessions.get(batch_id)
         if session is None:
             await self._send_encrypted_json(
                 writer, aesgcm, nonces, {"ok": False, "message": "Session not found"}
+            )
+            return
+        if session.device_id and device_id and session.device_id != device_id:
+            await self._send_encrypted_json(
+                writer, aesgcm, nonces, {"ok": False, "message": "Device mismatch"}
             )
             return
 
@@ -1612,7 +1675,7 @@ class FileTransferServer:
             total_files = len(batch.files)
             total_bytes = batch.total_bytes
 
-            session = _DualSendSession(batch_id=batch_id)
+            session = _DualSendSession(batch_id=batch_id, device_id=device_id)
             self._dual_send_sessions[batch_id] = session
 
             await self._send_encrypted_json(

@@ -120,6 +120,8 @@ object TurboTransferEngine {
     @Volatile
     private var isCancelled: Boolean = false
 
+    private val transferActive = java.util.concurrent.atomic.AtomicBoolean(false)
+
     @Volatile
     var isTransferRunning: Boolean = false
         private set
@@ -728,6 +730,30 @@ object TurboTransferEngine {
             return
         }
 
+        if (!transferActive.compareAndSet(false, true)) {
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "send",
+                    batchId = batchId,
+                    status = "error",
+                    fileName = "",
+                    currentIndex = 0,
+                    totalFiles = uris.size,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = 0L,
+                    batchBytesSent = 0L,
+                    batchTotalBytes = 0L,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = 0,
+                    percent = 0,
+                    mode = "",
+                    message = "Another transfer is already in progress"
+                )
+            )
+            return
+        }
         isCancelled = false
         isTransferRunning = true
 
@@ -1182,6 +1208,7 @@ object TurboTransferEngine {
         } finally {
             if (batchId.isNotBlank()) batchTargetDirs.remove(batchId)
             isTransferRunning = false
+            transferActive.set(false)
             if (activeSocket === primarySock) activeSocket = null
             if (secondarySocket === usbSock) secondarySocket = null
             try {
@@ -1235,8 +1262,55 @@ object TurboTransferEngine {
         } catch (_: Exception) {
             ByteArray(0)
         }
-        if (keyBytes.size != 32) return
+        if (keyBytes.size != 32) {
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "receive",
+                    batchId = batchId,
+                    status = "error",
+                    fileName = "",
+                    currentIndex = 0,
+                    totalFiles = 1,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = 0L,
+                    batchBytesSent = 0L,
+                    batchTotalBytes = 0L,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = 0,
+                    percent = 0,
+                    mode = "Single Channel",
+                    message = "Invalid transfer encryption key; reconnect to PC"
+                )
+            )
+            return
+        }
 
+        if (!transferActive.compareAndSet(false, true)) {
+            onProgress(
+                TransferProgressEvent(
+                    active = false,
+                    direction = "receive",
+                    batchId = batchId,
+                    status = "error",
+                    fileName = "",
+                    currentIndex = 0,
+                    totalFiles = 1,
+                    fileBytesSent = 0L,
+                    fileTotalBytes = 0L,
+                    batchBytesSent = 0L,
+                    batchTotalBytes = 0L,
+                    speedMBps = 0.0,
+                    speedMbps = 0.0,
+                    elapsedSec = 0,
+                    percent = 0,
+                    mode = "Single Channel",
+                    message = "Another transfer is already in progress"
+                )
+            )
+            return
+        }
         isCancelled = false
         isTransferRunning = true
 
@@ -1614,6 +1688,7 @@ object TurboTransferEngine {
         } finally {
             if (batchId.isNotBlank()) batchTargetDirs.remove(batchId)
             isTransferRunning = false
+            transferActive.set(false)
             if (activeSocket === primarySock) activeSocket = null
             if (secondarySocket === usbSock) secondarySocket = null
             try {

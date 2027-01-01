@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import struct
 import sys
+import threading
 from typing import Any
 import urllib.request
 
@@ -132,7 +133,15 @@ def is_apo_attached_to_endpoints() -> bool:
     return False
 
 
+_SHM_LOCK = threading.RLock()
+
+
 def _ensure_shm() -> tuple[Any, Any]:
+    with _SHM_LOCK:
+        return _ensure_shm_unlocked()
+
+
+def _ensure_shm_unlocked() -> tuple[Any, Any]:
     global _SHM_HANDLE, _SHM_VIEW
     if sys.platform != "win32":
         return None, None
@@ -225,49 +234,51 @@ def _ensure_shm() -> tuple[Any, Any]:
 
 
 def _read_shm_telemetry() -> dict[str, int]:
-    _, view = _ensure_shm()
-    if not view:
-        return {"sample_rate": 0, "channels": 0, "processed_frames": 0, "active_instances": 0, "seq": 0}
-    try:
-        raw = ctypes.string_at(view, SHM_SIZE)
-        magic, _ver, seq, _en, _bp, _cl, sr, ch, frames, inst, _res = struct.unpack(SHM_FMT, raw)
-        if magic != SHM_MAGIC:
+    with _SHM_LOCK:
+        _, view = _ensure_shm()
+        if not view:
             return {"sample_rate": 0, "channels": 0, "processed_frames": 0, "active_instances": 0, "seq": 0}
-        return {
-            "sample_rate": int(sr),
-            "channels": int(ch),
-            "processed_frames": int(frames),
-            "active_instances": int(inst),
-            "seq": int(seq),
-        }
-    except Exception:
-        return {"sample_rate": 0, "channels": 0, "processed_frames": 0, "active_instances": 0, "seq": 0}
+        try:
+            raw = ctypes.string_at(view, SHM_SIZE)
+            magic, _ver, seq, _en, _bp, _cl, sr, ch, frames, inst, _res = struct.unpack(SHM_FMT, raw)
+            if magic != SHM_MAGIC:
+                return {"sample_rate": 0, "channels": 0, "processed_frames": 0, "active_instances": 0, "seq": 0}
+            return {
+                "sample_rate": int(sr),
+                "channels": int(ch),
+                "processed_frames": int(frames),
+                "active_instances": int(inst),
+                "seq": int(seq),
+            }
+        except Exception:
+            return {"sample_rate": 0, "channels": 0, "processed_frames": 0, "active_instances": 0, "seq": 0}
 
 
 def _write_shm_control(enabled: bool, boost_percent: int, ai_clarity: bool) -> bool:
-    _, view = _ensure_shm()
-    if not view:
-        return False
-    try:
-        cur = _read_shm_telemetry()
-        next_seq = (cur["seq"] + 1) & 0xFFFFFFFF
-        clamped = max(100, min(MAX_BOOST_PERCENT, int(boost_percent)))
-        ctypes.memmove(
-            view,
-            struct.pack(
-                "<IIIIII",
-                SHM_MAGIC,
-                SHM_VERSION,
-                next_seq,
-                1 if (enabled and (clamped > 100 or ai_clarity)) else 0,
-                clamped,
-                1 if ai_clarity else 0,
-            ),
-            24,
-        )
-        return True
-    except Exception:
-        return False
+    with _SHM_LOCK:
+        _, view = _ensure_shm()
+        if not view:
+            return False
+        try:
+            cur = _read_shm_telemetry()
+            next_seq = (cur["seq"] + 1) & 0xFFFFFFFF
+            clamped = max(100, min(MAX_BOOST_PERCENT, int(boost_percent)))
+            ctypes.memmove(
+                view,
+                struct.pack(
+                    "<IIIIII",
+                    SHM_MAGIC,
+                    SHM_VERSION,
+                    next_seq,
+                    1 if (enabled and (clamped > 100 or ai_clarity)) else 0,
+                    clamped,
+                    1 if ai_clarity else 0,
+                ),
+                24,
+            )
+            return True
+        except Exception:
+            return False
 
 
 def _load_persisted_state() -> tuple[bool, int, bool, bool]:
@@ -350,13 +361,16 @@ def sync_installed_engine() -> tuple[bool, str]:
     """Stage newly downloaded DLL/scripts into ProgramData when engine is already registered."""
     if sys.platform != "win32" or not is_engine_registered() or not is_pack_installed():
         return True, "not_registered"
-    return _call_unlock_audio_toggle(
+    ok, msg = _call_unlock_audio_toggle(
         "upgrade",
         extra={
             "dll_source": str(_pack_dll_path()),
             "scripts_dir": str(_pack_dir() / "scripts"),
         },
     )
+    if not ok and "uac_required" in (msg or "").lower():
+        return trigger_apo_setup()
+    return ok, msg
 
 
 def _is_protected_dg_set() -> bool:

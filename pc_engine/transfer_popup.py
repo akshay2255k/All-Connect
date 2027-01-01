@@ -419,6 +419,10 @@ def run_transfer_popup_ui_main() -> int:
                     place_bottom_right()
                     win.show()
             elif ev == "batch_done":
+                bid = str(item.get("batch_id", ""))
+                if bid and bid != state["batch_id"]:
+                    state["batch_id"] = bid
+                    state["hidden_for_batch"] = False
                 state["active"] = False
                 state["save_dir"] = str(item.get("save_dir", ""))
                 files_n = int(item.get("files_received", 0))

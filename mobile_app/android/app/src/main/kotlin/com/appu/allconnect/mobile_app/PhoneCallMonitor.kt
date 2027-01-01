@@ -26,6 +26,7 @@ object PhoneCallMonitor {
 
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val contactExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     @Volatile
     private var started = false
@@ -224,9 +225,17 @@ object PhoneCallMonitor {
         }
         val ctx = appContext
         if (ctx != null && number.isNotBlank()) {
-            val resolved = resolveContactName(ctx, number.trim())
-            synchronized(lock) {
-                currentName = resolved.ifEmpty { number.trim() }
+            val numTrim = number.trim()
+            contactExecutor.execute {
+                val resolved = resolveContactName(ctx, numTrim)
+                if (resolved.isNotEmpty()) {
+                    synchronized(lock) {
+                        if (currentNumber == numTrim && currentName != resolved) {
+                            currentName = resolved
+                        }
+                    }
+                    emitState()
+                }
             }
         }
     }
@@ -240,12 +249,8 @@ object PhoneCallMonitor {
         val cleanName = name.trim()
         val cleanNum = number.trim()
         val cleanDir = directionHint.trim().lowercase()
-        val resolvedFromContact = if (cleanName.isEmpty() && cleanNum.isNotEmpty()) {
-            resolveContactName(context.applicationContext, cleanNum)
-        } else {
-            ""
-        }
         var shouldEmit = false
+        var needsContactLookup = false
         synchronized(lock) {
             if (cleanDir == "outgoing" || cleanDir == "incoming") {
                 if (currentDirection != cleanDir) {
@@ -261,18 +266,37 @@ object PhoneCallMonitor {
                 currentNumber = cleanNum
                 shouldEmit = currentState != "idle"
             }
-            val bestName = cleanName.ifEmpty { resolvedFromContact }
-            if (bestName.isNotEmpty() &&
-                bestName != currentName &&
-                !bestName.equals("Incoming Call", true) &&
-                !bestName.equals("Active Call", true)
+            if (cleanName.isNotEmpty() &&
+                cleanName != currentName &&
+                !cleanName.equals("Incoming Call", true) &&
+                !cleanName.equals("Active Call", true)
             ) {
-                currentName = bestName
+                currentName = cleanName
                 shouldEmit = currentState != "idle"
+            } else if (cleanName.isEmpty() && cleanNum.isNotEmpty()) {
+                needsContactLookup = true
             }
         }
         if (shouldEmit) {
             emitState()
+        }
+        if (needsContactLookup) {
+            val appCtx = context.applicationContext
+            contactExecutor.execute {
+                val resolved = resolveContactName(appCtx, cleanNum)
+                if (resolved.isNotEmpty()) {
+                    var changed = false
+                    synchronized(lock) {
+                        if (currentNumber == cleanNum && currentName != resolved &&
+                            !resolved.equals("Incoming Call", true) && !resolved.equals("Active Call", true)
+                        ) {
+                            currentName = resolved
+                            changed = currentState != "idle"
+                        }
+                    }
+                    if (changed) emitState()
+                }
+            }
         }
     }
 
@@ -387,14 +411,10 @@ object PhoneCallMonitor {
         if (!AppPowerState.isEnabled(appCtx)) return
 
         val cleanNum = incomingNumber.trim()
-        var resolvedName = ""
-        if (cleanNum.isNotEmpty()) {
-            resolvedName = resolveContactName(appCtx, cleanNum)
-        }
-
         var changed = false
         var routeToPcNow = false
         var clearRouteNow = false
+        var shouldLookupContact = false
 
         synchronized(lock) {
             when (rawState) {
@@ -412,11 +432,10 @@ object PhoneCallMonitor {
                     if (cleanNum.isNotEmpty() && cleanNum != currentNumber) {
                         currentNumber = cleanNum
                         changed = true
+                        shouldLookupContact = true
                     }
-                    val nextName = resolvedName.ifEmpty {
-                        if (currentName.isNotBlank() && !currentName.equals("Active Call", true)) currentName
+                    val nextName = if (currentName.isNotBlank() && !currentName.equals("Active Call", true)) currentName
                         else currentNumber.ifEmpty { "Incoming Call" }
-                    }
                     if (nextName != currentName) {
                         currentName = nextName
                         changed = true
@@ -456,8 +475,9 @@ object PhoneCallMonitor {
                     }
                     if (cleanNum.isNotEmpty() && currentNumber.isEmpty()) {
                         currentNumber = cleanNum
-                        currentName = resolvedName.ifEmpty { cleanNum }
+                        currentName = cleanNum
                         changed = true
+                        shouldLookupContact = true
                     } else if (currentName.isEmpty()) {
                         currentName = currentNumber.ifEmpty {
                             if (currentDirection == "outgoing") "Outgoing Call" else "Active Call"
@@ -502,6 +522,21 @@ object PhoneCallMonitor {
 
         if (changed) {
             emitState()
+        }
+        if (shouldLookupContact && cleanNum.isNotEmpty()) {
+            contactExecutor.execute {
+                val resolved = resolveContactName(appCtx, cleanNum)
+                if (resolved.isNotEmpty()) {
+                    var updated = false
+                    synchronized(lock) {
+                        if (currentNumber == cleanNum && currentName != resolved && currentState != "idle") {
+                            currentName = resolved
+                            updated = true
+                        }
+                    }
+                    if (updated) emitState()
+                }
+            }
         }
     }
 

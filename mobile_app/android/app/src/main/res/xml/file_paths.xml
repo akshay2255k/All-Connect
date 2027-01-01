@@ -5,5 +5,4 @@
     <cache-path name="mms_pdu" path="mms_pdu/" />
     <cache-path name="updates" path="updates/" />
     <external-files-path name="ext_updates" path="updates/" />
-    <external-path name="external_storage" path="." />
 </paths>

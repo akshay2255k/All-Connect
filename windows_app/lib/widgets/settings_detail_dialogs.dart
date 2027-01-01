@@ -75,11 +75,15 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
   List<Map<String, dynamic>> _hiddenFeatures = const [];
   bool _showHiddenFeatures = false;
   bool _loading = true;
+  bool _rescanning = false;
+  bool _cleaning = false;
+  late Map<String, dynamic> _phoneState;
 
   @override
   void initState() {
     super.initState();
     _profile = Map<String, dynamic>.from(widget.initialProfile);
+    _phoneState = Map<String, dynamic>.from(widget.phoneState);
     unawaited(_loadDetails());
   }
 
@@ -128,6 +132,9 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
               .map((e) => Map<String, dynamic>.from(e))
               .toList();
         }
+        if (resp['phone_state'] is Map) {
+          _phoneState = Map<String, dynamic>.from(resp['phone_state'] as Map);
+        }
         _loading = false;
       });
     } else {
@@ -136,15 +143,24 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
   }
 
   Future<void> _toggleOption(String key, bool val) async {
+    final prev = _options[key] ?? false;
     setState(() => _options[key] = val);
-    final resp = await widget.sendIpc({
-      'action': 'set_adaptive_ai_option',
-      'option': key,
-      'enabled': val,
-    });
-    if (!mounted) return;
-    if (resp is Map && resp['ok'] == true) {
-      unawaited(_loadDetails());
+    try {
+      final resp = await widget.sendIpc({
+        'action': 'set_adaptive_ai_option',
+        'option': key,
+        'enabled': val,
+      });
+      if (!mounted) return;
+      if (resp is Map && resp['ok'] == true) {
+        unawaited(_loadDetails());
+      } else {
+        setState(() => _options[key] = prev);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _options[key] = prev);
+      }
     }
   }
 
@@ -181,12 +197,12 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
     final intr = _ml['intrusion_scorer'] is Map ? _ml['intrusion_scorer'] as Map : const {};
     final inpFilt = _ml['input_filter'] is Map ? _ml['input_filter'] as Map : const {};
 
-    final phoneBat = widget.phoneState['battery_percent'];
-    final phoneTemp = widget.phoneState['battery_temp_c'];
+    final phoneBat = _phoneState['battery_percent'];
+    final phoneTemp = _phoneState['battery_temp_c'];
     final phoneAi = _contextState['phone_ai'] is Map
         ? Map<String, dynamic>.from(_contextState['phone_ai'] as Map)
-        : (widget.phoneState['phone_ai'] is Map
-            ? Map<String, dynamic>.from(widget.phoneState['phone_ai'] as Map)
+        : (_phoneState['phone_ai'] is Map
+            ? Map<String, dynamic>.from(_phoneState['phone_ai'] as Map)
             : const <String, dynamic>{});
     final powerProf = _contextState['power_display_profile'] is Map
         ? Map<String, dynamic>.from(_contextState['power_display_profile'] as Map)
@@ -196,12 +212,15 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
         : const <String, dynamic>{};
     final phoneNetGen = (phoneAi['network_gen'] ?? 'wifi').toString().toUpperCase();
     final phoneDataSaver = phoneAi['data_saver_4g_active'] == true;
+    final winSize = MediaQuery.sizeOf(context);
 
     return Dialog(
       backgroundColor: Colors.transparent,
-      child: SizedBox(
-        width: 720,
-        height: 660,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: (winSize.width * 0.88).clamp(320.0, 720.0),
+          maxHeight: (winSize.height * 0.88).clamp(320.0, 660.0),
+        ),
         child: GlassContainer(
           theme: widget.theme,
           strong: true,
@@ -230,16 +249,32 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
                     ),
                   ),
                   TextButton.icon(
-                    onPressed: () async {
-                      final resp = await widget.sendIpc({'action': 'rescan_adaptive_profile'});
-                      if (resp is Map && resp['profile'] is Map) {
-                        widget.onProfileUpdated(Map<String, dynamic>.from(resp['profile'] as Map));
-                        widget.onBanner('Adaptive AI device scan updated');
-                      }
-                      await _loadDetails();
-                    },
+                    onPressed: _rescanning
+                        ? null
+                        : () async {
+                            setState(() => _rescanning = true);
+                            try {
+                              final resp = await widget.sendIpc({'action': 'rescan_adaptive_profile'});
+                              if (!mounted) return;
+                              if (resp is Map && resp['profile'] is Map) {
+                                widget.onProfileUpdated(Map<String, dynamic>.from(resp['profile'] as Map));
+                                widget.onBanner('Adaptive AI device scan updated');
+                              }
+                              final statusResp = await widget.sendIpc({'action': 'get_status'});
+                              if (mounted && statusResp is Map && statusResp['phone_state'] is Map) {
+                                setState(() {
+                                  _phoneState = Map<String, dynamic>.from(statusResp['phone_state'] as Map);
+                                });
+                              }
+                              await _loadDetails();
+                            } finally {
+                              if (mounted) {
+                                setState(() => _rescanning = false);
+                              }
+                            }
+                          },
                     icon: const Icon(Icons.refresh_rounded, size: 16),
-                    label: const Text('Re-Scan'),
+                    label: Text(_rescanning ? 'Scanning...' : 'Re-Scan'),
                   ),
                   IconButton(
                     icon: const Icon(Icons.close_rounded),
@@ -273,7 +308,7 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
                           ('PC', '${pc['manufacturer'] ?? 'Windows PC'} ${pc['model'] ?? ''} • ${pc['os_label'] ?? ''}'),
                           ('CPU / RAM / GPU', '${optPlan['cpu_percent'] ?? 0}% CPU • ${optPlan['ram_percent'] ?? 0}% RAM • ${pc['gpu_name'] ?? 'Integrated'}'),
                           ('OEM Audio Stacks', ((pc['oem_audio_stacks'] as List?)?.join(', ').isNotEmpty == true) ? (pc['oem_audio_stacks'] as List).join(', ') : 'Standard Windows Audio'),
-                          ('Phone Battery & Temp', '${phoneBat ?? '--'}%${widget.phoneState['is_charging'] == true ? ' (Charging)' : ''} • ${phoneTemp != null && (phoneTemp as num) > 0 ? '${phoneTemp.toStringAsFixed(1)}°C' : '--°C'}'),
+                          ('Phone Battery & Temp', '${phoneBat ?? '--'}%${_phoneState['is_charging'] == true ? ' (Charging)' : ''} • ${phoneTemp is num && phoneTemp > 0 ? '${phoneTemp.toStringAsFixed(1)}°C' : '--°C'}'),
                         ],
                       ),
                       const SizedBox(height: 10),
@@ -382,15 +417,25 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
                             ),
                           const Spacer(),
                           OutlinedButton.icon(
-                            onPressed: () async {
-                              final r = await widget.sendIpc({'action': 'run_storage_cleanup'});
-                              if (r is Map) {
-                                widget.onBanner('Cache cleaned: ${r['freed_mb'] ?? 0} MB (${r['files_removed'] ?? 0} files)');
-                              }
-                              await _loadDetails();
-                            },
+                            onPressed: _cleaning
+                                ? null
+                                : () async {
+                                    setState(() => _cleaning = true);
+                                    try {
+                                      final r = await widget.sendIpc({'action': 'run_storage_cleanup'});
+                                      if (!mounted) return;
+                                      if (r is Map) {
+                                        widget.onBanner('Cache cleaned: ${r['freed_mb'] ?? 0} MB (${r['files_removed'] ?? 0} files)');
+                                      }
+                                      await _loadDetails();
+                                    } finally {
+                                      if (mounted) {
+                                        setState(() => _cleaning = false);
+                                      }
+                                    }
+                                  },
                             icon: const Icon(Icons.cleaning_services_rounded, size: 15),
-                            label: const Text('Clean Stale Cache Now'),
+                            label: Text(_cleaning ? 'Cleaning...' : 'Clean Stale Cache Now'),
                           ),
                         ],
                       ),
@@ -588,11 +633,14 @@ Future<void> showDeviceDetailsDialog({
         return (e.$1, status);
       }).toList();
 
+      final winSize = MediaQuery.sizeOf(ctx);
       return Dialog(
         backgroundColor: Colors.transparent,
-        child: SizedBox(
-          width: 660,
-          height: 620,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: (winSize.width * 0.88).clamp(320.0, 660.0),
+            maxHeight: (winSize.height * 0.88).clamp(320.0, 620.0),
+          ),
           child: GlassContainer(
             theme: theme,
             strong: true,
@@ -733,10 +781,14 @@ Future<void> showThemesPickerDialog({
       builder: (context, _) {
         final currentTheme = themeController.theme;
         final cs = Theme.of(context).colorScheme;
+        final winSize = MediaQuery.sizeOf(context);
         return Dialog(
           backgroundColor: Colors.transparent,
-          child: SizedBox(
-            width: 780,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: (winSize.width * 0.88).clamp(340.0, 780.0),
+              maxHeight: (winSize.height * 0.88).clamp(320.0, 640.0),
+            ),
             child: GlassContainer(
               theme: currentTheme,
               strong: true,
@@ -750,20 +802,21 @@ Future<void> showThemesPickerDialog({
                     children: [
                       Icon(Icons.palette_rounded, color: cs.primary, size: 22),
                       const SizedBox(width: 10),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Themes & Workspace Layouts',
-                            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: cs.onSurface),
-                          ),
-                          Text(
-                            'Select your favorite glassmorphism palette & layout instantly.',
-                            style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
-                          ),
-                        ],
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Themes & Workspace Layouts',
+                              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: cs.onSurface),
+                            ),
+                            Text(
+                              'Select your favorite glassmorphism palette & layout instantly.',
+                              style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
                       ),
-                      const Spacer(),
                       IconButton(
                         icon: const Icon(Icons.close_rounded),
                         onPressed: () => Navigator.of(ctx).pop(),
@@ -771,21 +824,25 @@ Future<void> showThemesPickerDialog({
                     ],
                   ),
                   const SizedBox(height: 16),
-                  Wrap(
-                    spacing: 12,
-                    runSpacing: 12,
-                    children: AppThemePreset.values.map((preset) {
-                      final presetTheme = WindowsGlassThemeData.forPreset(preset);
-                      return SizedBox(
-                        width: 236,
-                        child: ThemeMiniPreviewCard(
-                          presetTheme: presetTheme,
-                          currentTheme: currentTheme,
-                          selected: currentTheme.preset == preset,
-                          onSelect: () => themeController.setPreset(preset),
-                        ),
-                      );
-                    }).toList(),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 12,
+                        children: AppThemePreset.values.map((preset) {
+                          final presetTheme = WindowsGlassThemeData.forPreset(preset);
+                          return SizedBox(
+                            width: 228,
+                            child: ThemeMiniPreviewCard(
+                              presetTheme: presetTheme,
+                              currentTheme: currentTheme,
+                              selected: currentTheme.preset == preset,
+                              onSelect: () => themeController.setPreset(preset),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
                   ),
                 ],
               ),

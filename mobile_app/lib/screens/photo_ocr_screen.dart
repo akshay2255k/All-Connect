@@ -18,6 +18,7 @@ class PhotoOcrScreen extends StatefulWidget {
 class _PhotoOcrScreenState extends State<PhotoOcrScreen> {
   final TextEditingController _textController = TextEditingController();
   StreamSubscription<JsonMap>? _sub;
+  Timer? _scanTimeoutTimer;
   bool _scanning = false;
   bool _sending = false;
   String? _statusMsg;
@@ -28,6 +29,7 @@ class _PhotoOcrScreenState extends State<PhotoOcrScreen> {
     _sub = widget.connection.docCaptureStream.listen((ev) {
       final mode = (ev['mode'] as String?) ?? '';
       if (mode != 'ocr_camera' && mode != 'ocr_gallery') return;
+      _scanTimeoutTimer?.cancel();
       if (!mounted) return;
       if (ev['ok'] != true) {
         setState(() {
@@ -49,41 +51,75 @@ class _PhotoOcrScreenState extends State<PhotoOcrScreen> {
 
   @override
   void dispose() {
+    _scanTimeoutTimer?.cancel();
     _sub?.cancel();
     _textController.dispose();
     super.dispose();
   }
 
   Future<void> _startOcr(String mode) async {
+    if (_scanning) return;
+    _scanTimeoutTimer?.cancel();
     setState(() {
       _scanning = true;
       _statusMsg = mode == 'ocr_camera'
           ? 'Capturing photo & running on-device OCR...'
           : 'Pick an image from gallery...';
     });
-    final ok = await widget.connection.startDocCapture(mode);
-    if (!ok && mounted) {
-      setState(() {
-        _scanning = false;
-        _statusMsg = 'Could not launch picker/camera';
-      });
+    _scanTimeoutTimer = Timer(const Duration(seconds: 60), () {
+      if (mounted && _scanning) {
+        setState(() {
+          _scanning = false;
+          _statusMsg = 'OCR timed out — tap Snap & OCR or From Gallery to retry.';
+        });
+      }
+    });
+    try {
+      final ok = await widget.connection.startDocCapture(mode);
+      if (!ok && mounted) {
+        _scanTimeoutTimer?.cancel();
+        setState(() {
+          _scanning = false;
+          _statusMsg = 'Could not launch picker/camera';
+        });
+      }
+    } catch (e) {
+      _scanTimeoutTimer?.cancel();
+      if (mounted) {
+        setState(() {
+          _scanning = false;
+          _statusMsg = 'OCR error: $e';
+        });
+      }
     }
   }
 
   Future<void> _sendToPcClipboard() async {
     final txt = _textController.text.trim();
-    if (txt.isEmpty) return;
+    if (txt.isEmpty || _sending) return;
     setState(() => _sending = true);
-    await widget.connection.sendOcrResult(txt);
-    if (!mounted) return;
-    setState(() {
-      _sending = false;
-      _statusMsg = 'Sent extracted text to PC Clipboard!';
-    });
+    try {
+      final ok = await widget.connection.sendOcrResult(txt);
+      if (!mounted) return;
+      setState(() {
+        _statusMsg = ok
+            ? 'Sent extracted text to PC Clipboard!'
+            : 'Could not send — laptop is offline';
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() => _statusMsg = 'Send failed: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _sending = false);
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     final hasText = _textController.text.trim().isNotEmpty;
 
     return LiquidGlassScaffold(
@@ -124,7 +160,7 @@ class _PhotoOcrScreenState extends State<PhotoOcrScreen> {
               const SizedBox(height: 10),
               Text(
                 _statusMsg!,
-                style: const TextStyle(fontSize: 12.5, color: Color(0xFF5EEAD4)),
+                style: TextStyle(fontSize: 12.5, color: p.primary, fontWeight: FontWeight.w600),
               ),
             ],
             const SizedBox(height: 12),
@@ -134,16 +170,20 @@ class _PhotoOcrScreenState extends State<PhotoOcrScreen> {
                 maxLines: null,
                 expands: true,
                 textAlignVertical: TextAlignVertical.top,
+                style: TextStyle(color: p.textPrimary),
                 onChanged: (_) => setState(() {}),
                 decoration: InputDecoration(
                   hintText: 'Recognized text will appear here (editable)...',
+                  hintStyle: TextStyle(color: p.textSecondary),
                   filled: true,
-                  fillColor: const Color(0xFF131B2E),
+                  fillColor: p.glassFill,
                   border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(16),
-                    borderSide: BorderSide(
-                      color: Colors.white.withValues(alpha: 0.1),
-                    ),
+                    borderSide: BorderSide(color: p.glassBorder),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide(color: p.glassBorder),
                   ),
                 ),
               ),

@@ -168,6 +168,7 @@ class MobilePackStore {
   static const _stateKey = 'additional_packs_state_v1';
   static const _channel = MethodChannel('all_connect/native');
   static final ValueNotifier<int> packStoreTick = ValueNotifier<int>(0);
+  static final ValueNotifier<int> widgetStateTick = ValueNotifier<int>(0);
 
   static String _catalogSource = 'fallback';
   static String get catalogSource => _catalogSource;
@@ -180,7 +181,7 @@ class MobilePackStore {
 
   static void writeValue(String key, dynamic value) {
     _widgetValues[key] = value;
-    packStoreTick.value++;
+    widgetStateTick.value++;
   }
 
   static final List<MobileFeaturePack> _fallbackCatalog = [
@@ -268,7 +269,11 @@ class MobilePackStore {
 
   static bool _isSafeHttps(String rawUrl) {
     final uri = Uri.tryParse(rawUrl.trim());
-    return uri != null && uri.scheme.toLowerCase() == 'https' && uri.host.isNotEmpty;
+    if (uri == null || uri.scheme.toLowerCase() != 'https') return false;
+    final host = uri.host.toLowerCase();
+    final path = uri.path;
+    return (host == 'raw.githubusercontent.com' || host == 'github.com') &&
+        path.startsWith('/akshay2255k/All-Connect/');
   }
 
   static final RegExp _idRe = RegExp(r'^[a-z0-9_]{2,48}$');
@@ -354,7 +359,7 @@ class MobilePackStore {
       req.headers.set('Cache-Control', 'no-cache');
       final resp = await req.close().timeout(const Duration(seconds: 8));
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
-        final body = await resp.transform(utf8.decoder).join();
+        final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 10));
         final decoded = jsonDecode(body);
         final parsed = _parseCatalogPayload(decoded);
         if (parsed.isNotEmpty) {
@@ -387,7 +392,7 @@ class MobilePackStore {
 
     _cachedCatalog = List.of(_fallbackCatalog);
     _catalogSource = 'fallback';
-    _lastCatalogFetch = now;
+    // Do NOT set _lastCatalogFetch on offline fallback so the next load retries remote
     return _cachedCatalog!;
   }
 
@@ -398,14 +403,16 @@ class MobilePackStore {
     final root = await _packsRoot();
     final state = await _readState();
     final out = <MobileFeaturePack>[];
+    final catalogIds = <String>{};
     for (final item in catalog) {
+      catalogIds.add(item.id);
       final packDir = Directory('${root.path}/${item.id}');
       final entry = state[item.id];
       final exists = await packDir.exists();
       final installedVer =
           (entry is Map ? entry['version']?.toString() : null) ?? '0.0.0';
       final isInstalled = entry is Map && entry['active'] == true && exists;
-      final downloaded = isInstalled && installedVer == item.version;
+      final downloaded = isInstalled;
       final updateAvail = isInstalled && installedVer != item.version;
       final size = downloaded ? await _dirSize(packDir) : 0;
 
@@ -421,10 +428,17 @@ class MobilePackStore {
                 ? (raw['mobile_mounts'] ?? raw['mounts'])
                 : (raw is List ? raw : null);
             if (list is List) {
-              for (final m in list) {
+              for (var idx = 0; idx < list.length; idx++) {
+                final m = list[idx];
                 if (m is Map) {
-                  final entryMount =
+                  var entryMount =
                       MobileMountEntry.fromMap(m, fallbackPackId: item.id);
+                  if (entryMount.id.trim().isEmpty) {
+                    entryMount = MobileMountEntry.fromMap(
+                      {...Map<dynamic, dynamic>.from(m), 'id': '${item.id}_${entryMount.slot}_$idx'},
+                      fallbackPackId: item.id,
+                    );
+                  }
                   if (MobileMountSlots.all.contains(entryMount.slot) &&
                       seenIds.add(entryMount.id)) {
                     mergedMounts.add(entryMount);
@@ -448,6 +462,35 @@ class MobilePackStore {
           mobileMounts: mergedMounts,
         ),
       );
+    }
+
+    // Surface orphaned locally-installed packs removed from remote catalog so users can uninstall cleanly
+    for (final kv in state.entries) {
+      final pid = kv.key;
+      if (catalogIds.contains(pid)) continue;
+      final entry = kv.value;
+      if (entry is Map && entry['active'] == true) {
+        final packDir = Directory('${root.path}/$pid');
+        if (await packDir.exists()) {
+          final size = await _dirSize(packDir);
+          out.add(
+            MobileFeaturePack(
+              id: pid,
+              name: pid,
+              version: (entry['version'] ?? '0.0.0').toString(),
+              description: 'Locally installed pack (no longer listed in remote catalog).',
+              whereToAccessMobile: '',
+              iconName: 'extension',
+              catalogSizeBytes: size,
+              downloadUrl: '',
+              expectedSha256: '',
+              downloaded: true,
+              installedSizeBytes: size,
+              updateAvailable: false,
+            ),
+          );
+        }
+      }
     }
     return out;
   }
@@ -476,11 +519,20 @@ class MobilePackStore {
     MobileFeaturePack pack, {
     void Function(double progress)? onProgress,
   }) async {
+    if (!_shaRe.hasMatch(pack.expectedSha256.toLowerCase())) {
+      throw const FormatException('Pack requires a valid 64-character SHA-256 checksum.');
+    }
+    if (!_isSafeHttps(pack.downloadUrl)) {
+      throw const FormatException('Untrusted pack download URL.');
+    }
     final root = await _packsRoot();
     final packDir = Directory('${root.path}/${pack.id}');
+    final stageDir = Directory('${root.path}/.${pack.id}.staging');
     final tmpZip = File('${root.path}/.${pack.id}.tmp.zip');
     IOSink? sink;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..autoUncompress = false;
     try {
       onProgress?.call(0.05);
       final req = await client.getUrl(Uri.parse(pack.downloadUrl));
@@ -516,22 +568,43 @@ class MobilePackStore {
       final digest = await hashSink.hash();
       final actualSha =
           digest.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-      if (pack.expectedSha256.isNotEmpty &&
-          actualSha != pack.expectedSha256.toLowerCase()) {
+      if (actualSha != pack.expectedSha256.toLowerCase()) {
         throw const FormatException('Pack SHA-256 verification failed.');
       }
 
-      if (await packDir.exists()) {
-        await packDir.delete(recursive: true);
+      if (await stageDir.exists()) {
+        await stageDir.delete(recursive: true);
       }
-      await packDir.create(recursive: true);
+      await stageDir.create(recursive: true);
 
       final extracted = await _channel.invokeMethod<bool>('extractZip', {
         'zipPath': tmpZip.path,
-        'destDir': packDir.path,
+        'destDir': stageDir.path,
       });
       if (extracted != true) {
         throw const FileSystemException('Failed to extract downloaded pack.');
+      }
+
+      // Atomic replace: remove old dir only after extraction succeeded cleanly
+      final backupDir = Directory('${root.path}/.${pack.id}.old');
+      if (await backupDir.exists()) {
+        await backupDir.delete(recursive: true);
+      }
+      if (await packDir.exists()) {
+        await packDir.rename(backupDir.path);
+      }
+      try {
+        await stageDir.rename(packDir.path);
+      } catch (e) {
+        if (await backupDir.exists() && !await packDir.exists()) {
+          await backupDir.rename(packDir.path);
+        }
+        rethrow;
+      }
+      if (await backupDir.exists()) {
+        try {
+          await backupDir.delete(recursive: true);
+        } catch (_) {}
       }
 
       onProgress?.call(1.0);
@@ -541,18 +614,25 @@ class MobilePackStore {
         'version': pack.version,
         'installed_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
         'source': 'cloud',
-        'sha256_verified': pack.expectedSha256.isNotEmpty,
+        'sha256_verified': true,
       };
       await _writeState(state);
       final size = await _dirSize(packDir);
       packStoreTick.value++;
-      return pack.copyWith(downloaded: true, installedSizeBytes: size);
+      return pack.copyWith(
+        downloaded: true,
+        installedSizeBytes: size,
+        updateAvailable: false,
+      );
     } finally {
       try {
         await sink?.close();
       } catch (_) {}
       try {
         if (await tmpZip.exists()) await tmpZip.delete();
+      } catch (_) {}
+      try {
+        if (await stageDir.exists()) await stageDir.delete(recursive: true);
       } catch (_) {}
       client.close(force: true);
     }

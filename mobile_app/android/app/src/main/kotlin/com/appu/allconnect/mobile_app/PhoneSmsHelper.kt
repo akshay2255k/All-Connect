@@ -564,7 +564,11 @@ object PhoneSmsHelper {
                 null
             )?.use { c ->
                 val addrIdx = c.getColumnIndex("address")
+                val typeIdx = c.getColumnIndex("type")
                 while (c.moveToNext()) {
+                    // Exclude self-address duplicates (type 137 = FROM) when collecting remote participants
+                    val addrType = if (typeIdx >= 0) c.getInt(typeIdx) else 0
+                    if (addrType == 137) continue
                     val raw = optString(c, addrIdx).trim()
                     if (raw.isEmpty() || raw.equals("insert-address-token", ignoreCase = true)) continue
                     val norm = normalizePhoneKey(raw)
@@ -639,26 +643,43 @@ object PhoneSmsHelper {
                                 context.contentResolver.openInputStream(
                                     Uri.parse("content://mms/part/$partId")
                                 )?.use { stream ->
-                                    val raw = stream.readBytes()
-                                    if (ct == "image/gif" && raw.size <= 256 * 1024) {
-                                        mediaB64 = Base64.encodeToString(raw, Base64.NO_WRAP)
-                                        mediaMime = "image/gif"
-                                    } else {
-                                        val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size)
-                                        if (bmp != null) {
-                                            val maxDim = 480
-                                            val scale = (maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1)).coerceAtMost(1.0f)
-                                            val tw = (bmp.width * scale).toInt().coerceAtLeast(1)
-                                            val th = (bmp.height * scale).toInt().coerceAtLeast(1)
-                                            val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
-                                            val out = ByteArrayOutputStream()
-                                            scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
-                                            if (scaled !== bmp) scaled.recycle()
-                                            bmp.recycle()
-                                            val jpg = out.toByteArray()
-                                            if (jpg.size <= 160 * 1024) {
-                                                mediaB64 = Base64.encodeToString(jpg, Base64.NO_WRAP)
-                                                mediaMime = "image/jpeg"
+                                    val maxRawBytes = 4 * 1024 * 1024
+                                    val rawOut = ByteArrayOutputStream()
+                                    val buf = ByteArray(16 * 1024)
+                                    var totalRead = 0
+                                    var overflow = false
+                                    while (true) {
+                                        val n = stream.read(buf)
+                                        if (n <= 0) break
+                                        totalRead += n
+                                        if (totalRead > maxRawBytes) {
+                                            overflow = true
+                                            break
+                                        }
+                                        rawOut.write(buf, 0, n)
+                                    }
+                                    if (!overflow && totalRead > 0) {
+                                        val raw = rawOut.toByteArray()
+                                        if (ct == "image/gif" && raw.size <= 256 * 1024) {
+                                            mediaB64 = Base64.encodeToString(raw, Base64.NO_WRAP)
+                                            mediaMime = "image/gif"
+                                        } else {
+                                            val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size)
+                                            if (bmp != null) {
+                                                val maxDim = 480
+                                                val scale = (maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1)).coerceAtMost(1.0f)
+                                                val tw = (bmp.width * scale).toInt().coerceAtLeast(1)
+                                                val th = (bmp.height * scale).toInt().coerceAtLeast(1)
+                                                val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
+                                                val out = ByteArrayOutputStream()
+                                                scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                                                if (scaled !== bmp) scaled.recycle()
+                                                bmp.recycle()
+                                                val jpg = out.toByteArray()
+                                                if (jpg.size <= 160 * 1024) {
+                                                    mediaB64 = Base64.encodeToString(jpg, Base64.NO_WRAP)
+                                                    mediaMime = "image/jpeg"
+                                                }
                                             }
                                         }
                                     }
@@ -798,7 +819,15 @@ object PhoneSmsHelper {
         // To recipients
         for (r in recipients) {
             out.write(0x97)
-            val formatted = if (r.contains("@")) r else "$r/TYPE=PLMN"
+            val sanitized = if (r.contains("@")) {
+                r.trim()
+            } else {
+                val trimmed = r.trim()
+                val hasPlus = trimmed.startsWith("+")
+                val digitsOnly = trimmed.filter { it.isDigit() }
+                if (hasPlus) "+$digitsOnly" else digitsOnly
+            }
+            val formatted = if (sanitized.contains("@")) sanitized else "$sanitized/TYPE=PLMN"
             out.write(formatted.toByteArray(Charsets.UTF_8))
             out.write(0x00)
         }

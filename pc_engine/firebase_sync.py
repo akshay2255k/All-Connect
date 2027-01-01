@@ -61,10 +61,11 @@ def publish_boot_status(
         "port": 8765,
         "boot_unlock_url": boot_unlock_url,
         "boot_mode": bool(boot_mode),
-        "pc_locked": True if boot_mode else False,
         "gateway_version": 2,
         "updated_at": now,
     }
+    if boot_mode:
+        payload["pc_locked"] = True
     if local_ips is not None:
         payload["local_ips"] = local_ips
     return _send_json_sync(f"{norm}/devices/{safe_pc}.json", payload, method="PATCH")

@@ -21,7 +21,39 @@
       "$pcId": {
         ".read": true,
         ".write": true,
-        ".validate": "newData.hasChildren(['updated_at']) && newData.child('updated_at').isNumber()"
+        ".validate": "newData.hasChildren(['updated_at']) && newData.child('updated_at').isNumber()",
+        "pc_id": {
+          ".validate": "newData.isString() && newData.val().length <= 128"
+        },
+        "pc_name": {
+          ".validate": "newData.isString() && newData.val().length <= 128"
+        },
+        "port": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 65535"
+        },
+        "gateway_version": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 10"
+        },
+        "boot_mode": {
+          ".validate": "newData.isBoolean()"
+        },
+        "pc_locked": {
+          ".validate": "newData.isBoolean()"
+        },
+        "global_url": {
+          ".validate": "newData.isString() && newData.val().length <= 512 && (newData.val().length === 0 || newData.val().beginsWith('wss://') || newData.val().beginsWith('https://'))"
+        },
+        "boot_unlock_url": {
+          ".validate": "newData.isString() && newData.val().length <= 512 && (newData.val().length === 0 || newData.val().beginsWith('https://') || newData.val().beginsWith('wss://'))"
+        },
+        "local_ips": {
+          "$idx": {
+            ".validate": "newData.isString() && newData.val().length <= 64"
+          }
+        },
+        "updated_at": {
+          ".validate": "newData.isNumber()"
+        }
       }
     }
   }

@@ -8,6 +8,7 @@ lifecycle, stream_active state monitoring, and Pillow RGB24 frame pushing.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 import io
@@ -25,6 +26,11 @@ FRIENDLY_NAME = "All Connect Phone Camera"
 
 AC_VCAM_SHM_NAME_GLOBAL = "Global\\AllConnectVCamMem"
 AC_VCAM_SHM_NAME_LOCAL = "Local\\AllConnectVCamMem"
+AC_VCAM_MUTEX_NAME_GLOBAL = "Global\\AllConnectVCamMutex"
+AC_VCAM_MUTEX_NAME_LOCAL = "Local\\AllConnectVCamMutex"
+MUTEX_ALL_ACCESS = 0x001F0001
+WAIT_OBJECT_0 = 0x00000000
+WAIT_ABANDONED = 0x00000080
 AC_VCAM_MAGIC = 0x4143564D  # 'ACVM'
 AC_VCAM_VERSION = 1
 AC_VCAM_WIDTH = 1280
@@ -133,6 +139,18 @@ def _setup_win32():
     k32.GetTickCount64.argtypes = []
     k32.GetTickCount64.restype = ctypes.c_uint64
 
+    k32.CreateMutexW.argtypes = [ctypes.POINTER(SECURITY_ATTRIBUTES), wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+
+    k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenMutexW.restype = wintypes.HANDLE
+
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+
+    k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    k32.ReleaseMutex.restype = wintypes.BOOL
+
     adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPCWSTR,
         wintypes.DWORD,
@@ -177,10 +195,14 @@ class VCamManager:
         self._lock = threading.RLock()
 
         self._h_map: Optional[int] = None
+        self._h_mutex: Optional[int] = None
         self._p_view: Optional[int] = None
         self._shm: Optional[AllConnectVCamShm] = None
         self._shm_name: str = ""
 
+        # Dedicated COM apartment thread so CoInitializeEx/MFCreateVirtualCamera/Release/CoUninitialize
+        # always execute on the exact same thread.
+        self._com_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vcam-com")
         self._vcam_ptr = ctypes.c_void_p(0)
         self._coinit_done = False
         self._mf_started = False
@@ -270,6 +292,30 @@ class VCamManager:
         self._p_view = p_view
         self._shm = AllConnectVCamShm.from_address(p_view)
         self._shm_name = shm_name
+        if not self._h_mutex:
+            p_sd = ctypes.c_void_p(0)
+            ok_sd = _ADV32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                AC_VCAM_SDDL, SDDL_REVISION_1, ctypes.byref(p_sd), None
+            )
+            sa = SECURITY_ATTRIBUTES()
+            sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+            sa.lpSecurityDescriptor = p_sd.value if ok_sd else None
+            sa.bInheritHandle = False
+            try:
+                h_m = _K32.CreateMutexW(
+                    ctypes.byref(sa) if ok_sd else None, False, AC_VCAM_MUTEX_NAME_GLOBAL
+                )
+                if not h_m:
+                    h_m = _K32.OpenMutexW(MUTEX_ALL_ACCESS, False, AC_VCAM_MUTEX_NAME_GLOBAL)
+                if not h_m:
+                    h_m = _K32.CreateMutexW(
+                        ctypes.byref(sa) if ok_sd else None, False, AC_VCAM_MUTEX_NAME_LOCAL
+                    )
+                if h_m:
+                    self._h_mutex = h_m
+            finally:
+                if p_sd.value:
+                    _K32.LocalFree(p_sd)
         if self._shm.magic != AC_VCAM_MAGIC or self._shm.version != AC_VCAM_VERSION:
             self._shm.magic = AC_VCAM_MAGIC
             self._shm.version = AC_VCAM_VERSION
@@ -299,6 +345,12 @@ class VCamManager:
             except Exception:
                 pass
             self._h_map = None
+        if self._h_mutex:
+            try:
+                _K32.CloseHandle(self._h_mutex)
+            except Exception:
+                pass
+            self._h_mutex = None
 
     def _vtbl_call(self, slot_index: int, argtypes: list, *args) -> int:
         if not self._vcam_ptr.value:
@@ -311,6 +363,9 @@ class VCamManager:
 
     def start(self) -> bool:
         """Creates and activates Windows 11 'All Connect Phone Camera' via MFCreateVirtualCamera."""
+        return self._com_executor.submit(self._start_on_com_thread).result(timeout=15.0)
+
+    def _start_on_com_thread(self) -> bool:
         with self._lock:
             self.dll_registered = is_vcam_dll_registered()
             self.ensure_shm()
@@ -392,6 +447,12 @@ class VCamManager:
 
     def stop(self):
         """Stops and shuts down the session-scoped Virtual Camera cleanly."""
+        try:
+            self._com_executor.submit(self._stop_on_com_thread).result(timeout=10.0)
+        except Exception:
+            self._stop_on_com_thread()
+
+    def _stop_on_com_thread(self):
         with self._lock:
             self._release_vcam_unlocked()
             if self._shm is not None:
@@ -552,7 +613,23 @@ class VCamManager:
         with self._lock:
             if self._shm is None:
                 return False
-            # Lightweight spin-guard aligned with C++ shared_mem lock_flag with stale-lock recovery
+            # Synchronize SHM write via Named Mutex (5ms timeout, handles WAIT_ABANDONED)
+            if self._h_mutex:
+                wr = _K32.WaitForSingleObject(self._h_mutex, 5)
+                if wr not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+                    return False
+                try:
+                    base_addr = ctypes.addressof(self._shm)
+                    rgb_offset = AllConnectVCamShm.rgb_data.offset
+                    ctypes.memmove(base_addr + rgb_offset, raw_rgb, AC_VCAM_RGB_BYTES)
+                    self._shm.phone_online = 1
+                    self._shm.frame_seq = int(self._shm.frame_seq) + 1
+                    self._shm.last_frame_ms = _K32.GetTickCount64()
+                finally:
+                    _K32.ReleaseMutex(self._h_mutex)
+                return True
+
+            # Fallback spin-guard if mutex unavailable
             spins = 0
             while self._shm.lock_flag != 0 and spins < 40:
                 spins += 1

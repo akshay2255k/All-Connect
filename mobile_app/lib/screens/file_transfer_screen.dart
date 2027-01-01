@@ -22,10 +22,20 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
     super.initState();
     _lastSyncedUrl = widget.connection.globalWsUrl;
     _globalUrlController = TextEditingController(text: _lastSyncedUrl);
+    widget.connection.addListener(_syncGlobalUrlFromConnection);
+  }
+
+  void _syncGlobalUrlFromConnection() {
+    final currentGlobalUrl = widget.connection.globalWsUrl;
+    if (!_globalUrlFocus.hasFocus && currentGlobalUrl != _lastSyncedUrl) {
+      _lastSyncedUrl = currentGlobalUrl;
+      _globalUrlController.text = currentGlobalUrl;
+    }
   }
 
   @override
   void dispose() {
+    widget.connection.removeListener(_syncGlobalUrlFromConnection);
     _globalUrlController.dispose();
     _globalUrlFocus.dispose();
     super.dispose();
@@ -62,14 +72,19 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
     final url = _globalUrlController.text.trim();
     _globalUrlFocus.unfocus();
     await widget.connection.setGlobalWsUrl(url);
-    _lastSyncedUrl = widget.connection.globalWsUrl;
+    final savedUrl = widget.connection.globalWsUrl;
+    _lastSyncedUrl = savedUrl;
     if (!mounted) return;
+    final cleared = url.isEmpty && savedUrl.isEmpty;
+    final savedOk = url.isNotEmpty && savedUrl.isNotEmpty;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          url.isEmpty
+          cleared
               ? 'Global Cloud URL cleared'
-              : 'Global Cloud URL saved & synced!',
+              : (savedOk
+                  ? 'Global Cloud URL saved & synced!'
+                  : 'Invalid Global Cloud URL (expected wss://...)'),
         ),
       ),
     );
@@ -85,12 +100,6 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
         final isActive = transfer.active;
         final isReceiving = transfer.direction == 'receive';
         final currentGlobalUrl = widget.connection.globalWsUrl;
-
-        if (!_globalUrlFocus.hasFocus && currentGlobalUrl != _lastSyncedUrl) {
-          _lastSyncedUrl = currentGlobalUrl;
-          _globalUrlController.text = currentGlobalUrl;
-        }
-
         final p = MobileGlassPalette.of(context);
         return LiquidGlassScaffold(
           appBar: const LiquidGlassAppBar(title: 'Turbo File Sharing'),
@@ -125,11 +134,12 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const Text(
+                              Text(
                                 'All Connect Turbo Engine',
                                 style: TextStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.bold,
+                                  color: p.textPrimary,
                                 ),
                               ),
                               const SizedBox(height: 2),
@@ -137,9 +147,9 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                                 pc != null
                                     ? 'Target: ${pc.pcName} • Local / Dual USB / Global'
                                     : 'Pair your laptop first',
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
-                                  color: Colors.white60,
+                                  color: p.textSecondary,
                                 ),
                               ),
                             ],
@@ -180,16 +190,10 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
               ],
 
               // 2-Way Quick Tips Card
-              Container(
+              LiquidGlassCard(
                 padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.08),
-                  ),
-                ),
-                child: const Column(
+                borderRadius: 18,
+                child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
@@ -198,18 +202,18 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
                         letterSpacing: 1.1,
-                        color: Colors.white54,
+                        color: p.textSecondary,
                       ),
                     ),
-                    SizedBox(height: 12),
-                    _TipRow(
+                    const SizedBox(height: 12),
+                    const _TipRow(
                       icon: Icons.phone_android_rounded,
                       title: 'Phone -> Laptop (Local, Dual USB, or Global)',
                       body:
                           'Share any file from Gallery, WhatsApp, or Files and tap All Connect. Uses Local/Dual USB when home, and Global Cloud on mobile data.',
                     ),
-                    SizedBox(height: 12),
-                    _TipRow(
+                    const SizedBox(height: 12),
+                    const _TipRow(
                       icon: Icons.laptop_windows_rounded,
                       title: 'Laptop -> Phone (Background)',
                       body:
@@ -222,17 +226,12 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
               const SizedBox(height: 16),
 
               // Global Cloud Tunnel Card
-              Container(
+              LiquidGlassCard(
                 padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(
-                    color: currentGlobalUrl.isNotEmpty
-                        ? const Color(0xFFA78BFA).withValues(alpha: 0.4)
-                        : Colors.white.withValues(alpha: 0.08),
-                  ),
-                ),
+                borderRadius: 18,
+                borderOverride: currentGlobalUrl.isNotEmpty
+                    ? const Color(0xFFA78BFA).withValues(alpha: 0.45)
+                    : p.glassBorder,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -244,12 +243,13 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                           color: Color(0xFFA78BFA),
                         ),
                         const SizedBox(width: 8),
-                        const Expanded(
+                        Expanded(
                           child: Text(
                             'Global Cloud Tunnel (Anywhere)',
                             style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w600,
+                              color: p.textPrimary,
                             ),
                           ),
                         ),
@@ -281,35 +281,31 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                       ],
                     ),
                     const SizedBox(height: 6),
-                    const Text(
+                    Text(
                       'Auto-syncs whenever connected on Local Wi-Fi. Works on mobile data or different Wi-Fi with zero extra apps on phone.',
-                      style: TextStyle(fontSize: 12, color: Colors.white54),
+                      style: TextStyle(fontSize: 12, color: p.textSecondary),
                     ),
                     const SizedBox(height: 12),
                     TextField(
                       controller: _globalUrlController,
                       focusNode: _globalUrlFocus,
-                      style: const TextStyle(fontSize: 12.5),
+                      style: TextStyle(fontSize: 12.5, color: p.textPrimary),
                       decoration: InputDecoration(
                         isDense: true,
                         hintText: 'wss://your-tunnel.trycloudflare.com',
-                        hintStyle: const TextStyle(
+                        hintStyle: TextStyle(
                           fontSize: 12,
-                          color: Colors.white38,
+                          color: p.textSecondary.withValues(alpha: 0.7),
                         ),
                         filled: true,
-                        fillColor: const Color(0xFF0B101B),
+                        fillColor: p.inputFill,
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide(
-                            color: Colors.white.withValues(alpha: 0.1),
-                          ),
+                          borderSide: BorderSide(color: p.glassBorder),
                         ),
                         enabledBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide(
-                            color: Colors.white.withValues(alpha: 0.1),
-                          ),
+                          borderSide: BorderSide(color: p.glassBorder),
                         ),
                       ),
                     ),
@@ -375,13 +371,11 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
             ? Icons.public_rounded
             : Icons.wifi_rounded;
 
-    return Container(
+    final p = MobileGlassPalette.of(context);
+    return LiquidGlassCard(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF131B2E),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: accentColor.withValues(alpha: 0.45)),
-      ),
+      borderRadius: 18,
+      borderOverride: accentColor.withValues(alpha: 0.45),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -415,24 +409,24 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                   vertical: 3,
                 ),
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.07),
+                  color: p.glassFill,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(
+                    Icon(
                       Icons.timer_outlined,
                       size: 13,
-                      color: Colors.white70,
+                      color: p.textSecondary,
                     ),
                     const SizedBox(width: 4),
                     Text(
                       timeLabel,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
-                        color: Colors.white,
+                        color: p.textPrimary,
                       ),
                     ),
                   ],
@@ -485,7 +479,7 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                   ? null
                   : (transfer.percent / 100.0).clamp(0.0, 1.0),
               minHeight: 8,
-              backgroundColor: const Color(0xFF0B101B),
+              backgroundColor: p.glassBorder,
               valueColor: AlwaysStoppedAnimation<Color>(accentColor),
             ),
           ),
@@ -498,10 +492,10 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                   '${transfer.percent}% • ${transfer.speedMbps.toStringAsFixed(0)} Mbps (${transfer.speedMBps.toStringAsFixed(1)} MB/s)',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: Colors.white,
+                    color: p.textPrimary,
                   ),
                 ),
               ),
@@ -509,7 +503,7 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                 const SizedBox(width: 8),
                 Text(
                   '${_formatBytes(transfer.batchBytesSent)} / ${_formatBytes(transfer.batchTotalBytes)}',
-                  style: const TextStyle(fontSize: 11, color: Colors.white54),
+                  style: TextStyle(fontSize: 11, color: p.textSecondary),
                 ),
               ],
             ],
@@ -520,7 +514,7 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
-                color: const Color(0xFF0B101B),
+                color: p.glassFill,
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(
                   color: const Color(0xFFF59E0B).withValues(alpha: 0.35),
@@ -534,11 +528,11 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
                     color: Color(0xFFF59E0B),
                   ),
                   const SizedBox(width: 8),
-                  const Text(
+                  Text(
                     'Peak Speed',
                     style: TextStyle(
                       fontSize: 12,
-                      color: Colors.white60,
+                      color: p.textSecondary,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -589,10 +583,11 @@ class _TipRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(icon, size: 20, color: const Color(0xFF00D2B8)),
+        Icon(icon, size: 20, color: p.primary),
         const SizedBox(width: 10),
         Expanded(
           child: Column(
@@ -600,17 +595,18 @@ class _TipRow extends StatelessWidget {
             children: [
               Text(
                 title,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
+                  color: p.textPrimary,
                 ),
               ),
               const SizedBox(height: 2),
               Text(
                 body,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 12,
-                  color: Colors.white60,
+                  color: p.textSecondary,
                   height: 1.35,
                 ),
               ),

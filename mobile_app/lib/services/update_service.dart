@@ -46,16 +46,22 @@ class UpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.3.8';
+  static const String currentVersion = '1.3.9';
   static const int _minApkBytes = 5 * 1024 * 1024;
   static final Set<UpdateService> _instances = <UpdateService>{};
+  static final UpdateService instance = UpdateService._internal();
 
-  UpdateService() {
+  UpdateService._internal() {
     _instances.add(this);
   }
 
+  factory UpdateService() => instance;
+
   @override
   void dispose() {
+    // Shared singleton is kept alive across screen navigations so background
+    // APK downloads never get disposed mid-flight.
+    if (identical(this, instance)) return;
     _instances.remove(this);
     super.dispose();
   }
@@ -210,6 +216,10 @@ class UpdateService extends ChangeNotifier {
     if (_stage == UpdateStage.checking || _stage == UpdateStage.downloading) {
       return;
     }
+    final wasDownloaded = _stage == UpdateStage.downloaded && _downloadedFilePath.isNotEmpty;
+    final prevStatus = _statusMessage;
+    _verifiedApkPath = '';
+    _verifiedSha256 = '';
     _stage = UpdateStage.checking;
     if (!silent) {
       _statusMessage = 'Checking GitHub Releases for updates...';
@@ -222,7 +232,7 @@ class UpdateService extends ChangeNotifier {
       req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
       req.headers.set(HttpHeaders.userAgentHeader, 'AllConnect-Android/$currentVersion');
       final resp = await req.close().timeout(const Duration(seconds: 12));
-      final body = await resp.transform(utf8.decoder).join();
+      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 12));
 
       if (resp.statusCode == 404) {
         _latestRelease = null;
@@ -331,16 +341,31 @@ class UpdateService extends ChangeNotifier {
       _statusMessage = 'Update ${_latestRelease!.version} is ready to download.';
       notifyListeners();
     } on SocketException {
-      _stage = UpdateStage.error;
-      _statusMessage = 'No internet connection. Connect to Wi-Fi or mobile data and retry.';
+      if (wasDownloaded) {
+        _stage = UpdateStage.downloaded;
+        _statusMessage = prevStatus;
+      } else {
+        _stage = UpdateStage.error;
+        _statusMessage = 'No internet connection. Connect to Wi-Fi or mobile data and retry.';
+      }
       notifyListeners();
     } on TimeoutException {
-      _stage = UpdateStage.error;
-      _statusMessage = 'Update check timed out. Please retry.';
+      if (wasDownloaded) {
+        _stage = UpdateStage.downloaded;
+        _statusMessage = prevStatus;
+      } else {
+        _stage = UpdateStage.error;
+        _statusMessage = 'Update check timed out. Please retry.';
+      }
       notifyListeners();
     } catch (e) {
-      _stage = UpdateStage.error;
-      _statusMessage = 'Could not check updates: $e';
+      if (wasDownloaded) {
+        _stage = UpdateStage.downloaded;
+        _statusMessage = prevStatus;
+      } else {
+        _stage = UpdateStage.error;
+        _statusMessage = 'Could not check updates: $e';
+      }
       notifyListeners();
     } finally {
       client.close(force: true);
@@ -397,7 +422,7 @@ class UpdateService extends ChangeNotifier {
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         throw HttpException('Checksum download failed (HTTP ${resp.statusCode})');
       }
-      final body = await resp.transform(utf8.decoder).join();
+      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 12));
       return parseExpectedSha256(body, release.assetName);
     } finally {
       client.close(force: true);
@@ -414,13 +439,17 @@ class UpdateService extends ChangeNotifier {
     _totalBytes = release.assetSizeBytes;
     _speedBytesPerSec = 0.0;
     _downloadedFilePath = '';
+    _verifiedApkPath = '';
+    _verifiedSha256 = '';
     _stage = UpdateStage.downloading;
     _statusMessage = 'Starting download...';
     notifyListeners();
 
     IOSink? sink;
     File? partFile;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..autoUncompress = false;
     _activeClient = client;
 
     try {
@@ -432,27 +461,29 @@ class UpdateService extends ChangeNotifier {
         await updateDir.create(recursive: true);
       }
 
-      final safeName = release.assetName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      var safeName = release.assetName
+          .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_')
+          .replaceAll('..', '_');
+      if (!safeName.toLowerCase().endsWith('.apk')) {
+        safeName = '$safeName.apk';
+      }
       final outFile = File('${updateDir.path}/$safeName');
       partFile = File('${outFile.path}.part');
-
-      // Clean only stale files that are not the current install target.
-      await for (final entity in updateDir.list(followLinks: false)) {
-        if (entity is File && entity.path != outFile.path) {
-          try {
-            await entity.delete();
-          } catch (_) {}
-        }
-      }
-      if (await outFile.exists()) {
-        await outFile.delete();
-      }
 
       final req = await client.getUrl(Uri.parse(release.downloadUrl));
       req.headers.set(HttpHeaders.userAgentHeader, 'AllConnect-Android/$currentVersion');
       final resp = await req.close().timeout(const Duration(seconds: 20));
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         throw HttpException('Download failed (HTTP ${resp.statusCode})');
+      }
+
+      // Only clean stale files AFTER confirming the new download succeeded (2xx)
+      await for (final entity in updateDir.list(followLinks: false)) {
+        if (entity is File && entity.path != outFile.path && entity.path != partFile.path) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
       }
 
       if (resp.contentLength > 0) {
@@ -528,6 +559,10 @@ class UpdateService extends ChangeNotifier {
         _verifiedSha256 = actualSha;
       }
 
+      final shaVerified = release.checksumUrl.isNotEmpty && _verifiedSha256.isNotEmpty;
+      if (await outFile.exists()) {
+        await outFile.delete();
+      }
       await partFile.rename(outFile.path);
       partFile = null;
 
@@ -535,7 +570,9 @@ class UpdateService extends ChangeNotifier {
       _totalBytes = size;
       _downloadedBytes = size;
       _stage = UpdateStage.downloaded;
-      _statusMessage = 'Download & SHA-256 verified. Ready to install.';
+      _statusMessage = shaVerified
+          ? 'Download & SHA-256 verified. Ready to install.'
+          : 'Download complete (no SHA-256 checksum provided). Ready to install.';
       notifyListeners();
     } on _DownloadCancelled {
       try {
@@ -615,18 +652,27 @@ class UpdateService extends ChangeNotifier {
         (_verifiedApkPath != apkFile.path || _verifiedSha256.isEmpty)) {
       try {
         final expectedSha = await _fetchExpectedSha256(release);
-        if (expectedSha != null) {
-          final actualSha = await _computeFileSha256(apkFile);
-          if (actualSha != expectedSha) {
-            _stage = UpdateStage.error;
-            _statusMessage = 'APK checksum mismatch. Tap Retry Download.';
-            notifyListeners();
-            return (false, _statusMessage);
-          }
-          _verifiedApkPath = apkFile.path;
-          _verifiedSha256 = actualSha;
+        if (expectedSha == null) {
+          _stage = UpdateStage.error;
+          _statusMessage = 'Could not verify APK checksum. Tap Retry Download.';
+          notifyListeners();
+          return (false, _statusMessage);
         }
-      } catch (_) {}
+        final actualSha = await _computeFileSha256(apkFile);
+        if (actualSha != expectedSha) {
+          _stage = UpdateStage.error;
+          _statusMessage = 'APK checksum mismatch. Tap Retry Download.';
+          notifyListeners();
+          return (false, _statusMessage);
+        }
+        _verifiedApkPath = apkFile.path;
+        _verifiedSha256 = actualSha;
+      } catch (e) {
+        _stage = UpdateStage.error;
+        _statusMessage = 'Checksum verification failed: $e';
+        notifyListeners();
+        return (false, _statusMessage);
+      }
     }
 
     final allowed = await canInstallPackages();

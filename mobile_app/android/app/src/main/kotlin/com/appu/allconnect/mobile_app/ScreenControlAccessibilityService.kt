@@ -97,7 +97,20 @@ class ScreenControlAccessibilityService : AccessibilityService() {
 
         fun toggleQuickSettingsTile(kind: String): Boolean {
             val svc = instance ?: return false
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                svc.performQsTileToggleAsync(kind) {}
+                return true
+            }
             return svc.performQsTileToggle(kind)
+        }
+
+        fun toggleQuickSettingsTileAsync(kind: String, onDone: (Boolean) -> Unit): Boolean {
+            val svc = instance ?: run {
+                onDone(false)
+                return false
+            }
+            svc.performQsTileToggleAsync(kind, onDone)
+            return true
         }
 
         fun handleUniversalInput(args: Map<String, Any?>): Boolean {
@@ -145,6 +158,16 @@ class ScreenControlAccessibilityService : AccessibilityService() {
                         "right" -> svc.performSwipe(0.25f, 0.5f, 0.75f, 0.5f, 160L)
                         "up" -> svc.performSwipe(0.5f, 0.7f, 0.5f, 0.35f, 160L)
                         "down" -> svc.performSwipe(0.5f, 0.35f, 0.5f, 0.7f, 160L)
+                        "tab" -> {
+                            val focused = svc.findEditableFocusNode()
+                            if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                focused.performAction(AccessibilityNodeInfo.ACTION_NEXT_HTML_ELEMENT) ||
+                                    focused.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) ||
+                                    true
+                            } else {
+                                true
+                            }
+                        }
                         else -> false
                     }
                 }
@@ -661,7 +684,7 @@ class ScreenControlAccessibilityService : AccessibilityService() {
 
     private val qsExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
-    fun performQsTileToggle(kind: String): Boolean {
+    fun performQsTileToggleAsync(kind: String, onDone: (Boolean) -> Unit) {
         val mfgLow = (Build.MANUFACTURER ?: "").lowercase()
         val brandLow = (Build.BRAND ?: "").lowercase()
         val isColorOs = mfgLow.contains("realme") || mfgLow.contains("oppo") ||
@@ -675,53 +698,73 @@ class ScreenControlAccessibilityService : AccessibilityService() {
                 isOneUi -> listOf("mobile hotspot", "hotspot", "tethering")
                 else -> listOf("hotspot", "personal hotspot", "mobile hotspot", "tethering")
             }
-            else -> return false
+            else -> {
+                uiHandler.post { onDone(false) }
+                return
+            }
         }
-        val fut = qsExecutor.submit<Boolean> {
-            try {
+        qsExecutor.execute {
+            val ok = try {
                 val opened = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-                if (!opened) return@submit false
-                Thread.sleep(480)
-                val sysRoots = mutableListOf<AccessibilityNodeInfo>()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    windows?.forEach { win ->
-                        val r = win?.root ?: return@forEach
-                        val pkg = r.packageName?.toString() ?: ""
-                        if (pkg == "com.android.systemui") {
-                            sysRoots.add(r)
-                        }
-                    }
-                }
-                if (sysRoots.isEmpty()) {
-                    rootInActiveWindow?.let { r ->
-                        if (r.packageName?.toString() == "com.android.systemui") {
-                            sysRoots.add(r)
-                        }
-                    }
-                }
-                var target: AccessibilityNodeInfo? = null
-                for (r in sysRoots) {
-                    target = findQsNode(r, keywords)
-                    if (target != null) break
-                }
-                val clicked = if (target != null) {
-                    target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                } else {
+                if (!opened) {
                     false
-                }
-                Thread.sleep(160)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
                 } else {
-                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    Thread.sleep(480)
+                    val sysRoots = mutableListOf<AccessibilityNodeInfo>()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        windows?.forEach { win ->
+                            val r = win?.root ?: return@forEach
+                            val pkg = r.packageName?.toString() ?: ""
+                            if (pkg == "com.android.systemui") {
+                                sysRoots.add(r)
+                            }
+                        }
+                    }
+                    if (sysRoots.isEmpty()) {
+                        rootInActiveWindow?.let { r ->
+                            if (r.packageName?.toString() == "com.android.systemui") {
+                                sysRoots.add(r)
+                            }
+                        }
+                    }
+                    var target: AccessibilityNodeInfo? = null
+                    for (r in sysRoots) {
+                        target = findQsNode(r, keywords)
+                        if (target != null) break
+                    }
+                    val clicked = if (target != null) {
+                        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    } else {
+                        false
+                    }
+                    Thread.sleep(160)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+                    } else {
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                    }
+                    clicked
                 }
-                clicked
             } catch (_: Exception) {
                 false
             }
+            uiHandler.post { onDone(ok) }
+        }
+    }
+
+    fun performQsTileToggle(kind: String): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            performQsTileToggleAsync(kind) {}
+            return true
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var result = false
+        performQsTileToggleAsync(kind) { ok ->
+            result = ok
+            latch.countDown()
         }
         return try {
-            fut.get(2500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            latch.await(2500L, java.util.concurrent.TimeUnit.MILLISECONDS) && result
         } catch (_: Exception) {
             false
         }

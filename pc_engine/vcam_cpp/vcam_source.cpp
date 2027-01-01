@@ -226,6 +226,28 @@ public:
             return false;
         }
 
+        if (!m_hMutex) {
+            PSECURITY_DESCRIPTOR pMSd = nullptr;
+            SECURITY_ATTRIBUTES msa = {};
+            msa.nLength = sizeof(msa);
+            msa.bInheritHandle = FALSE;
+            BOOL hasMSd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:(A;;GA;;;WD)(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;AU)",
+                SDDL_REVISION_1,
+                &pMSd,
+                nullptr
+            );
+            if (hasMSd) msa.lpSecurityDescriptor = pMSd;
+            m_hMutex = CreateMutexW(hasMSd ? &msa : nullptr, FALSE, L"Global\\AllConnectVCamMutex");
+            if (!m_hMutex) {
+                m_hMutex = OpenMutexW(MUTEX_ALL_ACCESS, FALSE, L"Global\\AllConnectVCamMutex");
+            }
+            if (!m_hMutex) {
+                m_hMutex = CreateMutexW(hasMSd ? &msa : nullptr, FALSE, L"Local\\AllConnectVCamMutex");
+            }
+            if (pMSd) LocalFree(pMSd);
+        }
+
         if (m_view->magic != AC_VCAM_MAGIC || m_view->version != AC_VCAM_VERSION) {
             ZeroMemory((void*)m_view, sizeof(AllConnectVCamShm));
             m_view->magic = AC_VCAM_MAGIC;
@@ -260,7 +282,19 @@ public:
             return false;
         }
 
-        // Non-blocking spin acquire (at most ~50 yields)
+        // Synchronize SHM frame read via Named Mutex (5ms timeout, safe WAIT_ABANDONED handling)
+        if (m_hMutex) {
+            DWORD wr = WaitForSingleObject(m_hMutex, 5);
+            if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
+                return false;
+            }
+            rgbOut.resize(AC_VCAM_RGB_BYTES);
+            memcpy(rgbOut.data(), (const void*)m_view->rgb_data, AC_VCAM_RGB_BYTES);
+            ReleaseMutex(m_hMutex);
+            return true;
+        }
+
+        // Fallback if mutex could not be created
         bool locked = false;
         for (int i = 0; i < 64; ++i) {
             if (InterlockedCompareExchange(&m_view->lock_flag, 1, 0) == 0) {
@@ -287,10 +321,15 @@ public:
             CloseHandle(m_hMap);
             m_hMap = nullptr;
         }
+        if (m_hMutex) {
+            CloseHandle(m_hMutex);
+            m_hMutex = nullptr;
+        }
     }
 
 private:
     HANDLE m_hMap = nullptr;
+    HANDLE m_hMutex = nullptr;
     AllConnectVCamShm* m_view = nullptr;
     volatile LONG m_activeStreams = 0;
 };
@@ -341,6 +380,7 @@ private:
     ShmBridge* m_shm = nullptr;
     MF_STREAM_STATE m_state = MF_STREAM_STATE_STOPPED;
     bool m_shutdown = false;
+    bool m_streamActiveReported = false;
     std::vector<uint8_t> m_placeholderNv12;
     std::vector<uint8_t> m_scratchRgb;
     ULONGLONG m_lastSampleTick = 0;
@@ -447,17 +487,21 @@ VCamStream::VCamStream(VCamSource* source, IMFStreamDescriptor* sd, ShmBridge* s
     : m_source(source), m_sd(sd), m_shm(shm) {
     DllAddRef();
     InitializeCriticalSection(&m_cs);
-    if (m_source) reinterpret_cast<IUnknown*>(m_source)->AddRef();
+    if (m_source) static_cast<IMFMediaSourceEx*>(m_source)->AddRef();
     if (m_sd) m_sd->AddRef();
     MFCreateEventQueue(&m_eventQueue);
     BuildPlaceholderNv12(m_placeholderNv12);
 }
 
 VCamStream::~VCamStream() {
+    if (m_streamActiveReported && m_shm) {
+        m_shm->SetStreamActive(false);
+        m_streamActiveReported = false;
+    }
     if (m_eventQueue) m_eventQueue->Release();
     if (m_sd) m_sd->Release();
     if (m_source) {
-        reinterpret_cast<IUnknown*>(m_source)->Release();
+        static_cast<IMFMediaSourceEx*>(m_source)->Release();
         m_source = nullptr;
     }
     DeleteCriticalSection(&m_cs);
@@ -541,6 +585,7 @@ IFACEMETHODIMP VCamStream::GetStreamDescriptor(IMFStreamDescriptor** ppStreamDes
 }
 
 HRESULT VCamStream::StartStream(const PROPVARIANT* pvarStartPosition) {
+    bool notifyActive = false;
     EnterCriticalSection(&m_cs);
     if (m_shutdown) {
         LeaveCriticalSection(&m_cs);
@@ -548,41 +593,79 @@ HRESULT VCamStream::StartStream(const PROPVARIANT* pvarStartPosition) {
     }
     m_state = MF_STREAM_STATE_RUNNING;
     m_lastSampleTick = 0;
+    if (!m_streamActiveReported) {
+        m_streamActiveReported = true;
+        notifyActive = true;
+    }
     HRESULT hr = m_eventQueue->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, pvarStartPosition);
     LeaveCriticalSection(&m_cs);
+    if (notifyActive && m_shm) {
+        m_shm->SetStreamActive(true);
+    }
     return hr;
 }
 
 HRESULT VCamStream::StopStream() {
+    bool notifyInactive = false;
     EnterCriticalSection(&m_cs);
     if (m_shutdown) {
         LeaveCriticalSection(&m_cs);
         return MF_E_SHUTDOWN;
     }
     m_state = MF_STREAM_STATE_STOPPED;
+    if (m_streamActiveReported) {
+        m_streamActiveReported = false;
+        notifyInactive = true;
+    }
     HRESULT hr = m_eventQueue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
     LeaveCriticalSection(&m_cs);
+    if (notifyInactive && m_shm) {
+        m_shm->SetStreamActive(false);
+    }
     return hr;
 }
 
 HRESULT VCamStream::ShutdownStream() {
+    bool notifyInactive = false;
+    VCamSource* srcToRelease = nullptr;
     EnterCriticalSection(&m_cs);
     m_shutdown = true;
+    if (m_streamActiveReported) {
+        m_streamActiveReported = false;
+        notifyInactive = true;
+    }
     if (m_eventQueue) m_eventQueue->Shutdown();
+    srcToRelease = m_source;
+    m_source = nullptr;
     LeaveCriticalSection(&m_cs);
+    if (notifyInactive && m_shm) {
+        m_shm->SetStreamActive(false);
+    }
+    if (srcToRelease) {
+        static_cast<IMFMediaSourceEx*>(srcToRelease)->Release();
+    }
     return S_OK;
 }
 
 IFACEMETHODIMP VCamStream::SetStreamState(MF_STREAM_STATE state) {
+    bool reportChange = false;
+    bool nextActive = (state == MF_STREAM_STATE_RUNNING);
     EnterCriticalSection(&m_cs);
     if (m_shutdown) {
         LeaveCriticalSection(&m_cs);
         return MF_E_SHUTDOWN;
     }
     m_state = state;
+    if (nextActive && !m_streamActiveReported) {
+        m_streamActiveReported = true;
+        reportChange = true;
+    } else if (!nextActive && m_streamActiveReported) {
+        m_streamActiveReported = false;
+        reportChange = true;
+    }
     LeaveCriticalSection(&m_cs);
-    if (m_shm) {
-        m_shm->SetStreamActive(state == MF_STREAM_STATE_RUNNING);
+    if (reportChange && m_shm) {
+        m_shm->SetStreamActive(nextActive);
     }
     return S_OK;
 }
@@ -898,9 +981,17 @@ IFACEMETHODIMP VCamSource::Shutdown() {
     EnterCriticalSection(&m_cs);
     m_shutdown = true;
     m_shm.SetStreamActive(false);
-    if (m_stream) m_stream->ShutdownStream();
+    VCamStream* streamToShutdown = nullptr;
+    if (m_stream) {
+        streamToShutdown = m_stream;
+        streamToShutdown->AddRef();
+    }
     if (m_eventQueue) m_eventQueue->Shutdown();
     LeaveCriticalSection(&m_cs);
+    if (streamToShutdown) {
+        streamToShutdown->ShutdownStream();
+        streamToShutdown->Release();
+    }
     return S_OK;
 }
 

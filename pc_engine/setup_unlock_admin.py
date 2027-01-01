@@ -17,6 +17,7 @@ import getpass
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import sys
@@ -27,6 +28,17 @@ from unlock_service import UNLOCK_VAULT_DIR, dpapi_protect_machine
 
 BASE_DIR = get_data_dir()
 STAGING_ENROLL_FILE = BASE_DIR / "unlock_enrollment_staging.json"
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def is_admin() -> bool:
@@ -136,8 +148,7 @@ def refresh_public_unlock_meta(vault_dir: Path = UNLOCK_VAULT_DIR) -> None:
         "enrolled_device_ids": enrolled_ids,
     }
     try:
-        meta_file.parent.mkdir(parents=True, exist_ok=True)
-        meta_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        _atomic_write_text(meta_file, json.dumps(payload, indent=2))
     except Exception:
         pass
 
@@ -159,7 +170,7 @@ def save_credentials_to_vault(
     ).encode("utf-8")
     encrypted = dpapi_protect_machine(payload)
     vault_file = vault_dir / "unlock_vault.bin"
-    vault_file.write_bytes(encrypted)
+    _atomic_write_bytes(vault_file, encrypted)
     refresh_public_unlock_meta(vault_dir)
     return vault_file
 
@@ -188,7 +199,7 @@ def save_config(
         existing["firebase_db_url"] = str(firebase_db_url).strip()
     if cloudflared_exe is not None and str(cloudflared_exe).strip():
         existing["cloudflared_exe"] = str(cloudflared_exe).strip()
-    cfg_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    _atomic_write_text(cfg_file, json.dumps(existing, indent=2))
     refresh_public_unlock_meta(vault_dir)
 
 
@@ -198,10 +209,7 @@ def sync_hmac_devices(
 ) -> None:
     ensure_secure_vault_dir(vault_dir)
     hmac_file = vault_dir / "unlock_hmac_devices.json"
-    hmac_file.write_text(
-        json.dumps({"devices": hmac_devices}, indent=2),
-        encoding="utf-8",
-    )
+    _atomic_write_text(hmac_file, json.dumps({"devices": hmac_devices}, indent=2))
     refresh_public_unlock_meta(vault_dir)
 
 
@@ -226,7 +234,7 @@ def apply_device_enrollment(
         "device_name": device_name,
         "public_key_spki_b64": public_key_spki_b64,
     }
-    dev_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _atomic_write_text(dev_file, json.dumps(data, indent=2))
 
     if shared_key_b64:
         hmac_file = vault_dir / "unlock_hmac_devices.json"
@@ -242,7 +250,7 @@ def apply_device_enrollment(
             "device_name": device_name,
             "shared_key": shared_key_b64,
         }
-        hmac_file.write_text(json.dumps(h_data, indent=2), encoding="utf-8")
+        _atomic_write_text(hmac_file, json.dumps(h_data, indent=2))
     refresh_public_unlock_meta(vault_dir)
 
 
@@ -309,7 +317,7 @@ def main() -> int:
             return 1
         ensure_secure_vault_dir(UNLOCK_VAULT_DIR)
         vault_file = UNLOCK_VAULT_DIR / "unlock_vault.bin"
-        vault_file.write_bytes(blob_path.read_bytes())
+        _atomic_write_bytes(vault_file, blob_path.read_bytes())
         try:
             blob_path.unlink()
         except Exception:

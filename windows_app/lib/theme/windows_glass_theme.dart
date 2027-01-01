@@ -99,6 +99,7 @@ class WindowsGlassThemeData {
       brightness: brightness,
     ).copyWith(
       primary: primary,
+      onPrimary: navPillActiveText,
       secondary: secondary,
       surface: baseBg,
       surfaceContainerLowest: glassFillStrong,
@@ -394,7 +395,9 @@ class WindowsThemeController extends ChangeNotifier {
     try {
       final f = _configFile();
       await f.parent.create(recursive: true);
-      await f.writeAsString(jsonEncode({'preset': preset.name}));
+      final tmp = File('${f.path}.tmp');
+      await tmp.writeAsString(jsonEncode({'preset': preset.name}), flush: true);
+      await tmp.rename(f.path);
     } catch (_) {}
   }
 }

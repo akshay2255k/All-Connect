@@ -74,6 +74,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
   Timer? _indicatorTimer;
 
   DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastScrollSent = DateTime.fromMillisecondsSinceEpoch(0);
   double _scrollAccum = 0.0;
   Future<void> _sendChain = Future<void>.value();
 
@@ -113,11 +114,11 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
       unawaited(widget.connection.detachVlcCinema());
     }
     unawaited(_vlcPlayer?.dispose());
+    _vlcPlayer = null;
+    _vlcController = null;
     widget.connection.stopPcScreenStream();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    SystemChrome.setPreferredOrientations(const [
-      DeviceOrientation.portraitUp,
-    ]);
+    SystemChrome.setPreferredOrientations(const []);
     _transformController.dispose();
     _keyController.dispose();
     _keyFocusNode.dispose();
@@ -150,7 +151,10 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
       return;
     }
 
-    _vlcInitFuture ??= _initVlcPlayerInternal(desiredReadahead);
+    _vlcInitFuture ??= _initVlcPlayerInternal(desiredReadahead).catchError((Object e) {
+      _vlcInitFuture = null;
+      throw e;
+    });
     await _vlcInitFuture;
   }
 
@@ -173,26 +177,33 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     final platform = player.platform;
     if (platform is NativePlayer) {
       // Create VideoController first so custom hwdec/sync overrides stay applied
-      await platform.setProperty('hwdec', 'mediacodec,mediacodec-copy,auto-safe');
-      await platform.setProperty('vd-lavc-fast', 'yes');
-      await platform.setProperty('framedrop', 'vo');
-      await platform.setProperty('video-sync', 'audio');
-      await platform.setProperty('cache', 'yes');
-      await platform.setProperty('demuxer-max-bytes', '48000000');
-      await platform.setProperty('demuxer-max-back-bytes', '16000000');
+      Future<void> safeSetProp(String k, String v) async {
+        if (!mounted || _disposed) return;
+        await platform.setProperty(k, v);
+      }
+
+      await safeSetProp('hwdec', 'mediacodec,mediacodec-copy,auto-safe');
+      await safeSetProp('vd-lavc-fast', 'yes');
+      await safeSetProp('framedrop', 'vo');
+      await safeSetProp('video-sync', 'audio');
+      await safeSetProp('cache', 'yes');
+      await safeSetProp('demuxer-max-bytes', '48000000');
+      await safeSetProp('demuxer-max-back-bytes', '16000000');
       _vlcConfiguredReadahead = readaheadSecs;
-      await platform.setProperty('demuxer-readahead-secs', readaheadSecs);
-      await platform.setProperty(
+      await safeSetProp('demuxer-readahead-secs', readaheadSecs);
+      await safeSetProp(
         'stream-lavf-o',
         'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3',
       );
-      await platform.setProperty('network-timeout', '15');
+      await safeSetProp('network-timeout', '15');
     }
 
     if (!mounted || _disposed) {
-      _vlcController = null;
-      _vlcPlayer = null;
-      unawaited(player.dispose());
+      if (identical(_vlcPlayer, player)) {
+        _vlcController = null;
+        _vlcPlayer = null;
+        unawaited(player.dispose());
+      }
       return;
     }
 
@@ -246,7 +257,6 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
           if (!mounted ||
               !_vlcCinemaAttached ||
               _loadedVlcUrl != curUrl ||
-              _playerPlaying ||
               widget.connection.vlcCinemaState == 'paused') {
             return;
           }
@@ -330,16 +340,16 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
             final subsSnapshot = resolved.subtitles.isNotEmpty
                 ? resolved.subtitles
                 : List<Map<String, String>>.from(c.vlcCinemaSubtitles);
-            _activeCinemaKey = cinemaKey;
             _resolvedSubtitles = subsSnapshot;
             if (_loadedVlcUrl != targetUrl) {
-              _loadedVlcUrl = targetUrl;
               _selectedSubUrl = '';
               _lastRemoteVlcState = c.vlcCinemaState;
               await _vlcPlayer?.open(
                 Media(targetUrl, start: Duration(milliseconds: initialStartMs)),
                 play: shouldPlay,
               );
+              _loadedVlcUrl = targetUrl;
+              _activeCinemaKey = cinemaKey;
               if (subsSnapshot.isNotEmpty && mounted && _loadedVlcUrl == targetUrl) {
                 await Future<void>.delayed(const Duration(milliseconds: 450));
                 if (mounted &&
@@ -418,9 +428,11 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
     final player = _vlcPlayer;
     if (player == null) return;
     if (_playerPlaying) {
+      _lastRemoteVlcState = 'paused';
       await player.pause();
       await widget.connection.sendVlcCinemaCommand('pause');
     } else {
+      _lastRemoteVlcState = 'playing';
       await player.play();
       await widget.connection.sendVlcCinemaCommand('play');
     }
@@ -506,7 +518,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                           size: 18,
                         ),
                         title: Text(
-                          '${a.title ?? a.language ?? "Track ${a.id}"} ${a.channels != null ? "(${a.channels})" : ""}',
+                          '${(a.title != null && a.title!.trim().isNotEmpty) ? a.title! : ((a.language != null && a.language!.trim().isNotEmpty) ? a.language! : "Track ${a.id}")} ${a.channels != null ? "(${a.channels})" : ""}',
                           style: const TextStyle(color: Colors.white, fontSize: 13),
                         ),
                         onTap: () {
@@ -583,7 +595,11 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                         size: 18,
                       ),
                       title: Text(
-                        s.title ?? s.language ?? 'Embedded Track ${s.id}',
+                        (s.title != null && s.title!.trim().isNotEmpty)
+                            ? s.title!
+                            : ((s.language != null && s.language!.trim().isNotEmpty)
+                                ? s.language!
+                                : 'Embedded Track ${s.id}'),
                         style: const TextStyle(color: Colors.white, fontSize: 13),
                       ),
                       subtitle: const Text(
@@ -826,7 +842,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                       minScale: 1.0,
                       maxScale: 4.5,
                       panEnabled: _mode == _PcTouchMode.panZoom,
-                      scaleEnabled: true,
+                      scaleEnabled: _mode == _PcTouchMode.panZoom || _mode == _PcTouchMode.tap,
                       child: Center(
                         child: AspectRatio(
                           aspectRatio: aspect,
@@ -901,6 +917,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                                         if (_mode == _PcTouchMode.drag) {
                                           final (nx, ny) = _normalize(
                                               d.localPosition, boxSize);
+                                          _lastDragNorm = Offset(nx, ny);
                                           HapticFeedback.selectionClick();
                                           widget.connection.sendPcScreenInput({
                                             'cmd': 'mouse_button',
@@ -936,20 +953,23 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                                           }
                                         } else {
                                           _scrollAccum += d.delta.dy;
-                                          const threshold = 16.0;
-                                          while (
-                                              _scrollAccum.abs() >= threshold) {
-                                            final step =
-                                                _scrollAccum > 0 ? 120 : -120;
-                                            _scrollAccum -= _scrollAccum > 0
-                                                ? threshold
-                                                : -threshold;
+                                          final now = DateTime.now();
+                                          if (_scrollAccum.abs() >= 16.0 &&
+                                              now
+                                                      .difference(_lastScrollSent)
+                                                      .inMilliseconds >=
+                                                  24) {
+                                            final steps =
+                                                (_scrollAccum / 16.0).truncate();
+                                            _scrollAccum -= steps * 16.0;
+                                            _lastScrollSent = now;
                                             widget.connection
                                                 .sendPcScreenInput({
                                               'cmd': 'scroll',
                                               'nx': nx,
                                               'ny': ny,
-                                              'delta': step,
+                                              'delta': (steps * 120)
+                                                  .clamp(-600, 600),
                                             });
                                           }
                                         }
@@ -959,10 +979,25 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                                     ? (_) {
                                         final endPos = _lastDragNorm;
                                         _lastDragNorm = null;
+                                        if (endPos == null) return;
                                         widget.connection.sendPcScreenInput({
                                           'cmd': 'mouse_button',
-                                          'nx': endPos?.dx ?? 0.5,
-                                          'ny': endPos?.dy ?? 0.5,
+                                          'nx': endPos.dx,
+                                          'ny': endPos.dy,
+                                          'button': 'left',
+                                          'state': 'up',
+                                        });
+                                      }
+                                    : null,
+                                onPanCancel: _mode == _PcTouchMode.drag
+                                    ? () {
+                                        final endPos = _lastDragNorm;
+                                        _lastDragNorm = null;
+                                        if (endPos == null) return;
+                                        widget.connection.sendPcScreenInput({
+                                          'cmd': 'mouse_button',
+                                          'nx': endPos.dx,
+                                          'ny': endPos.dy,
                                           'button': 'left',
                                           'state': 'up',
                                         });
@@ -1303,23 +1338,19 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
       body: Stack(
         children: [
           Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: () => setState(() => _hudVisible = !_hudVisible),
-              child: Center(
-                child: Video(
-                  controller: _vlcController!,
-                  controls: NoVideoControls,
-                  subtitleViewConfiguration: const SubtitleViewConfiguration(
-                    style: TextStyle(
-                      height: 1.35,
-                      fontSize: 22,
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                      backgroundColor: Color(0x88000000),
-                    ),
-                    padding: EdgeInsets.fromLTRB(20, 0, 20, 28),
+            child: Center(
+              child: Video(
+                controller: _vlcController!,
+                controls: NoVideoControls,
+                subtitleViewConfiguration: const SubtitleViewConfiguration(
+                  style: TextStyle(
+                    height: 1.35,
+                    fontSize: 22,
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                    backgroundColor: Color(0x88000000),
                   ),
+                  padding: EdgeInsets.fromLTRB(20, 0, 20, 28),
                 ),
               ),
             ),
@@ -1363,10 +1394,14 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
               left: 12,
               right: 12,
               child: SafeArea(
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Container(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 260),
+                        child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                         decoration: BoxDecoration(
                           color: const Color(0xFF131B2E).withValues(alpha: 0.9),
@@ -1531,6 +1566,7 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                   ],
                 ),
               ),
+            ),
             )
           else if (_cinemaTouchLocked && _hudVisible)
             Positioned(
@@ -1641,8 +1677,11 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                           ),
                         ],
                       ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 6,
+                        runSpacing: 4,
                         children: [
                           IconButton(
                             tooltip: 'Rewind 10s',
@@ -1734,6 +1773,8 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                 child: TextField(
                   controller: _keyController,
                   focusNode: _keyFocusNode,
+                  autocorrect: false,
+                  enableSuggestions: false,
                   style: const TextStyle(color: Colors.white, fontSize: 13.5),
                   decoration: InputDecoration(
                     isDense: true,
@@ -1752,10 +1793,12 @@ class _PcScreenViewerScreenState extends State<PcScreenViewerScreen> {
                   ),
                   onChanged: _onKeyboardChanged,
                   onSubmitted: (_) {
-                    widget.connection.sendPcScreenInput({
-                      'cmd': 'key',
-                      'key': 'enter',
-                    });
+                    _enqueueInput(
+                      () => widget.connection.sendPcScreenInput({
+                        'cmd': 'key',
+                        'key': 'enter',
+                      }),
+                    );
                     _lastSyncedText = '';
                     _resetInputController();
                   },

@@ -29,6 +29,16 @@ object PhoneStorageHelper {
         return Environment.getExternalStorageDirectory() ?: File("/storage/emulated/0")
     }
 
+    private fun isWithinStorageRoot(file: File, root: File): Boolean {
+        return try {
+            val rootCanon = root.canonicalPath
+            val canon = file.canonicalPath
+            canon == rootCanon || canon.startsWith(rootCanon + File.separator)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun buildShortcuts(root: File): List<Map<String, String>> {
         val list = mutableListOf<Map<String, String>>()
         list.add(mapOf("name" to "Internal Storage", "path" to root.absolutePath))
@@ -62,6 +72,15 @@ object PhoneStorageHelper {
         val root = storageRoot()
         val shortcuts = buildShortcuts(root)
         val target = if (rawPath.isBlank()) root else File(rawPath)
+
+        if (!isWithinStorageRoot(target, root)) {
+            return mapOf(
+                "ok" to false,
+                "has_all_files" to true,
+                "shortcuts" to shortcuts,
+                "message" to "Access outside storage root denied"
+            )
+        }
 
         if (!target.exists() || !target.isDirectory) {
             return mapOf(
@@ -130,9 +149,14 @@ object PhoneStorageHelper {
             return mapOf("ok" to false, "message" to "Access unavailable")
         }
         val file = File(path)
+        if (!isWithinStorageRoot(file, storageRoot())) {
+            return mapOf("ok" to false, "message" to "Access outside storage root denied")
+        }
         if (!file.exists() || !file.isFile) {
             return mapOf("ok" to false, "message" to "File not found")
         }
+        var decodedToRecycle: Bitmap? = null
+        var bmpToRecycle: Bitmap? = null
         return try {
             val ext = file.name.substringAfterLast('.', "").lowercase()
             val bmp: Bitmap? = when {
@@ -146,6 +170,7 @@ object PhoneStorageHelper {
                     }
                     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
                     val decoded = BitmapFactory.decodeFile(file.absolutePath, opts)
+                    decodedToRecycle = decoded
                     if (decoded != null) {
                         val scale = minOf(160f / decoded.width.coerceAtLeast(1), 160f / decoded.height.coerceAtLeast(1), 1f)
                         if (scale < 0.99f) {
@@ -173,6 +198,7 @@ object PhoneStorageHelper {
                 }
                 else -> null
             }
+            bmpToRecycle = bmp
 
             if (bmp == null) {
                 return mapOf("ok" to false, "message" to "No thumbnail available")
@@ -183,6 +209,19 @@ object PhoneStorageHelper {
             mapOf("ok" to true, "path" to path, "image_b64" to b64)
         } catch (e: Exception) {
             mapOf("ok" to false, "message" to (e.message ?: "Thumbnail error"))
+        } finally {
+            try {
+                if (bmpToRecycle != null && bmpToRecycle !== decodedToRecycle && !bmpToRecycle!!.isRecycled) {
+                    bmpToRecycle!!.recycle()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                if (decodedToRecycle != null && !decodedToRecycle!!.isRecycled) {
+                    decodedToRecycle!!.recycle()
+                }
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -190,14 +229,14 @@ object PhoneStorageHelper {
         if (!hasAllFilesAccess()) {
             return mapOf("ok" to false, "message" to "All Files Access is required to delete files")
         }
-        val rootPath = storageRoot().canonicalPath
+        val root = storageRoot()
+        val rootCanon = root.canonicalPath
         var deleted = 0
         for (raw in paths) {
             try {
                 val f = File(raw)
                 if (!f.exists()) continue
-                val canon = f.canonicalPath
-                if (!canon.startsWith(rootPath) || canon == rootPath) continue
+                if (!isWithinStorageRoot(f, root) || f.canonicalPath == rootCanon) continue
                 if (f.isFile && f.delete()) {
                     deleted++
                 }

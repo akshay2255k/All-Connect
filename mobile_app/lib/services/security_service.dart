@@ -38,6 +38,11 @@ class PairedPcInfo {
       };
 
   factory PairedPcInfo.fromJson(JsonMap json) {
+    final pcId = (json['pc_id'] ?? '').toString().trim();
+    final sharedKey = (json['shared_key'] ?? '').toString().trim();
+    if (pcId.isEmpty || sharedKey.isEmpty) {
+      throw const FormatException('PairedPcInfo missing critical pc_id or shared_key');
+    }
     final rawIps = json['local_ips'];
     final parsedIps = <String>[];
     if (rawIps is List) {
@@ -48,18 +53,22 @@ class PairedPcInfo {
         }
       }
     }
-    final primaryIp = (json['ip'] as String? ?? '').trim();
+    final primaryIp = (json['ip'] ?? '').toString().trim();
     if (primaryIp.isNotEmpty && !parsedIps.contains(primaryIp)) {
       parsedIps.insert(0, primaryIp);
     }
+    final rawPort = json['port'];
+    final port = rawPort is num
+        ? rawPort.toInt()
+        : (int.tryParse((rawPort ?? '').toString()) ?? 8765);
     return PairedPcInfo(
-      pcId: json['pc_id'] as String,
-      pcName: json['pc_name'] as String,
+      pcId: pcId,
+      pcName: (json['pc_name'] ?? 'Windows PC').toString(),
       ip: primaryIp,
       localIps: parsedIps,
-      port: json['port'] as int,
-      fingerprint: json['fingerprint'] as String,
-      sharedKeyB64: json['shared_key'] as String,
+      port: port,
+      fingerprint: (json['fingerprint'] ?? '').toString(),
+      sharedKeyB64: sharedKey,
     );
   }
 }
@@ -69,13 +78,24 @@ class SecurityService {
   static const String _deviceIdKey = 'all_connect_phone_id';
   static const String _pairedPcKey = 'all_connect_paired_pc';
 
-  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  final FlutterSecureStorage _storage = const FlutterSecureStorage(
+    aOptions: AndroidOptions(resetOnError: true),
+  );
   final X25519 _x25519 = X25519();
   final Hmac _hmacSha256 = Hmac.sha256();
   final Hkdf _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
   final AesGcm _aesGcm = AesGcm.with256bits();
   final Uuid _uuid = const Uuid();
   final Random _secureRandom = Random.secure();
+  int _clockOffsetSec = 0;
+
+  int get clockOffsetSec => _clockOffsetSec;
+
+  void updateServerTime(int serverTimeSec) {
+    if (serverTimeSec <= 0) return;
+    final localSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    _clockOffsetSec = serverTimeSec - localSec;
+  }
 
   String _randomNonceHex({int numBytes = 12}) {
     final sb = StringBuffer();
@@ -93,7 +113,7 @@ class SecurityService {
     required String deviceId,
     required Uint8List sharedKeyBytes,
   }) async {
-    final ts = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
+    final ts = ((DateTime.now().millisecondsSinceEpoch ~/ 1000) + _clockOffsetSec).toString();
     final nonce = _randomNonceHex(numBytes: 12);
     final cleanPath = pathOnly.split('?').first;
     final canonical =
@@ -202,8 +222,19 @@ class SecurityService {
     required JsonMap packet,
     required String aadText,
   }) async {
-    final nonce = base64Decode(packet['nonce'] as String);
-    final raw = base64Decode(packet['ciphertext'] as String);
+    if (packet['v'] != 1) {
+      throw const FormatException('Unsupported encryption packet version');
+    }
+    final nonceRaw = packet['nonce'];
+    final ctRaw = packet['ciphertext'];
+    if (nonceRaw is! String || nonceRaw.isEmpty || ctRaw is! String || ctRaw.isEmpty) {
+      throw const FormatException('Invalid encryption packet fields');
+    }
+    final nonce = base64Decode(nonceRaw);
+    if (nonce.length != 12) {
+      throw const FormatException('Invalid AES-GCM nonce length');
+    }
+    final raw = base64Decode(ctRaw);
     if (raw.length < 16) {
       throw const FormatException('Invalid encryption packet');
     }

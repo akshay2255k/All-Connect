@@ -26,6 +26,7 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
   int _dirGen = 0;
   final Map<String, Uint8List> _thumbs = {};
   final Set<String> _thumbFetching = {};
+  int _thumbFailStreak = 0;
   final TextEditingController _searchCtrl = TextEditingController();
 
   @override
@@ -100,10 +101,11 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
   }
 
   Future<void> _prefetchFolderThumbs(List<JsonMap> entries, int gen) async {
-    int count = 0;
+    _thumbFailStreak = 0;
     for (final item in entries) {
       if (!mounted || gen != _dirGen) return;
       if (!_isImageFile(item)) continue;
+      if (_thumbFailStreak >= 3) return;
       final path = (item['path'] ?? '').toString();
       if (path.isEmpty ||
           _thumbs.containsKey(path) ||
@@ -115,16 +117,46 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
       _thumbFetching.remove(path);
       if (!mounted || gen != _dirGen) return;
       if (bytes != null) {
+        _thumbFailStreak = 0;
         setState(() {
           if (_thumbs.length >= 80) {
             _thumbs.remove(_thumbs.keys.first);
           }
           _thumbs[path] = bytes;
         });
+      } else {
+        _thumbFailStreak++;
       }
-      count++;
-      if (count >= 24) break;
     }
+  }
+
+  void _ensureVisibleThumb(JsonMap item) {
+    if (!_isImageFile(item) || _thumbFailStreak >= 3) return;
+    final path = (item['path'] ?? '').toString();
+    if (path.isEmpty ||
+        _thumbs.containsKey(path) ||
+        _thumbFetching.contains(path)) {
+      return;
+    }
+    final gen = _dirGen;
+    _thumbFetching.add(path);
+    unawaited(
+      widget.connection.fetchPcThumbBytes(path, maxPx: 180).then((bytes) {
+        _thumbFetching.remove(path);
+        if (!mounted || gen != _dirGen) return;
+        if (bytes != null) {
+          _thumbFailStreak = 0;
+          setState(() {
+            if (_thumbs.length >= 80) {
+              _thumbs.remove(_thumbs.keys.first);
+            }
+            _thumbs[path] = bytes;
+          });
+        } else {
+          _thumbFailStreak++;
+        }
+      }),
+    );
   }
 
   Future<void> _showImagePreview(String path, String name, int size) async {
@@ -176,14 +208,24 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                           ? InteractiveViewer(
                               child: Image.memory(bytes, fit: BoxFit.contain),
                             )
-                          : const SizedBox(
-                              height: 220,
-                              child: Center(
-                                child: CircularProgressIndicator(
-                                  color: Color(0xFF00D2B8),
-                                ),
-                              ),
-                            ),
+                          : (snap.connectionState == ConnectionState.done
+                              ? const SizedBox(
+                                  height: 220,
+                                  child: Center(
+                                    child: Text(
+                                      'Preview unavailable',
+                                      style: TextStyle(color: Colors.white70, fontSize: 13),
+                                    ),
+                                  ),
+                                )
+                              : const SizedBox(
+                                  height: 220,
+                                  child: Center(
+                                    child: CircularProgressIndicator(
+                                      color: Color(0xFF00D2B8),
+                                    ),
+                                  ),
+                                )),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -192,9 +234,9 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                     children: [
                       Text(
                         _formatSize(size),
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
-                          color: Colors.white54,
+                          color: bp.textSecondary,
                         ),
                       ),
                       FilledButton.icon(
@@ -303,20 +345,16 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                           rPath.toLowerCase();
                       return ActionChip(
                         backgroundColor: active
-                            ? const Color(0xFF00D2B8).withValues(alpha: 0.2)
-                            : const Color(0xFF131B2E),
+                            ? p.primary.withValues(alpha: 0.2)
+                            : p.glassFill,
                         side: BorderSide(
-                          color: active
-                              ? const Color(0xFF00D2B8)
-                              : Colors.white12,
+                          color: active ? p.primary : p.glassBorder,
                         ),
                         label: Text(
                           (root['name'] ?? '').toString(),
                           style: TextStyle(
                             fontSize: 12,
-                            color: active
-                                ? const Color(0xFF00D2B8)
-                                : Colors.white70,
+                            color: active ? p.primary : p.textSecondary,
                           ),
                         ),
                         onPressed: () => _openDirectory(rPath),
@@ -334,14 +372,15 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                         _currentPath,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 11.5,
-                          color: Colors.white54,
+                          color: p.textSecondary,
                         ),
                       ),
                     const SizedBox(height: 8),
                     TextField(
                       controller: _searchCtrl,
+                      style: TextStyle(color: p.textPrimary),
                       onChanged: (v) =>
                           setState(() => _searchQuery = v.trim().toLowerCase()),
                       decoration: InputDecoration(
@@ -349,10 +388,14 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                         hintText: 'Search files in this folder...',
                         prefixIcon: const Icon(Icons.search_rounded, size: 18),
                         filled: true,
-                        fillColor: const Color(0xFF131B2E),
+                        fillColor: p.glassFill,
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide.none,
+                          borderSide: BorderSide(color: p.glassBorder),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide(color: p.glassBorder),
                         ),
                       ),
                     ),
@@ -360,16 +403,11 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                 ),
               ),
               if (transfer.active)
-                Container(
+                LiquidGlassCard(
                   margin: const EdgeInsets.fromLTRB(14, 4, 14, 8),
                   padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF131B2E),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: const Color(0xFF00D2B8).withValues(alpha: 0.45),
-                    ),
-                  ),
+                  borderRadius: 14,
+                  borderOverride: p.primary.withValues(alpha: 0.45),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -377,9 +415,10 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                         '${transfer.fileName} • ${transfer.percent}% (${transfer.speedMBps.toStringAsFixed(1)} MB/s)',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
                         ),
                       ),
                       const SizedBox(height: 6),
@@ -391,27 +430,36 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                 ),
               Expanded(
                 child: _loading
-                    ? const Center(
-                        child: CircularProgressIndicator(
-                          color: Color(0xFF00D2B8),
-                        ),
+                    ? Center(
+                        child: CircularProgressIndicator(color: p.primary),
                       )
                     : _errorMsg.isNotEmpty
                         ? Center(
                             child: Padding(
                               padding: const EdgeInsets.all(24),
-                              child: Text(
-                                _errorMsg,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(color: Colors.white60),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    _errorMsg,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(color: p.textSecondary),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  FilledButton.icon(
+                                    onPressed: () => _openDirectory(_currentPath),
+                                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                                    label: const Text('Retry'),
+                                  ),
+                                ],
                               ),
                             ),
                           )
                         : visible.isEmpty
-                            ? const Center(
+                            ? Center(
                                 child: Text(
                                   'Folder is empty',
-                                  style: TextStyle(color: Colors.white54),
+                                  style: TextStyle(color: p.textSecondary),
                                 ),
                               )
                             : ListView.separated(
@@ -429,10 +477,14 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                                   final isDir = item['is_dir'] == true;
                                   final size =
                                       (item['size'] as num?)?.toInt() ?? 0;
+                                  if (!isDir && _thumbs[path] == null) {
+                                    _ensureVisibleThumb(item);
+                                  }
 
-                                  return Material(
-                                    color: const Color(0xFF131B2E),
-                                    borderRadius: BorderRadius.circular(14),
+                                  return LiquidGlassCard(
+                                    padding: EdgeInsets.zero,
+                                    enableBlur: false,
+                                    borderRadius: 14,
                                     child: ListTile(
                                       shape: RoundedRectangleBorder(
                                         borderRadius: BorderRadius.circular(14),
@@ -451,34 +503,35 @@ class _PcFileBrowserScreenState extends State<PcFileBrowserScreen> {
                                               _fileIcon(name, isDir),
                                               color: isDir
                                                   ? const Color(0xFFF59E0B)
-                                                  : const Color(0xFF00D2B8),
+                                                  : p.primary,
                                             ),
                                       title: Text(
                                         name,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                           fontSize: 13.5,
                                           fontWeight: FontWeight.w600,
+                                          color: p.textPrimary,
                                         ),
                                       ),
                                       subtitle: Text(
                                         isDir ? 'Folder' : _formatSize(size),
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                           fontSize: 11.5,
-                                          color: Colors.white54,
+                                          color: p.textSecondary,
                                         ),
                                       ),
                                       trailing: isDir
-                                          ? const Icon(
+                                          ? Icon(
                                               Icons.chevron_right_rounded,
-                                              color: Colors.white38,
+                                              color: p.textSecondary,
                                             )
                                           : IconButton(
                                               tooltip: 'Download to Phone',
-                                              icon: const Icon(
+                                              icon: Icon(
                                                 Icons.download_rounded,
-                                                color: Color(0xFF00D2B8),
+                                                color: p.primary,
                                               ),
                                               onPressed: () {
                                                 widget.connection

@@ -6,6 +6,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), fol
 
 > **Future Release Policy:** Every future feature addition or change MUST update both the English and Malayalam sections in `windows_app/lib/about_view.dart` and `mobile_app/lib/screens/about_screen.dart` before pushing.
 
+## [1.3.9] - 2027-01-01
+
+### Security & Stability Hardening
+- **Windows Privilege & DLL Security:** Locked down `C:\ProgramData\AllConnect\audio_apo` NTFS ACLs, enforced Authenticode verification on DLL upgrades (fallback to UAC setup when unsigned), validated trusted loopback peers on `/internal/unpair-cleanup`, and hardened `is_safe_pc_path()`, `verify_scoped_token()`, `verify_http_hmac()`, and Firebase `/devices/$pcId` security rules.
+- **Native C++ Fixes:** Fixed COM lifecycle/shutdown refcounting and mutex handling in `AllConnectVCam.dll`; added `ReadExact()` loop, `ClearPendingCredentials()`, and process critical section guards in `AllConnectUnlock.dll` / `AllConnectUnlockSvcHost.exe`; added 24h pruning in `share_target.cpp`; fixed `DefWindowProc(hwnd, ...)` and double-`OnDestroy()` guard in `win32_window.cpp`.
+- **PC Engine & Call Audio:** Preserved native Win11 HFP audio during active calls, fixed speaker/call routing state sync, added disk-space (`HTTP 507`) and dual-channel identity checks in file transfers, fixed chunked upload error handling, guarded `volume_booster.py` shared memory with `RLock`, and hardened `plugin_loader.py` against symlinks.
+- **Android Native Hardening:** Enforced `isWithinStorageRoot()` path-traversal checks and bitmap recycling in `PhoneStorageHelper.kt`; added `AtomicBoolean` concurrency guard in `TurboTransferEngine.kt`; fixed `PhoneCompanionController.kt` Bluetooth profile checks; offloaded `PhoneCallMonitor.kt` contact queries off main thread; hardened MMS parsing/cap and `VolumeBoosterEngine.kt` call-state bypass & debounce.
+- **Mobile & Windows Flutter Fixes:** Hardened `security_service.dart` (`resetOnError`, clock offset sync, strict packet validation), replaced `certutil` with pure-Dart streaming SHA-256 in Windows `update_service.dart`, enforced strict SHA-256 & PE/APK checks across both updaters, unified Light/Dark Liquid Glass contrast across all screens & dialogs, fixed `pc_screen_viewer_screen.dart` libmpv dispose/tap/drag/keyboard races, and made all Windows dialogs responsive for `960x640` minimum window size.
+
 ## [1.3.8] - 2027-01-01
 
 ### Added & Upgraded

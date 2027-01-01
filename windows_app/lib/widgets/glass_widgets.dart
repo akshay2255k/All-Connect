@@ -316,7 +316,7 @@ class _GlassCardState extends State<GlassCard> {
       child: widget.child,
     );
 
-    if (widget.enableBlur) {
+    if (widget.enableBlur && WindowsGlassPerf.blurEnabled) {
       body = ClipRRect(
         borderRadius: BorderRadius.circular(widget.borderRadius),
         child: BackdropFilter(
@@ -336,13 +336,19 @@ class _GlassCardState extends State<GlassCard> {
         _pressed = false;
       }),
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTapDown: (_) => setState(() => _pressed = true),
-        onTapUp: (_) {
+        onTap: () {
           setState(() => _pressed = false);
           widget.onTap?.call();
         },
+        onTapUp: (_) => setState(() => _pressed = false),
         onTapCancel: () => setState(() => _pressed = false),
-        child: body,
+        child: Semantics(
+          button: true,
+          enabled: true,
+          child: body,
+        ),
       ),
     );
   }
@@ -412,15 +418,20 @@ class _AnimatedGlassButtonState extends State<AnimatedGlassButton> {
         _pressed = false;
       }),
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTapDown: enabled ? (_) => setState(() => _pressed = true) : null,
-        onTapUp: enabled
-            ? (_) {
+        onTap: enabled
+            ? () {
                 setState(() => _pressed = false);
                 widget.onPressed?.call();
               }
             : null,
+        onTapUp: enabled ? (_) => setState(() => _pressed = false) : null,
         onTapCancel: () => setState(() => _pressed = false),
-        child: AnimatedContainer(
+        child: Semantics(
+          button: true,
+          enabled: enabled,
+          child: AnimatedContainer(
           duration: Duration(milliseconds: _pressed ? 110 : 180),
           curve: Curves.easeOutCubic,
           transform: Matrix4.identity()
@@ -454,6 +465,7 @@ class _AnimatedGlassButtonState extends State<AnimatedGlassButton> {
           ),
         ),
       ),
+    ),
     );
   }
 }
@@ -511,13 +523,18 @@ class _GlassNavPillState extends State<GlassNavPill> {
         _pressed = false;
       }),
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTapDown: (_) => setState(() => _pressed = true),
-        onTapUp: (_) {
+        onTap: () {
           setState(() => _pressed = false);
           widget.onTap();
         },
+        onTapUp: (_) => setState(() => _pressed = false),
         onTapCancel: () => setState(() => _pressed = false),
-        child: AnimatedContainer(
+        child: Semantics(
+          button: true,
+          selected: widget.selected,
+          child: AnimatedContainer(
           duration: Duration(milliseconds: _pressed ? 110 : 180),
           curve: Curves.easeOutCubic,
           transform: Matrix4.identity()
@@ -595,6 +612,7 @@ class _GlassNavPillState extends State<GlassNavPill> {
           ),
         ),
       ),
+    ),
     );
   }
 }

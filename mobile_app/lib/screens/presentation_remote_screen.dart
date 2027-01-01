@@ -15,9 +15,11 @@ class PresentationRemoteScreen extends StatefulWidget {
       _PresentationRemoteScreenState();
 }
 
-class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
+class _PresentationRemoteScreenState extends State<PresentationRemoteScreen>
+    with WidgetsBindingObserver {
   StreamSubscription<String>? _keySub;
   Timer? _clockTimer;
+  final Set<int> _laserPointers = <int>{};
   int _elapsedSec = 0;
   bool _timerRunning = false;
   bool _laserHeld = false;
@@ -28,28 +30,57 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
   @override
   void initState() {
     super.initState();
-    final caps = widget.connection.deviceCapabilities;
-    if (caps.isNotEmpty &&
-        caps['has_gyroscope'] == false &&
-        caps['has_rotation_vector'] == false) {
-      _touchAimMode = true;
-      _lastActionLabel = 'No Gyroscope detected — Touch Pointer Mode active';
-    }
+    WidgetsBinding.instance.addObserver(this);
+    _syncPointerModeFromCapabilities();
+    widget.connection.addListener(_syncPointerModeFromCapabilities);
     unawaited(widget.connection.setPresentationMode(active: true, laser: false));
     _keySub = widget.connection.presentationKeyStream.listen((dir) {
       if (!mounted) return;
       setState(() {
-        _slideClicks += dir == 'next' ? 1 : -1;
+        if (widget.connection.isOnline) {
+          _slideClicks += dir == 'next' ? 1 : -1;
+        }
         _lastActionLabel =
             dir == 'next' ? 'Volume Down -> Next Slide' : 'Volume Up -> Prev Slide';
       });
     });
   }
 
+  void _syncPointerModeFromCapabilities() {
+    final caps = widget.connection.deviceCapabilities;
+    if (caps.isNotEmpty &&
+        caps['has_gyroscope'] == false &&
+        caps['has_rotation_vector'] == false &&
+        !_touchAimMode) {
+      if (mounted) {
+        setState(() {
+          _touchAimMode = true;
+          _lastActionLabel = 'No Gyroscope detected — Touch Pointer Mode active';
+        });
+      } else {
+        _touchAimMode = true;
+        _lastActionLabel = 'No Gyroscope detected — Touch Pointer Mode active';
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      _laserPointers.clear();
+      _setLaserHeld(false);
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.connection.removeListener(_syncPointerModeFromCapabilities);
     _keySub?.cancel();
     _clockTimer?.cancel();
+    _laserPointers.clear();
     unawaited(widget.connection.sendPresentationCmd('laser_hide'));
     unawaited(widget.connection.setPresentationMode(active: false, laser: false));
     super.dispose();
@@ -85,8 +116,10 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
 
   Future<void> _sendCmd(String cmd, String label) async {
     setState(() {
-      if (cmd == 'next') _slideClicks++;
-      if (cmd == 'prev') _slideClicks--;
+      if (widget.connection.isOnline) {
+        if (cmd == 'next') _slideClicks++;
+        if (cmd == 'prev') _slideClicks--;
+      }
       _lastActionLabel = label;
     });
     await widget.connection.sendPresentationCmd(cmd);
@@ -150,6 +183,7 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return LiquidGlassScaffold(
       appBar: LiquidGlassAppBar(
         title: 'Presentation Remote',
@@ -213,15 +247,9 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               // Timer & quick deck buttons
-              Container(
+              LiquidGlassCard(
                 padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF131B2E),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.08),
-                  ),
-                ),
+                borderRadius: 18,
                 child: Column(
                   children: [
                     Row(
@@ -232,25 +260,25 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                             vertical: 8,
                           ),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF0B101B),
+                            color: p.glassFillStrong,
                             borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: p.glassBorder),
                           ),
                           child: Row(
                             children: [
                               Icon(
                                 Icons.timer_rounded,
                                 size: 18,
-                                color: _timerRunning
-                                    ? const Color(0xFF00D2B8)
-                                    : Colors.white54,
+                                color: _timerRunning ? p.primary : p.textSecondary,
                               ),
                               const SizedBox(width: 8),
                               Text(
                                 _formatDuration(_elapsedSec),
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 20,
                                   fontWeight: FontWeight.w800,
-                                  fontFeatures: [FontFeature.tabularFigures()],
+                                  color: p.textPrimary,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
                                 ),
                               ),
                             ],
@@ -331,7 +359,7 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                   children: [
                     Expanded(
                       child: Material(
-                        color: const Color(0xFF162036),
+                        color: p.glassFill,
                         borderRadius: BorderRadius.circular(24),
                         child: InkWell(
                           borderRadius: BorderRadius.circular(24),
@@ -339,28 +367,27 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                           child: Container(
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(24),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.1),
-                              ),
+                              border: Border.all(color: p.glassBorder),
                             ),
-                            child: const Column(
+                            child: Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                Icon(Icons.arrow_back_ios_new_rounded, size: 38),
-                                SizedBox(height: 10),
+                                Icon(Icons.arrow_back_ios_new_rounded, size: 38, color: p.textPrimary),
+                                const SizedBox(height: 10),
                                 Text(
                                   'PREVIOUS',
                                   style: TextStyle(
                                     fontWeight: FontWeight.w800,
                                     letterSpacing: 1.0,
+                                    color: p.textPrimary,
                                   ),
                                 ),
-                                SizedBox(height: 4),
+                                const SizedBox(height: 4),
                                 Text(
                                   'Vol Up',
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: Colors.white54,
+                                    color: p.textSecondary,
                                   ),
                                 ),
                               ],
@@ -386,16 +413,16 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                                 width: 1.4,
                               ),
                             ),
-                            child: const Column(
+                            child: Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                Icon(
+                                const Icon(
                                   Icons.arrow_forward_ios_rounded,
                                   size: 46,
                                   color: Color(0xFF00D2B8),
                                 ),
-                                SizedBox(height: 12),
-                                Text(
+                                const SizedBox(height: 12),
+                                const Text(
                                   'NEXT SLIDE',
                                   style: TextStyle(
                                     fontSize: 17,
@@ -404,12 +431,12 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                                     color: Color(0xFF00D2B8),
                                   ),
                                 ),
-                                SizedBox(height: 4),
+                                const SizedBox(height: 4),
                                 Text(
                                   'Or press Volume Down',
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: Colors.white70,
+                                    color: p.textSecondary,
                                   ),
                                 ),
                               ],
@@ -429,7 +456,10 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                 child: LayoutBuilder(
                   builder: (context, constraints) => Listener(
                     behavior: HitTestBehavior.opaque,
-                    onPointerDown: (_) => _setLaserHeld(true),
+                    onPointerDown: (e) {
+                      _laserPointers.add(e.pointer);
+                      _setLaserHeld(true);
+                    },
                     onPointerMove: (details) {
                       if (!_laserHeld || !_touchAimMode) return;
                       final w = constraints.maxWidth > 0 ? constraints.maxWidth : 300.0;
@@ -440,19 +470,25 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                         unawaited(widget.connection.nudgePresentationLaser(dx, dy));
                       }
                     },
-                    onPointerUp: (_) => _setLaserHeld(false),
-                    onPointerCancel: (_) => _setLaserHeld(false),
+                    onPointerUp: (e) {
+                      _laserPointers.remove(e.pointer);
+                      if (_laserPointers.isEmpty) _setLaserHeld(false);
+                    },
+                    onPointerCancel: (e) {
+                      _laserPointers.remove(e.pointer);
+                      if (_laserPointers.isEmpty) _setLaserHeld(false);
+                    },
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 140),
                       decoration: BoxDecoration(
                         color: _laserHeld
                             ? const Color(0xFFEF4444).withValues(alpha: 0.22)
-                            : const Color(0xFF131B2E),
+                            : p.glassFill,
                         borderRadius: BorderRadius.circular(24),
                         border: Border.all(
                           color: _laserHeld
                               ? const Color(0xFFEF4444)
-                              : Colors.white.withValues(alpha: 0.1),
+                              : p.glassBorder,
                           width: _laserHeld ? 1.8 : 1.0,
                         ),
                       ),
@@ -512,8 +548,8 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                                     fontWeight: FontWeight.w800,
                                     letterSpacing: 0.8,
                                     color: _laserHeld
-                                        ? const Color(0xFFFCA5A5)
-                                        : Colors.white,
+                                        ? const Color(0xFFEF4444)
+                                        : p.textPrimary,
                                   ),
                                 ),
                                 const SizedBox(height: 4),
@@ -523,9 +559,9 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
                                       : (_laserHeld
                                           ? 'Move phone like a real laser remote'
                                           : 'Hold anywhere and wave phone at your screen'),
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 12,
-                                    color: Colors.white54,
+                                    color: p.textSecondary,
                                   ),
                                 ),
                               ],
@@ -541,7 +577,7 @@ class _PresentationRemoteScreenState extends State<PresentationRemoteScreen> {
               Text(
                 _lastActionLabel,
                 textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 12, color: Colors.white54),
+                style: TextStyle(fontSize: 12, color: p.textSecondary),
               ),
             ],
           ),

@@ -31,17 +31,17 @@ class UniversalActionEngine {
             .toLowerCase()
             .contains((expected?.toString() ?? '').toLowerCase());
       case 'gt':
-        return (actual is num ? actual.toDouble() : double.tryParse('$actual') ?? 0) >
-            (expected is num ? expected.toDouble() : double.tryParse('$expected') ?? 0);
       case 'gte':
-        return (actual is num ? actual.toDouble() : double.tryParse('$actual') ?? 0) >=
-            (expected is num ? expected.toDouble() : double.tryParse('$expected') ?? 0);
       case 'lt':
-        return (actual is num ? actual.toDouble() : double.tryParse('$actual') ?? 0) <
-            (expected is num ? expected.toDouble() : double.tryParse('$expected') ?? 0);
-      case 'lte':
-        return (actual is num ? actual.toDouble() : double.tryParse('$actual') ?? 0) <=
-            (expected is num ? expected.toDouble() : double.tryParse('$expected') ?? 0);
+      case 'lte': {
+        final a = actual is num ? actual.toDouble() : double.tryParse('$actual');
+        final b = expected is num ? expected.toDouble() : double.tryParse('$expected');
+        if (a == null || b == null) return false;
+        if (op == 'gt') return a > b;
+        if (op == 'gte') return a >= b;
+        if (op == 'lt') return a < b;
+        return a <= b;
+      }
       default:
         return false;
     }
@@ -54,8 +54,9 @@ class UniversalActionEngine {
     Map<String, dynamic> action, {
     dynamic value,
     Map<String, dynamic>? ruleContext,
+    int depth = 0,
   }) async {
-    if (action.isEmpty) return;
+    if (action.isEmpty || depth > 5) return;
 
     // Support conditional JSON automation rules: {"if": {...}, "then": [...], "else": [...]}
     if (action['if'] is Map) {
@@ -82,6 +83,7 @@ class UniversalActionEngine {
             Map<String, dynamic>.from(step),
             value: value,
             ruleContext: ctxMap,
+            depth: depth + 1,
           );
         }
       } else if (branch is Map && context.mounted) {
@@ -92,6 +94,7 @@ class UniversalActionEngine {
           Map<String, dynamic>.from(branch),
           value: value,
           ruleContext: ctxMap,
+          depth: depth + 1,
         );
       }
       return;
@@ -168,9 +171,12 @@ class UniversalActionEngine {
 
       case 'open_url':
         final url = (action['url'] ?? '').toString().trim();
-        if (url.isNotEmpty) {
+        final uri = Uri.tryParse(url);
+        if (uri != null &&
+            (uri.scheme == 'http' || uri.scheme == 'https') &&
+            uri.host.isNotEmpty) {
           try {
-            await _channel.invokeMethod<bool>('openExternalUrl', {'url': url});
+            await _channel.invokeMethod<bool>('openExternalUrl', {'url': uri.toString()});
           } catch (_) {}
         }
         return;
@@ -178,12 +184,12 @@ class UniversalActionEngine {
       case 'send_notification':
         final title = (action['title'] ?? 'All Connect').toString();
         final body = (action['body'] ?? action['message'] ?? '').toString();
-        try {
-          await _channel.invokeMethod<bool>('showBatteryAlert', {
-            'title': title,
-            'body': body,
-          });
-        } catch (_) {}
+        final msg = body.isNotEmpty ? '$title: $body' : title;
+        if (msg.isNotEmpty && context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(msg), duration: const Duration(seconds: 3)),
+          );
+        }
         return;
 
       case 'native_sheet':

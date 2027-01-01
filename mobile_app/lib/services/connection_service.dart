@@ -172,6 +172,7 @@ class ConnectionService extends ChangeNotifier {
   WebSocket? _webcamSocket;
   StreamSubscription<dynamic>? _webcamSub;
   int _webcamStreamOrient = -1;
+  DateTime? _webcamCloudCooldownUntil;
   int _webcamInFlight = 0;
   final List<DateTime> _webcamSendTimes = <DateTime>[];
   WebSocket? _phoneScreenSocket;
@@ -219,6 +220,7 @@ class ConnectionService extends ChangeNotifier {
   final Set<int> _laptopFiredChargeThresholds = {};
   final Set<int> _laptopFiredDischargeThresholds = {};
   bool? _laptopLastChargingState;
+  bool _laptopBatterySeeded = false;
   int _lastServerLaptopAlertTs = 0;
 
   // Performance controller & Adaptive AI sync state
@@ -630,6 +632,7 @@ class ConnectionService extends ChangeNotifier {
       if (_pairedPc != null && _sharedKeyBytes != null) {
         _statusMessage = 'Connecting to ${_pairedPc!.pcName}...';
         notifyListeners();
+        _startFirebaseDeviceWatch();
         unawaited(
           _startKeepAliveService('Connecting to ${_pairedPc!.pcName}...'),
         );
@@ -758,12 +761,12 @@ class ConnectionService extends ChangeNotifier {
       if (b64 != null && b64.isNotEmpty) {
         final sig = await _sha256Hex(utf8.encode(b64));
         if (force || sig != _lastSentPhoneWallpaperSig) {
-          _lastSentPhoneWallpaperSig = sig;
           await _sendEncrypted({
             'action': 'phone_wallpaper',
             'image_b64': b64,
             if (force) 'force': true,
           });
+          _lastSentPhoneWallpaperSig = sig;
         }
       }
     } catch (_) {}
@@ -788,12 +791,12 @@ class ConnectionService extends ChangeNotifier {
         }
         final cSha = await _sha256Hex(utf8.encode(jsonEncode(contacts)));
         if (force || cSha != _lastSentContactsSha) {
-          _lastSentContactsSha = cSha;
           await _sendEncrypted({
             'action': 'phone_contacts',
             'items': contacts,
             if (force) 'force': true,
           });
+          _lastSentContactsSha = cSha;
         }
       }
 
@@ -817,12 +820,12 @@ class ConnectionService extends ChangeNotifier {
         }
         final lSha = await _sha256Hex(utf8.encode(jsonEncode(logs)));
         if (force || lSha != _lastSentCallLogSha) {
-          _lastSentCallLogSha = lSha;
           await _sendEncrypted({
             'action': 'phone_call_log',
             'items': logs,
             if (force) 'force': true,
           });
+          _lastSentCallLogSha = lSha;
         }
       }
     } catch (_) {
@@ -1372,7 +1375,8 @@ class ConnectionService extends ChangeNotifier {
     if (!_appServiceEnabled || !getBgPref('bg_notif_otp')) {
       return;
     }
-    if (!forceSend && !_notificationSyncEnabled) {
+    if (!forceSend &&
+        (!_notificationSyncEnabled || _toggles['notifications_sync'] == false)) {
       return;
     }
 
@@ -1543,10 +1547,12 @@ class ConnectionService extends ChangeNotifier {
     String urlStr, {
     String? expectedPcId,
     Duration timeout = const Duration(milliseconds: 1200),
+    List<HttpClient>? activeClients,
   }) async {
     HttpClient? client;
     try {
       client = HttpClient()..connectionTimeout = timeout;
+      activeClients?.add(client);
       final req = await client.getUrl(Uri.parse(urlStr)).timeout(timeout);
       final resp = await req.close().timeout(timeout);
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
@@ -1568,7 +1574,10 @@ class ConnectionService extends ChangeNotifier {
     } catch (_) {
       return false;
     } finally {
-      client?.close(force: true);
+      if (client != null) {
+        activeClients?.remove(client);
+        client.close(force: true);
+      }
     }
   }
 
@@ -1579,7 +1588,17 @@ class ConnectionService extends ChangeNotifier {
     final candidates = _candidateLanIps(pc);
     if (candidates.isEmpty) return null;
     final completer = Completer<String?>();
+    final activeClients = <HttpClient>[];
     var remaining = candidates.length;
+
+    void closeLosingProbes() {
+      for (final c in List<HttpClient>.from(activeClients)) {
+        try {
+          c.close(force: true);
+        } catch (_) {}
+      }
+      activeClients.clear();
+    }
 
     for (final ip in candidates) {
       unawaited(
@@ -1587,9 +1606,11 @@ class ConnectionService extends ChangeNotifier {
           'http://$ip:${pc.port}/health',
           expectedPcId: pc.pcId,
           timeout: timeout,
+          activeClients: activeClients,
         ).then((ok) {
           if (ok && !completer.isCompleted) {
             completer.complete(ip);
+            closeLosingProbes();
           } else {
             remaining--;
             if (remaining <= 0 && !completer.isCompleted) {
@@ -1600,10 +1621,14 @@ class ConnectionService extends ChangeNotifier {
       );
     }
 
-    return completer.future.timeout(
-      timeout + const Duration(milliseconds: 250),
-      onTimeout: () => null,
-    );
+    try {
+      return await completer.future.timeout(
+        timeout + const Duration(milliseconds: 250),
+        onTimeout: () => null,
+      );
+    } finally {
+      closeLosingProbes();
+    }
   }
 
   Future<String?> _raceUnlockLanHealth(
@@ -1666,6 +1691,9 @@ class ConnectionService extends ChangeNotifier {
             primaryIp != pc.ip ||
             newPort != pc.port);
     if (ipsDiffer) {
+      if (_activeLanIp.isNotEmpty && !nextIps.contains(_activeLanIp)) {
+        _activeLanIp = primaryIp;
+      }
       _pairedPc = PairedPcInfo(
         pcId: pc.pcId,
         pcName: (data['pc_name'] ?? pc.pcName).toString(),
@@ -1764,6 +1792,9 @@ class ConnectionService extends ChangeNotifier {
         final resp = await req.close().timeout(const Duration(seconds: 8));
         if (resp.statusCode != 200 || !identical(_firebaseSseClient, client)) {
           client.close(force: true);
+          if (identical(_firebaseSseClient, client)) {
+            _scheduleFirebaseWatchRestart();
+          }
           return;
         }
         String eventName = '';
@@ -1773,9 +1804,11 @@ class ConnectionService extends ChangeNotifier {
             if (line.startsWith('event:')) {
               eventName = line.substring(6).trim();
             } else if (line.startsWith('data:')) {
+              final currentEvent = eventName;
+              eventName = '';
               final rawJson = line.substring(5).trim();
               if (rawJson.isEmpty || rawJson == 'null') return;
-              if (eventName != 'put' && eventName != 'patch') return;
+              if (currentEvent != 'put' && currentEvent != 'patch') return;
               try {
                 final outer = jsonDecode(rawJson);
                 if (outer is! Map) return;
@@ -1789,11 +1822,17 @@ class ConnectionService extends ChangeNotifier {
                     ),
                   );
                 } else if (path.startsWith('/') && path.length > 1) {
-                  final key = path.substring(1).split('/').first;
-                  if (key.isNotEmpty) {
+                  final parts = path
+                      .substring(1)
+                      .split('/')
+                      .where((s) => s.isNotEmpty)
+                      .toList();
+                  if (parts.length > 1) {
+                    unawaited(_fetchEndpointsFromFirebase(force: true));
+                  } else if (parts.isNotEmpty) {
                     unawaited(
                       _applyDeviceGatewayMetadata(
-                        {key: d},
+                        {parts.first: d},
                         triggerConnectIfBootEnded: true,
                       ),
                     );
@@ -1815,7 +1854,10 @@ class ConnectionService extends ChangeNotifier {
 
   void _scheduleFirebaseWatchRestart() {
     _firebaseSseReconnectTimer?.cancel();
-    if (!_appServiceEnabled || !_isAppInForeground || _pairedPc == null) {
+    if (!_appServiceEnabled ||
+        _manualDisconnect ||
+        !_isAppInForeground ||
+        _pairedPc == null) {
       return;
     }
     _firebaseSseReconnectTimer = Timer(const Duration(seconds: 5), () {
@@ -2057,7 +2099,15 @@ class ConnectionService extends ChangeNotifier {
       return null;
     }
     if (!_appServiceEnabled) {
-      return null;
+      final rawArgs = call.arguments;
+      final isClearEvent = rawArgs is Map &&
+          (rawArgs['active'] == false || rawArgs['status'] == 'completed' || rawArgs['status'] == 'error');
+      if (!isClearEvent ||
+          (call.method != 'onScreenCastStatus' &&
+              call.method != 'onCameraStatus' &&
+              call.method != 'onTransferProgress')) {
+        return null;
+      }
     }
     if (call.method == 'onScreenFrame') {
       final args = call.arguments;
@@ -2195,11 +2245,20 @@ class ConnectionService extends ChangeNotifier {
       }
       _appServiceEnabled = false;
       _manualDisconnect = true;
-      _statusMessage = 'Auto-OFF at $pct% battery (charge to resume)';
+      _connectGen++;
+      _isConnecting = false;
+      _connectingStartedAt = null;
+      _reconnectTimer?.cancel();
+      _localProbeTimer?.cancel();
+      _bootPollTimer?.cancel();
+      _stopFirebaseDeviceWatch();
+      _statusMessage = 'Auto-OFF at $pct% battery (turn ON when charged)';
       try {
         await _prefsStorage.write(key: 'app_service_enabled', value: 'false');
       } catch (_) {}
       _closeSocketOnly(notify: true);
+      await _syncNativeMasterState(false);
+      await _stopKeepAliveService();
     } else if (call.method == 'onSmartChargingSyncReady') {
       if (isOnline && _appServiceEnabled && getBgPref('bg_wallpaper_sync')) {
         unawaited(_sendPhoneWallpaper(force: false));
@@ -2634,6 +2693,10 @@ class ConnectionService extends ChangeNotifier {
         _sharedKeyBytes == null) {
       return null;
     }
+    final cooldown = _webcamCloudCooldownUntil;
+    if (cooldown != null && DateTime.now().isBefore(cooldown)) {
+      return null;
+    }
     try {
       final hmacHeaders = await _security.buildHmacHeaders(
         method: 'GET',
@@ -2642,10 +2705,6 @@ class ConnectionService extends ChangeNotifier {
         sharedKeyBytes: _sharedKeyBytes!,
       );
       final q = {
-        'device_id': hmacHeaders['X-AC-Device']!,
-        'ts': hmacHeaders['X-AC-Ts']!,
-        'nonce': hmacHeaders['X-AC-Nonce']!,
-        'sig': hmacHeaders['X-AC-Sig']!,
         'orient': orient.toString(),
       };
       final baseWs = _wsWithPath(_globalWsUrl, '/stream/webcam');
@@ -2655,6 +2714,7 @@ class ConnectionService extends ChangeNotifier {
         headers: hmacHeaders,
         compression: CompressionOptions.compressionOff,
       ).timeout(const Duration(seconds: 6));
+      _webcamCloudCooldownUntil = null;
       sock.pingInterval = const Duration(seconds: 15);
       _webcamSocket = sock;
       _webcamStreamOrient = orient;
@@ -2703,6 +2763,8 @@ class ConnectionService extends ChangeNotifier {
       );
       return sock;
     } catch (_) {
+      _webcamCloudCooldownUntil =
+          DateTime.now().add(const Duration(seconds: 10));
       await _closeWebcamSocket();
       return null;
     }
@@ -2861,6 +2923,9 @@ class ConnectionService extends ChangeNotifier {
       return;
     }
     if (_transferState.active && isOnline) {
+      if (cleanTransport.isNotEmpty || _queuedNetworkTransport == null) {
+        _queuedNetworkTransport = cleanTransport;
+      }
       return;
     }
     _handlingNetworkSwitch = true;
@@ -3171,7 +3236,7 @@ class ConnectionService extends ChangeNotifier {
 
   Future<bool> pairFromQrJson(
     String rawQr, {
-    String phoneName = 'Appu Android',
+    String? phoneName,
   }) async {
     if (!_appServiceEnabled) {
       _appServiceEnabled = true;
@@ -3182,11 +3247,28 @@ class ConnectionService extends ChangeNotifier {
     }
     _manualDisconnect = false;
     _connectGen++;
-    _isConnecting = false;
-    _connectingStartedAt = null;
+    _isConnecting = true;
+    _connectingStartedAt = DateTime.now();
     final pairGen = _connectGen;
     _reconnectTimer?.cancel();
     try {
+      String resolvedPhoneName = (phoneName ?? '').trim();
+      if (resolvedPhoneName.isEmpty) {
+        try {
+          final nativeName = await _nativeChannel.invokeMethod<String>('getDeviceName');
+          if (nativeName != null && nativeName.trim().isNotEmpty) {
+            resolvedPhoneName = nativeName.trim();
+          }
+        } catch (_) {}
+      }
+      if (resolvedPhoneName.isEmpty) {
+        resolvedPhoneName = (_deviceCapabilities['device_name'] ?? '').toString().trim();
+      }
+      if (resolvedPhoneName.isEmpty) {
+        resolvedPhoneName = 'Android Phone';
+      }
+      if (pairGen != _connectGen) return false;
+
       final decoded = jsonDecode(rawQr);
       if (decoded is! JsonMap || decoded['app'] != 'AllConnect') {
         _statusMessage = 'Invalid All Connect QR code';
@@ -3257,6 +3339,7 @@ class ConnectionService extends ChangeNotifier {
         pcPublicKeyB64: pcPublicKey,
         pairingTokenB64: token,
       );
+      if (pairGen != _connectGen) return false;
 
       _pendingPairedPc = PairedPcInfo(
         pcId: pcId,
@@ -3272,13 +3355,23 @@ class ConnectionService extends ChangeNotifier {
 
       unawaited(_startKeepAliveService('Pairing with $pcName...'));
 
-      bool opened = await _openSocketUri(
-        Uri.parse('ws://$ip:$port/ws'),
-        'Pairing with laptop (Local Wi-Fi)...',
-        expectedGen: pairGen,
-        timeout: const Duration(seconds: 5),
-      );
-      _connectionMode = 'local';
+      bool opened = false;
+      String pairedIp = ip;
+      for (final candidateIp in qrLocalIps) {
+        opened = await _openSocketUri(
+          Uri.parse('ws://$candidateIp:$port/ws'),
+          'Pairing with laptop (Local Wi-Fi)...',
+          expectedGen: pairGen,
+          timeout: const Duration(seconds: 4),
+        );
+        if (pairGen != _connectGen) return false;
+        if (opened) {
+          pairedIp = candidateIp;
+          _activeLanIp = candidateIp;
+          _connectionMode = 'local';
+          break;
+        }
+      }
 
       if (!opened && _globalWsUrl.isNotEmpty) {
         opened = await _openSocketUri(
@@ -3287,6 +3380,7 @@ class ConnectionService extends ChangeNotifier {
           expectedGen: pairGen,
           timeout: const Duration(seconds: 6),
         );
+        if (pairGen != _connectGen) return false;
         _connectionMode = 'global';
       }
 
@@ -3294,7 +3388,7 @@ class ConnectionService extends ChangeNotifier {
         _clearPending();
         _status = ConnectionStatus.offline;
         _statusMessage =
-            'Could not reach $ip:$port over Local Wi-Fi. Ensure both devices are on the same network.';
+            'Could not reach $pairedIp:$port over Local Wi-Fi. Ensure both devices are on the same network.';
         notifyListeners();
         return false;
       }
@@ -3304,7 +3398,7 @@ class ConnectionService extends ChangeNotifier {
         jsonEncode({
           'type': 'pair_request',
           'device_id': _deviceId,
-          'device_name': phoneName,
+          'device_name': resolvedPhoneName,
           'public_key': myPublicKeyB64,
           'token': token,
         }),
@@ -3312,11 +3406,17 @@ class ConnectionService extends ChangeNotifier {
 
       return await _awaitHandshake();
     } catch (e) {
+      if (pairGen != _connectGen) return false;
       _clearPending();
       _status = ConnectionStatus.offline;
       _statusMessage = 'QR pairing failed: $e';
       _closeSocketOnly(notify: true);
       return false;
+    } finally {
+      if (pairGen == _connectGen) {
+        _isConnecting = false;
+        _connectingStartedAt = null;
+      }
     }
   }
 
@@ -3478,7 +3578,10 @@ class ConnectionService extends ChangeNotifier {
         return false;
       }
       // If LAN auth handshake failed, immediately try Global Cloud before waiting for retry
+      final stillRateLimited = _rateLimitedUntil != null &&
+          DateTime.now().isBefore(_rateLimitedUntil!);
       if (!ok &&
+          !stillRateLimited &&
           attemptedMode == 'local' &&
           _globalWsUrl.isNotEmpty &&
           _isValidGlobalWsUrl(_globalWsUrl) &&
@@ -3512,6 +3615,51 @@ class ConnectionService extends ChangeNotifier {
           );
           ok = await _awaitHandshake();
           if (myGen != _connectGen) return false;
+        }
+      }
+      if (!ok &&
+          attemptedMode == 'global' &&
+          _firebaseDbUrl.isNotEmpty &&
+          _appServiceEnabled &&
+          !_manualDisconnect &&
+          (_rateLimitedUntil == null ||
+              !DateTime.now().isBefore(_rateLimitedUntil!))) {
+        final prevCloud = _globalWsUrl;
+        final fetched = await _fetchEndpointsFromFirebase(force: true);
+        if (myGen != _connectGen) return false;
+        if (fetched &&
+            _globalWsUrl.isNotEmpty &&
+            _globalWsUrl != prevCloud &&
+            _isValidGlobalWsUrl(_globalWsUrl)) {
+          final retryOpened = await _openSocketUri(
+            Uri.parse(_wsWithPath(_globalWsUrl, '/ws')),
+            'Retrying updated Global Cloud...',
+            expectedGen: myGen,
+            timeout: const Duration(milliseconds: 6000),
+          );
+          if (myGen != _connectGen) return false;
+          if (retryOpened) {
+            _connectionMode = 'global';
+            _handshakeCompleter = Completer<bool>();
+            final retryPacket = await _security.encryptPayload(
+              aesKeyBytes: _sharedKeyBytes!,
+              data: {
+                'action': 'hello',
+                'ts': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+              },
+              aadText: _deviceId!,
+            );
+            if (myGen != _connectGen) return false;
+            _channel?.sink.add(
+              jsonEncode({
+                'type': 'auth',
+                'device_id': _deviceId,
+                'packet': retryPacket,
+              }),
+            );
+            ok = await _awaitHandshake();
+            if (myGen != _connectGen) return false;
+          }
         }
       }
       if (!ok && (_reconnectTimer == null || !_reconnectTimer!.isActive)) {
@@ -3550,6 +3698,8 @@ class ConnectionService extends ChangeNotifier {
           _connectionMode != 'global' ||
           _transferState.active ||
           _vlcCinemaActive ||
+          _phoneCameraActive ||
+          _pcScreenActive ||
           _isConnecting) {
         return;
       }
@@ -3784,6 +3934,15 @@ class ConnectionService extends ChangeNotifier {
     if (!isOnline) {
       return;
     }
+    if (_pendingMouseDx != 0 || _pendingMouseDy != 0) {
+      _mouseCoalesceTimer?.cancel();
+      _mouseCoalesceTimer = null;
+      final outDx = _pendingMouseDx;
+      final outDy = _pendingMouseDy;
+      _pendingMouseDx = 0;
+      _pendingMouseDy = 0;
+      await _sendEncrypted({'action': 'mouse_move', 'dx': outDx, 'dy': outDy});
+    }
     await _sendEncrypted({
       'action': 'mouse_button',
       'button': button,
@@ -3866,11 +4025,14 @@ class ConnectionService extends ChangeNotifier {
 
     final match = RegExp(r'https?://[^\s<>"\x27]+', caseSensitive: false)
         .firstMatch(trimmed);
-    var url = match != null
-        ? match.group(0)!.replaceAll(RegExp(r'[.,);\]>"\x27]+$'), '')
-        : (!trimmed.contains(' ') && trimmed.contains('.')
-            ? 'https://$trimmed'
-            : '');
+    var url = '';
+    if (match != null) {
+      url = match.group(0)!.replaceAll(RegExp(r'[.,);\]>"\x27]+$'), '');
+    } else if (!trimmed.contains(' ') &&
+        RegExp(r'^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}(?:/[^\s]*)?$')
+            .hasMatch(trimmed)) {
+      url = 'https://$trimmed';
+    }
     if (url.isEmpty) {
       _emitFeedback('Please enter or share a valid link');
       return false;
@@ -3922,16 +4084,7 @@ class ConnectionService extends ChangeNotifier {
         deviceId: devId,
         sharedKeyBytes: key,
       );
-      final q = {
-        'device_id': hmacHeaders['X-AC-Device']!,
-        'ts': hmacHeaders['X-AC-Ts']!,
-        'nonce': hmacHeaders['X-AC-Nonce']!,
-        'sig': hmacHeaders['X-AC-Sig']!,
-      };
-      final uri =
-          Uri.parse(_wsWithPath(_globalWsUrl, '/stream/mirror')).replace(
-        queryParameters: q,
-      );
+      final uri = Uri.parse(_wsWithPath(_globalWsUrl, '/stream/mirror'));
       final sock = await WebSocket.connect(
         uri.toString(),
         headers: hmacHeaders,
@@ -3978,7 +4131,9 @@ class ConnectionService extends ChangeNotifier {
         },
         onDone: () {
           if (_mirrorSocket != null) {
+            _mirrorSocket = null;
             _pcScreenActive = false;
+            _pcScreenStatusMessage = 'Mirror stream disconnected';
             notifyListeners();
           }
         },
@@ -4225,10 +4380,11 @@ class ConnectionService extends ChangeNotifier {
     }
     await _syncNativeTransferConfig();
     final base = activeHttpBaseUrl;
-    if (_connectionMode == 'global' &&
-        base.isNotEmpty &&
-        _deviceId != null &&
-        _pairedPc != null) {
+    if (_connectionMode == 'global') {
+      if (base.isEmpty || _deviceId == null || _pairedPc == null) {
+        _emitFeedback('Cloud download unavailable right now');
+        return;
+      }
       try {
         final started = await _nativeChannel.invokeMethod<bool>(
           'downloadFilesHttp',
@@ -4241,7 +4397,12 @@ class ConnectionService extends ChangeNotifier {
           },
         );
         if (started == true) return;
-      } catch (_) {}
+        _emitFeedback('Could not start Cloud download. Try again.');
+        return;
+      } catch (e) {
+        _emitFeedback('Cloud download failed: $e');
+        return;
+      }
     }
     await _sendEncrypted({
       'action': 'pc_fs_download',
@@ -4425,16 +4586,21 @@ class ConnectionService extends ChangeNotifier {
     });
   }
 
-  Future<void> sendOcrResult(String text) async {
+  Future<bool> sendOcrResult(String text) async {
     if (!isOnline || !_appServiceEnabled) {
       _emitFeedback('Laptop is offline');
-      return;
+      return false;
     }
-    if (text.trim().isEmpty) return;
-    await _sendEncrypted({
-      'action': 'ocr_result',
-      'text': text.trim(),
-    });
+    if (text.trim().isEmpty) return false;
+    try {
+      await _sendEncrypted({
+        'action': 'ocr_result',
+        'text': text.trim(),
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<String> setPresentationMode({
@@ -4631,7 +4797,8 @@ class ConnectionService extends ChangeNotifier {
       await _fetchEndpointsFromFirebase(force: true);
     }
 
-    final lanIps = _candidateLanIps(_pairedPc ?? pc);
+    final activePc = _pairedPc ?? pc;
+    final lanIps = _candidateLanIps(activePc);
     final candidateBases = <String>[];
     void addBase(String b) {
       final norm = _normalizeHttpBaseUrl(b);
@@ -4642,7 +4809,7 @@ class ConnectionService extends ChangeNotifier {
 
     if (isOnline && _connectionMode == 'local') {
       for (final ip in lanIps) {
-        addBase('http://$ip:${pc.port}');
+        addBase('http://$ip:${activePc.port}');
       }
       for (final ip in lanIps) {
         addBase('http://$ip:8769');
@@ -4663,7 +4830,7 @@ class ConnectionService extends ChangeNotifier {
         addBase(_bootUnlockUrl);
       }
       if (winningLanIp != null) {
-        addBase('http://$winningLanIp:${pc.port}');
+        addBase('http://$winningLanIp:${activePc.port}');
       }
       addBase(_httpsBaseFromWsUrl(_globalWsUrl));
     }
@@ -4674,6 +4841,7 @@ class ConnectionService extends ChangeNotifier {
 
     String lastError = 'Unlock service unreachable';
     bool anyCandidateResponded = false;
+    bool hmacBiometricVerified = false;
 
     for (final base in candidateBases) {
       final isLocalUrl = base.startsWith('http://');
@@ -4733,7 +4901,13 @@ class ConnectionService extends ChangeNotifier {
         final pcId = (helloData['pc_id'] ?? '').toString();
         final ts = (helloData['ts'] as num?)?.toInt() ?? 0;
         final chId = (helloData['challenge_id'] ?? '').toString();
-        final nonceBytes = base64Decode(nonceB64);
+        final Uint8List nonceBytes;
+        try {
+          nonceBytes = base64Decode(nonceB64);
+        } catch (_) {
+          lastError = 'Invalid unlock challenge nonce';
+          continue;
+        }
         final metaBytes = utf8.encode('$pcId$devId$ts');
         final challengeBytes = Uint8List(nonceBytes.length + metaBytes.length)
           ..setRange(0, nonceBytes.length, nonceBytes)
@@ -4741,7 +4915,7 @@ class ConnectionService extends ChangeNotifier {
 
         final signRes = await _nativeChannel.invokeMethod<dynamic>(
           'signUnlockChallenge',
-          {'challenge': challengeBytes, 'pc_name': pc.pcName},
+          {'challenge': challengeBytes, 'pc_name': activePc.pcName},
         );
         if (signRes is! Map || signRes['ok'] != true) {
           final errMsg =
@@ -4801,20 +4975,23 @@ class ConnectionService extends ChangeNotifier {
         anyCandidateResponded = true;
       }
 
-      final promptRes = await _nativeChannel.invokeMethod<dynamic>(
-        'verifyBiometricPrompt',
-        {
-          'pc_name': pc.pcName,
-          'subtitle': !isOnline && bootUnlockReady
-              ? 'Verify fingerprint to Boot Unlock Windows'
-              : 'Verify fingerprint to unlock ${pc.pcName}',
-        },
-      );
-      if (promptRes is! Map || promptRes['ok'] != true) {
-        final errMsg =
-            (promptRes is Map ? promptRes['error']?.toString() : null) ??
-                'Fingerprint authentication cancelled';
-        return (false, errMsg);
+      if (!hmacBiometricVerified) {
+        final promptRes = await _nativeChannel.invokeMethod<dynamic>(
+          'verifyBiometricPrompt',
+          {
+            'pc_name': activePc.pcName,
+            'subtitle': !isOnline && bootUnlockReady
+                ? 'Verify fingerprint to Boot Unlock Windows'
+                : 'Verify fingerprint to unlock ${activePc.pcName}',
+          },
+        );
+        if (promptRes is! Map || promptRes['ok'] != true) {
+          final errMsg =
+              (promptRes is Map ? promptRes['error']?.toString() : null) ??
+                  'Fingerprint authentication cancelled';
+          return (false, errMsg);
+        }
+        hmacBiometricVerified = true;
       }
 
       final (stUnlock, dataUnlock) = await _signedHttpJson(
@@ -4860,7 +5037,13 @@ class ConnectionService extends ChangeNotifier {
               final nonceB64 = (helloResp['nonce_b64'] ?? '').toString();
               final pcId = (helloResp['pc_id'] ?? '').toString();
               final ts = (helloResp['ts'] as num?)?.toInt() ?? 0;
-              final nonceBytes = base64Decode(nonceB64);
+              final Uint8List nonceBytes;
+              try {
+                nonceBytes = base64Decode(nonceB64);
+              } catch (_) {
+                lastError = 'Invalid unlock challenge nonce';
+                continue;
+              }
               final metaBytes = utf8.encode('$pcId$devId$ts');
               final challengeBytes =
                   Uint8List(nonceBytes.length + metaBytes.length)
@@ -4872,7 +5055,7 @@ class ConnectionService extends ChangeNotifier {
                     );
               final signRes = await _nativeChannel.invokeMethod<dynamic>(
                 'signUnlockChallenge',
-                {'challenge': challengeBytes, 'pc_name': pc.pcName},
+                {'challenge': challengeBytes, 'pc_name': activePc.pcName},
               );
               if (signRes is Map && signRes['ok'] == true) {
                 final sigB64 = (signRes['signature_b64'] ?? '').toString();
@@ -4881,10 +5064,19 @@ class ConnectionService extends ChangeNotifier {
                 if (await lineIter.moveNext().timeout(const Duration(seconds: 7))) {
                   final fin = jsonDecode(lineIter.current);
                   if (fin is Map && fin['ok'] == true) {
-                    await _onUnlockSucceeded(pc.pcName, wasOffline: !isOnline);
-                    return (true, 'Unlock signal sent to ${pc.pcName}!');
+                    await _onUnlockSucceeded(activePc.pcName, wasOffline: !isOnline);
+                    return (true, 'Unlock signal sent to ${activePc.pcName}!');
+                  }
+                  if (fin is Map && (fin['error'] ?? '').toString().isNotEmpty) {
+                    lastError = fin['error'].toString();
+                    return (false, lastError);
                   }
                 }
+              } else {
+                final errMsg =
+                    (signRes is Map ? signRes['error']?.toString() : null) ??
+                        'Fingerprint authentication cancelled';
+                return (false, errMsg);
               }
             }
           }
@@ -4942,6 +5134,11 @@ class ConnectionService extends ChangeNotifier {
     if (cmd == 'laser_hide') {
       _pendingLaserNx = null;
       _pendingLaserNy = null;
+      var waits = 0;
+      while (_laserSending && waits < 10) {
+        await Future<void>.delayed(const Duration(milliseconds: 12));
+        waits++;
+      }
     }
     final payload = <String, dynamic>{
       'action': 'presentation_cmd',
@@ -4971,17 +5168,23 @@ class ConnectionService extends ChangeNotifier {
     await _stopKeepAliveService();
     await _security.clearPairedPc();
     await _prefsStorage.delete(key: 'global_ws_url');
+    await _prefsStorage.delete(key: 'global_host');
+    await _prefsStorage.delete(key: 'global_port');
+    await _prefsStorage.delete(key: 'transfer_port');
     await _prefsStorage.delete(key: 'boot_unlock_url');
     await _prefsStorage.delete(key: 'firebase_db_url');
     await _prefsStorage.delete(key: 'biometric_unlock_enrolled');
     await _prefsStorage.delete(key: 'transfer_key');
     await _prefsStorage.delete(key: 'cached_toggles');
+    await _prefsStorage.delete(key: 'pc_bt_mac');
+    await _prefsStorage.delete(key: 'pc_bt_name');
     try {
       await _nativeChannel.invokeMethod<bool>('clearTransferConfig');
     } catch (_) {}
     _pairedPc = null;
     _sharedKeyBytes = null;
     _activeLanIp = '';
+    _globalHost = '';
     _bootUnlockUrl = '';
     _bootMode = false;
     _unlockEnrolled = false;
@@ -4992,16 +5195,23 @@ class ConnectionService extends ChangeNotifier {
     _scopedCinemaToken = '';
     _scopedCinemaMediaId = '';
     _toggles = {};
+    _adaptiveAiSummary = {};
+    _phoneAiState = {};
+    _queuedSharedLink = null;
     _laptopWallpaperBytes = null;
     _laptopBatteryPercent = null;
     _laptopIsCharging = false;
     _laptopFiredChargeThresholds.clear();
     _laptopFiredDischargeThresholds.clear();
     _laptopLastChargingState = null;
+    _laptopBatterySeeded = false;
     _lastSyncedClipboardText = '';
     _lastSyncedClipboardImageBytes = null;
     _lastSyncDirection = '';
     _lastSentPhoneWallpaperSig = '';
+    _lastSentContactsSha = '';
+    _lastSentCallLogSha = '';
+    _lastContactsSyncAt = null;
     _transferKeyB64 = '';
     _globalWsUrl = '';
     _firebaseDbUrl = _defaultFirebaseDbUrl;
@@ -5033,6 +5243,28 @@ class ConnectionService extends ChangeNotifier {
         false,
         'Connection closed before power acknowledgement',
       ));
+    }
+    final pendingRoots = _pcFsRootsCompleter;
+    _pcFsRootsCompleter = null;
+    if (pendingRoots != null && !pendingRoots.isCompleted) {
+      pendingRoots.complete(const []);
+    }
+    for (final c in _pcFsListCompleters.values) {
+      if (!c.isCompleted) {
+        c.complete({'ok': false, 'items': const [], 'error': 'Connection closed'});
+      }
+    }
+    _pcFsListCompleters.clear();
+    for (final c in _pcFsThumbCompleters.values) {
+      if (!c.isCompleted) {
+        c.complete({'ok': false, 'error': 'Connection closed'});
+      }
+    }
+    _pcFsThumbCompleters.clear();
+    final pendingEnroll = _unlockEnrollCompleter;
+    _unlockEnrollCompleter = null;
+    if (pendingEnroll != null && !pendingEnroll.isCompleted) {
+      pendingEnroll.complete({'ok': false, 'message': 'Connection closed'});
     }
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
@@ -5168,6 +5400,10 @@ class ConnectionService extends ChangeNotifier {
   }
 
   Future<bool> _awaitHandshake() async {
+    if (_channel == null || _handshakeCompleter == null) {
+      _clearPending();
+      return false;
+    }
     try {
       final ok = await _handshakeCompleter!.future.timeout(
         const Duration(seconds: 7),
@@ -5245,8 +5481,33 @@ class ConnectionService extends ChangeNotifier {
         packet: packet,
         aadText: _deviceId!,
       );
-      await _security.savePairedPc(_pendingPairedPc!);
-      _pairedPc = _pendingPairedPc;
+      if (welcome['server_time'] is num) {
+        _security.updateServerTime((welcome['server_time'] as num).toInt());
+      }
+      var initialPc = _pendingPairedPc!;
+      if (welcome['local_ips'] is List) {
+        final mergedIps = <String>[];
+        for (final item in welcome['local_ips'] as List) {
+          final s = item.toString().trim();
+          if (s.isNotEmpty && !mergedIps.contains(s)) mergedIps.add(s);
+        }
+        for (final s in initialPc.localIps) {
+          if (s.isNotEmpty && !mergedIps.contains(s)) mergedIps.add(s);
+        }
+        initialPc = PairedPcInfo(
+          pcId: initialPc.pcId,
+          pcName: (welcome['pc_name'] ?? initialPc.pcName).toString(),
+          ip: mergedIps.contains(initialPc.ip)
+              ? initialPc.ip
+              : (mergedIps.isNotEmpty ? mergedIps.first : initialPc.ip),
+          localIps: mergedIps,
+          port: initialPc.port,
+          fingerprint: initialPc.fingerprint,
+          sharedKeyB64: initialPc.sharedKeyB64,
+        );
+      }
+      await _security.savePairedPc(initialPc);
+      _pairedPc = initialPc;
       _sharedKeyBytes = _pendingSharedKey;
       _clearPending();
       _applyToggles(welcome['toggles']);
@@ -5256,12 +5517,6 @@ class ConnectionService extends ChangeNotifier {
         _pcLocked = welcome['pc_locked'] == true;
       }
       unawaited(_applyPcBluetoothFromHandshake(welcome));
-      if (welcome['local_ips'] is List) {
-        unawaited(_applyDeviceGatewayMetadata({
-          'local_ips': welcome['local_ips'],
-          'pc_name': welcome['pc_name'],
-        }));
-      }
       _connectionMode = (welcome['mode'] as String?) ?? _connectionMode;
       await _applyTransferHandshake(welcome);
       _status = ConnectionStatus.online;
@@ -5270,6 +5525,9 @@ class ConnectionService extends ChangeNotifier {
       _bootMode = false;
       _lastServerActivity = DateTime.now();
       _lastSentPhoneWallpaperSig = '';
+      unawaited(
+        _nativeChannel.invokeMethod<bool>('clearSentIconCache').catchError((_) => false),
+      );
       final modeLabel =
           _connectionMode == 'global' ? 'Cloud • Encrypted' : 'LAN • Encrypted';
       _statusMessage = '${_pairedPc!.pcName} online ($modeLabel)';
@@ -5311,6 +5569,19 @@ class ConnectionService extends ChangeNotifier {
         _reconnectTimer?.cancel();
         _reconnectTimer = null;
         _rateLimitedUntil = null;
+        _stopFirebaseDeviceWatch();
+        unawaited(_stopKeepAliveService());
+        _lastContactsSyncAt = null;
+        _lastSentContactsSha = '';
+        _lastSentCallLogSha = '';
+        _adaptiveAiSummary = {};
+        _phoneAiState = {};
+        _queuedSharedLink = null;
+        unawaited(_prefsStorage.delete(key: 'global_host'));
+        unawaited(_prefsStorage.delete(key: 'global_port'));
+        unawaited(_prefsStorage.delete(key: 'transfer_port'));
+        unawaited(_prefsStorage.delete(key: 'pc_bt_mac'));
+        unawaited(_prefsStorage.delete(key: 'pc_bt_name'));
         _statusMessage = 'Unpaired on PC — Scan QR to reconnect';
         notifyListeners();
         return;
@@ -5345,6 +5616,9 @@ class ConnectionService extends ChangeNotifier {
         packet: packet,
         aadText: _deviceId!,
       );
+      if (ack['server_time'] is num) {
+        _security.updateServerTime((ack['server_time'] as num).toInt());
+      }
       _applyToggles(ack['toggles']);
       _applyLaptopBattery(ack['laptop_battery']);
       _applyAdaptiveAiSync(ack['adaptive_ai']);
@@ -5366,6 +5640,9 @@ class ConnectionService extends ChangeNotifier {
       _bootMode = false;
       _lastServerActivity = DateTime.now();
       _lastSentPhoneWallpaperSig = '';
+      unawaited(
+        _nativeChannel.invokeMethod<bool>('clearSentIconCache').catchError((_) => false),
+      );
       final modeLabel =
           _connectionMode == 'global' ? 'Cloud • Encrypted' : 'LAN • Encrypted';
       _statusMessage = '${_pairedPc!.pcName} online ($modeLabel)';
@@ -5412,6 +5689,9 @@ class ConnectionService extends ChangeNotifier {
       final action = payload['action'] as String?;
 
       if (action == 'heartbeat_ack') {
+        if (payload['server_time'] is num) {
+          _security.updateServerTime((payload['server_time'] as num).toInt());
+        }
         var changed = false;
         final nextMode = (payload['mode'] as String?) ?? _connectionMode;
         if (nextMode != _connectionMode) {
@@ -6026,6 +6306,20 @@ class ConnectionService extends ChangeNotifier {
 
     // If server already delivered a real-time alert in the last 12s, avoid duplicate local alert.
     if (DateTime.now().millisecondsSinceEpoch - _lastServerLaptopAlertTs < 12000) {
+      return;
+    }
+
+    if (!_laptopBatterySeeded) {
+      _laptopBatterySeeded = true;
+      _laptopLastChargingState = charging;
+      if (charging) {
+        const chargeThresholds = [70, 80, 90, 100];
+        for (final th in chargeThresholds) {
+          if (pct >= th) _laptopFiredChargeThresholds.add(th);
+        }
+      } else if (pct <= 20) {
+        _laptopFiredDischargeThresholds.add(20);
+      }
       return;
     }
 

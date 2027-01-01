@@ -69,6 +69,19 @@ static void WipeWString(std::wstring& s) {
     }
 }
 
+static bool ReadExact(HANDLE hPipe, void* dst, DWORD totalBytes) {
+    BYTE* out = static_cast<BYTE*>(dst);
+    DWORD totalRead = 0;
+    while (totalRead < totalBytes) {
+        DWORD chunk = 0;
+        if (!ReadFile(hPipe, out + totalRead, totalBytes - totalRead, &chunk, nullptr) || chunk == 0) {
+            return false;
+        }
+        totalRead += chunk;
+    }
+    return true;
+}
+
 enum FIELD_IDS {
     FID_TILE_IMAGE = 0,
     FID_LARGE_TEXT = 1,
@@ -125,6 +138,13 @@ public:
         WipeWString(m_username);
         WipeWString(m_password);
         m_hasPendingUnlock = false;
+        LeaveCriticalSection(&m_cs);
+    }
+
+    void SetClearPendingCallback(void (*cb)(void*), void* ctx) {
+        EnterCriticalSection(&m_cs);
+        m_onClearPending = cb;
+        m_onClearPendingCtx = ctx;
         LeaveCriticalSection(&m_cs);
     }
 
@@ -372,8 +392,11 @@ public:
         WipeWString(m_username);
         WipeWString(m_password);
         m_hasPendingUnlock = false;
+        void (*clearCb)(void*) = m_onClearPending;
+        void* clearCtx = m_onClearPendingCtx;
 
         LeaveCriticalSection(&m_cs);
+        if (clearCb) clearCb(clearCtx);
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
         return S_OK;
     }
@@ -385,6 +408,13 @@ public:
         CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon
     ) override {
         ClearCredentials();
+        void (*clearCb)(void*) = nullptr;
+        void* clearCtx = nullptr;
+        EnterCriticalSection(&m_cs);
+        clearCb = m_onClearPending;
+        clearCtx = m_onClearPendingCtx;
+        LeaveCriticalSection(&m_cs);
+        if (clearCb) clearCb(clearCtx);
         if (ppszOptionalStatusText) *ppszOptionalStatusText = nullptr;
         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
         if (ntsStatus != 0) {
@@ -419,6 +449,8 @@ private:
     std::wstring m_username;
     std::wstring m_password;
     bool m_hasPendingUnlock = false;
+    void (*m_onClearPending)(void*) = nullptr;
+    void* m_onClearPendingCtx = nullptr;
 };
 
 // ============================================================
@@ -432,18 +464,40 @@ public:
         InitializeCriticalSection(&m_cs);
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_cred = new (std::nothrow) AllConnectCredential();
+        if (m_cred) {
+            m_cred->SetClearPendingCallback(&AllConnectProvider::OnClearPendingThunk, this);
+        }
     }
 
     ~AllConnectProvider() {
         StopPipeThread();
         if (m_pEvents) m_pEvents->Release();
-        if (m_cred) m_cred->Release();
+        if (m_cred) {
+            m_cred->SetClearPendingCallback(nullptr, nullptr);
+            m_cred->Release();
+        }
         if (m_stopEvent) CloseHandle(m_stopEvent);
         WipeWString(m_pendingDom);
         WipeWString(m_pendingUser);
         WipeWString(m_pendingPass);
         DeleteCriticalSection(&m_cs);
         DllRelease();
+    }
+
+    void ClearPendingCredentials() {
+        EnterCriticalSection(&m_cs);
+        WipeWString(m_pendingDom);
+        WipeWString(m_pendingUser);
+        WipeWString(m_pendingPass);
+        m_hasPendingUnlock = false;
+        m_pendingTick = 0;
+        LeaveCriticalSection(&m_cs);
+    }
+
+    static void OnClearPendingThunk(void* ctx) {
+        if (ctx) {
+            reinterpret_cast<AllConnectProvider*>(ctx)->ClearPendingCredentials();
+        }
     }
 
     // IUnknown
@@ -672,9 +726,7 @@ private:
             }
 
             AC_UNLOCK_PIPE_HEADER hdr = {};
-            DWORD readBytes = 0;
-            BOOL ok = ReadFile(hPipe, &hdr, sizeof(hdr), &readBytes, nullptr);
-            if (ok && readBytes == sizeof(hdr) &&
+            if (ReadExact(hPipe, &hdr, sizeof(hdr)) &&
                 hdr.magic == AC_UNLOCK_PIPE_MAGIC &&
                 hdr.version == AC_UNLOCK_PIPE_VER &&
                 hdr.domain_chars <= 512 &&
@@ -685,9 +737,7 @@ private:
                     (size_t)hdr.domain_chars + hdr.username_chars + hdr.password_chars;
                 const size_t payloadBytes = totalChars * sizeof(wchar_t);
                 std::vector<wchar_t> buf(totalChars, 0);
-                DWORD payloadRead = 0;
-                if (ReadFile(hPipe, buf.data(), (DWORD)payloadBytes, &payloadRead, nullptr) &&
-                    payloadRead == (DWORD)payloadBytes) {
+                if (ReadExact(hPipe, buf.data(), (DWORD)payloadBytes)) {
 
                     size_t pos = 0;
                     std::wstring dom(buf.data() + pos, hdr.domain_chars);

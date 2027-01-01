@@ -23,7 +23,9 @@ class _UpdatesScreenState extends State<UpdatesScreen>
     _checkInstallPerm();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final st = widget.updateService.stage;
-      if (st != UpdateStage.downloaded && st != UpdateStage.downloading) {
+      if (st != UpdateStage.downloaded &&
+          st != UpdateStage.downloading &&
+          st != UpdateStage.available) {
         widget.updateService.checkForUpdates();
       }
     });
@@ -210,7 +212,7 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        UpdateService.formatReleaseNotes(rel.changelog),
+                        rel.changelog,
                         style: TextStyle(
                           fontSize: 12.5,
                           color: p.textPrimary,
@@ -233,7 +235,9 @@ class _UpdatesScreenState extends State<UpdatesScreen>
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             Text(
-                              '$pct% • ${UpdateService.formatMb(u.downloadedBytes)} / ${UpdateService.formatMb(u.totalBytes)}',
+                              u.totalBytes > 0
+                                  ? '$pct% • ${UpdateService.formatMb(u.downloadedBytes)} / ${UpdateService.formatMb(u.totalBytes)}'
+                                  : UpdateService.formatMb(u.downloadedBytes),
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,

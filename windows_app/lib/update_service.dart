@@ -44,7 +44,7 @@ class WindowsUpdateService extends ChangeNotifier {
   // 1-line edit if repository changes later
   static const String githubOwner = 'akshay2255k';
   static const String githubRepo = 'All-Connect';
-  static const String currentVersion = '1.3.8';
+  static const String currentVersion = '1.3.9';
   static const int _minExeBytes = 5 * 1024 * 1024;
 
   /// Strips raw Markdown/HTML formatting so release notes look native inside Flutter UI.
@@ -99,6 +99,9 @@ class WindowsUpdateService extends ChangeNotifier {
   WindowsReleaseInfo? _latestRelease;
   String _statusMessage = 'Click Check for Updates to check GitHub Releases.';
   String _downloadedFilePath = '';
+  String _verifiedFilePath = '';
+  String _verifiedExpectedSha = '';
+  bool _checksumVerified = false;
   int _downloadedBytes = 0;
   int _totalBytes = 0;
   double _speedBytesPerSec = 0.0;
@@ -174,7 +177,10 @@ class WindowsUpdateService extends ChangeNotifier {
       req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
       req.headers.set(HttpHeaders.userAgentHeader, 'AllConnect-Windows/$currentVersion');
       final resp = await req.close().timeout(const Duration(seconds: 12));
-      final body = await resp.transform(utf8.decoder).join();
+      final body = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
 
       if (resp.statusCode == 404) {
         _latestRelease = null;
@@ -283,16 +289,22 @@ class WindowsUpdateService extends ChangeNotifier {
       _statusMessage = 'Update ${_latestRelease!.version} is ready to download.';
       notifyListeners();
     } on SocketException {
-      _stage = WindowsUpdateStage.error;
-      _statusMessage = 'No internet connection. Check network and retry.';
+      if (_stage != WindowsUpdateStage.downloaded) {
+        _stage = WindowsUpdateStage.error;
+        _statusMessage = 'No internet connection. Check network and retry.';
+      }
       notifyListeners();
     } on TimeoutException {
-      _stage = WindowsUpdateStage.error;
-      _statusMessage = 'Update check timed out. Please retry.';
+      if (_stage != WindowsUpdateStage.downloaded) {
+        _stage = WindowsUpdateStage.error;
+        _statusMessage = 'Update check timed out. Please retry.';
+      }
       notifyListeners();
     } catch (e) {
-      _stage = WindowsUpdateStage.error;
-      _statusMessage = 'Could not check updates: $e';
+      if (_stage != WindowsUpdateStage.downloaded) {
+        _stage = WindowsUpdateStage.error;
+        _statusMessage = 'Could not check updates: $e';
+      }
       notifyListeners();
     } finally {
       client.close(force: true);
@@ -325,17 +337,12 @@ class WindowsUpdateService extends ChangeNotifier {
     }
   }
 
-  static Future<String?> _computeWindowsSha256(File file) async {
-    final proc = await Process.run('certutil', ['-hashfile', file.path, 'SHA256']);
-    if (proc.exitCode != 0) return null;
-    final out = proc.stdout.toString().replaceAll('\r\n', '\n');
-    for (final line in out.split('\n')) {
-      final cleaned = line.replaceAll(' ', '').trim();
-      if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(cleaned)) {
-        return cleaned.toLowerCase();
-      }
+  static Future<String> _computeSha256(File file) async {
+    final hasher = _PureDartSha256();
+    await for (final chunk in file.openRead()) {
+      hasher.add(chunk);
     }
-    return null;
+    return hasher.digestHex();
   }
 
   Future<String?> _fetchExpectedSha256(WindowsReleaseInfo release) async {
@@ -348,7 +355,10 @@ class WindowsUpdateService extends ChangeNotifier {
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         throw HttpException('Checksum download failed (HTTP ${resp.statusCode})');
       }
-      final body = await resp.transform(utf8.decoder).join();
+      final body = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
       return parseExpectedSha256(body, release.assetName);
     } finally {
       client.close(force: true);
@@ -365,13 +375,18 @@ class WindowsUpdateService extends ChangeNotifier {
     _totalBytes = release.assetSizeBytes;
     _speedBytesPerSec = 0.0;
     _downloadedFilePath = '';
+    _verifiedFilePath = '';
+    _verifiedExpectedSha = '';
+    _checksumVerified = false;
     _stage = WindowsUpdateStage.downloading;
     _statusMessage = 'Starting download...';
     notifyListeners();
 
     IOSink? sink;
     File? partFile;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..autoUncompress = false;
     _activeClient = client;
 
     try {
@@ -381,7 +396,10 @@ class WindowsUpdateService extends ChangeNotifier {
         await updateDir.create(recursive: true);
       }
 
-      final safeName = release.assetName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      var safeName = release.assetName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      if (safeName.isEmpty || safeName == '.' || safeName == '..' || !safeName.toLowerCase().endsWith('.exe')) {
+        safeName = 'AllConnect-Setup-${release.version.replaceAll(RegExp(r"[^A-Za-z0-9._-]"), "_")}.exe';
+      }
       final outFile = File('${updateDir.path}${Platform.pathSeparator}$safeName');
       partFile = File('${outFile.path}.part');
       if (await outFile.exists()) {
@@ -440,6 +458,8 @@ class WindowsUpdateService extends ChangeNotifier {
         throw const FormatException('Downloaded file is not a valid Windows executable.');
       }
 
+      var verifiedSha = '';
+      var isVerified = false;
       if (release.checksumUrl.isNotEmpty) {
         _statusMessage = 'Verifying SHA-256 checksum...';
         notifyListeners();
@@ -447,20 +467,27 @@ class WindowsUpdateService extends ChangeNotifier {
         if (expectedSha == null) {
           throw const FormatException('Installer checksum missing from SHA256SUMS.txt.');
         }
-        final actualSha = await _computeWindowsSha256(partFile);
+        final actualSha = await _computeSha256(partFile);
         if (actualSha != expectedSha) {
           throw const FormatException('Installer SHA-256 verification failed. Please retry.');
         }
+        verifiedSha = expectedSha;
+        isVerified = true;
       }
 
       await partFile.rename(outFile.path);
       partFile = null;
 
       _downloadedFilePath = outFile.path;
+      _verifiedFilePath = outFile.path;
+      _verifiedExpectedSha = verifiedSha;
+      _checksumVerified = isVerified;
       _totalBytes = size;
       _downloadedBytes = size;
       _stage = WindowsUpdateStage.downloaded;
-      _statusMessage = 'Download & SHA-256 verified. Ready to install & restart.';
+      _statusMessage = isVerified
+          ? 'Download & SHA-256 verified. Ready to install & restart.'
+          : 'Download complete (no checksum file attached). Ready to install & restart.';
       notifyListeners();
     } on _WinDownloadCancelled {
       try {
@@ -502,20 +529,40 @@ class WindowsUpdateService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<String?> installAndRestart() async {
+  Future<String?> installAndRestart({
+    Future<void> Function()? onBeforeRestart,
+  }) async {
     if (_downloadedFilePath.isEmpty) {
       return 'Download the installer first.';
     }
     final file = File(_downloadedFilePath);
-    if (!await file.exists() || await file.length() <= 0) {
-      return 'Installer file is missing. Please re-download.';
+    if (!await file.exists() || await file.length() <= _minExeBytes) {
+      return 'Installer file is missing or incomplete. Please re-download.';
+    }
+    if (!await _hasPeHeader(file)) {
+      return 'Installer file failed PE header validation. Please re-download.';
+    }
+    if (_checksumVerified &&
+        _verifiedFilePath == _downloadedFilePath &&
+        _verifiedExpectedSha.isNotEmpty) {
+      final actualSha = await _computeSha256(file);
+      if (actualSha != _verifiedExpectedSha) {
+        return 'Installer checksum mismatch detected. Please re-download.';
+      }
     }
     try {
+      if (onBeforeRestart != null) {
+        try {
+          await onBeforeRestart();
+        } catch (_) {}
+      }
       final escaped = _downloadedFilePath.replaceAll("'", "''");
       final res = await Process.run(
         'powershell',
         [
           '-NoProfile',
+          '-WindowStyle',
+          'Hidden',
           '-Command',
           "Start-Process -FilePath '$escaped' -Verb RunAs",
         ],
@@ -532,4 +579,120 @@ class WindowsUpdateService extends ChangeNotifier {
 
 class _WinDownloadCancelled implements Exception {
   const _WinDownloadCancelled();
+}
+
+/// Compact pure-Dart FIPS 180-4 SHA-256 streaming hasher (no external certutil LOLBin).
+class _PureDartSha256 {
+  static const List<int> _k = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+
+  int _h0 = 0x6a09e667;
+  int _h1 = 0xbb67ae85;
+  int _h2 = 0x3c6ef372;
+  int _h3 = 0xa54ff53a;
+  int _h4 = 0x510e527f;
+  int _h5 = 0x9b05688c;
+  int _h6 = 0x1f83d9ab;
+  int _h7 = 0x5be0cd19;
+
+  final Uint8List _buffer = Uint8List(64);
+  final List<int> _w = List<int>.filled(64, 0);
+  int _bufLen = 0;
+  int _totalBytes = 0;
+
+  static int _rotr(int x, int n) => ((x >>> n) | ((x << (32 - n)) & 0xffffffff)) & 0xffffffff;
+
+  void add(List<int> data) {
+    var offset = 0;
+    _totalBytes += data.length;
+    while (offset < data.length) {
+      final take = (64 - _bufLen).clamp(0, data.length - offset);
+      _buffer.setRange(_bufLen, _bufLen + take, data, offset);
+      _bufLen += take;
+      offset += take;
+      if (_bufLen == 64) {
+        _compress();
+        _bufLen = 0;
+      }
+    }
+  }
+
+  void _compress() {
+    for (var i = 0; i < 16; i++) {
+      final j = i * 4;
+      _w[i] = ((_buffer[j] << 24) |
+              (_buffer[j + 1] << 16) |
+              (_buffer[j + 2] << 8) |
+              _buffer[j + 3]) &
+          0xffffffff;
+    }
+    for (var i = 16; i < 64; i++) {
+      final s0 = _rotr(_w[i - 15], 7) ^ _rotr(_w[i - 15], 18) ^ (_w[i - 15] >>> 3);
+      final s1 = _rotr(_w[i - 2], 17) ^ _rotr(_w[i - 2], 19) ^ (_w[i - 2] >>> 10);
+      _w[i] = (_w[i - 16] + s0 + _w[i - 7] + s1) & 0xffffffff;
+    }
+    var a = _h0, b = _h1, c = _h2, d = _h3, e = _h4, f = _h5, g = _h6, h = _h7;
+    for (var i = 0; i < 64; i++) {
+      final s1 = _rotr(e, 6) ^ _rotr(e, 11) ^ _rotr(e, 25);
+      final ch = (e & f) ^ ((~e & 0xffffffff) & g);
+      final temp1 = (h + s1 + ch + _k[i] + _w[i]) & 0xffffffff;
+      final s0 = _rotr(a, 2) ^ _rotr(a, 13) ^ _rotr(a, 22);
+      final maj = (a & b) ^ (a & c) ^ (b & c);
+      final temp2 = (s0 + maj) & 0xffffffff;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) & 0xffffffff;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) & 0xffffffff;
+    }
+    _h0 = (_h0 + a) & 0xffffffff;
+    _h1 = (_h1 + b) & 0xffffffff;
+    _h2 = (_h2 + c) & 0xffffffff;
+    _h3 = (_h3 + d) & 0xffffffff;
+    _h4 = (_h4 + e) & 0xffffffff;
+    _h5 = (_h5 + f) & 0xffffffff;
+    _h6 = (_h6 + g) & 0xffffffff;
+    _h7 = (_h7 + h) & 0xffffffff;
+  }
+
+  String digestHex() {
+    final bitLen = _totalBytes * 8;
+    add(const [0x80]);
+    if (_bufLen > 56) {
+      while (_bufLen < 64) {
+        _buffer[_bufLen++] = 0;
+      }
+      _compress();
+      _bufLen = 0;
+    }
+    while (_bufLen < 56) {
+      _buffer[_bufLen++] = 0;
+    }
+    final high = (bitLen ~/ 0x100000000) & 0xffffffff;
+    final low = bitLen & 0xffffffff;
+    _buffer[56] = (high >>> 24) & 0xff;
+    _buffer[57] = (high >>> 16) & 0xff;
+    _buffer[58] = (high >>> 8) & 0xff;
+    _buffer[59] = high & 0xff;
+    _buffer[60] = (low >>> 24) & 0xff;
+    _buffer[61] = (low >>> 16) & 0xff;
+    _buffer[62] = (low >>> 8) & 0xff;
+    _buffer[63] = low & 0xff;
+    _compress();
+
+    String hex8(int v) => v.toRadixString(16).padLeft(8, '0');
+    return '${hex8(_h0)}${hex8(_h1)}${hex8(_h2)}${hex8(_h3)}'
+        '${hex8(_h4)}${hex8(_h5)}${hex8(_h6)}${hex8(_h7)}';
+  }
 }

@@ -377,7 +377,8 @@ class PhoneCameraService : Service() {
                         if (cameraDevice == camera) {
                             cameraDevice = null
                             isStreaming = false
-                            notifyStatus(false, currentLens, false, "Phone camera disconnected")
+                            stopCameraPipeline("Phone camera disconnected")
+                            stopSelf()
                         }
                     }
 
@@ -386,7 +387,8 @@ class PhoneCameraService : Service() {
                         if (cameraDevice == camera) {
                             cameraDevice = null
                             isStreaming = false
-                            notifyStatus(false, currentLens, false, "Camera error ($error)")
+                            stopCameraPipeline("Camera error ($error)")
+                            stopSelf()
                         }
                     }
                 }, handler)

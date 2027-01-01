@@ -29,12 +29,17 @@ class _AdditionalFeaturesScreenState extends State<AdditionalFeaturesScreen> {
     if (refreshRemote && mounted) {
       setState(() => _loading = true);
     }
-    final packs = await MobilePackStore.loadPacks(refreshRemote: refreshRemote);
-    if (!mounted) return;
-    setState(() {
-      _packs = packs;
-      _loading = false;
-    });
+    try {
+      final packs = await MobilePackStore.loadPacks(refreshRemote: refreshRemote);
+      if (!mounted) return;
+      setState(() {
+        _packs = packs;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
+    }
   }
 
   Future<void> _openDetail(MobileFeaturePack pack) async {
@@ -189,13 +194,11 @@ class _MobilePackTile extends StatelessWidget {
         ? 'Update Available'
         : (pack.downloaded ? 'Active' : 'Available');
     return LiquidGlassCard(
+      onTap: onTap,
       padding: const EdgeInsets.all(14),
       borderRadius: 16,
       borderOverride: accent.withValues(alpha: pack.downloaded ? 0.45 : 0.30),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: onTap,
-        child: Row(
+      child: Row(
           children: [
             Container(
               width: 44,
@@ -230,7 +233,6 @@ class _MobilePackTile extends StatelessWidget {
             Icon(Icons.chevron_right_rounded, color: p.textSecondary),
           ],
         ),
-      ),
     );
   }
 }
@@ -301,7 +303,9 @@ class _FeaturePackDetailScreenState extends State<_FeaturePackDetailScreen> {
       if (!mounted) return;
       final freedLabel = freed < 1024
           ? '$freed B'
-          : '${(freed / 1024).toStringAsFixed(1)} KB';
+          : freed < 1024 * 1024
+              ? '${(freed / 1024).toStringAsFixed(1)} KB'
+              : '${(freed / (1024 * 1024)).toStringAsFixed(1)} MB';
       setState(() {
         _pack = updated;
         _progress = 0.0;

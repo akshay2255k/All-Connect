@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import inspect
 import json
@@ -186,10 +187,14 @@ class PluginLoader:
         return candidate if candidate.is_dir() else None
 
     def _safe_child_file(self, pack_dir: Path, rel_name: str) -> Path | None:
-        if not rel_name or "/" in rel_name.replace("\\", "/") and ".." in rel_name:
+        if not rel_name or (".." in rel_name.replace("\\", "/").split("/")):
+            return None
+        candidate = pack_dir / rel_name
+        # Check symlink BEFORE calling .resolve() so symlinks pointing outside cannot slip through
+        if candidate.is_symlink():
             return None
         root_resolved = pack_dir.resolve()
-        target = (pack_dir / rel_name).resolve()
+        target = candidate.resolve()
         if not target.is_relative_to(root_resolved):
             return None
         if target.is_symlink() or not target.is_file():
@@ -325,8 +330,8 @@ class PluginLoader:
                     for op_name, fn in declared_ops.items():
                         if callable(fn) and str(op_name).strip():
                             clean_op = str(op_name).strip()
-                            ops[clean_op] = fn
-                            _register_action(clean_op, fn)
+                            if _register_action(clean_op, fn):
+                                ops[clean_op] = fn
             except Exception as exc:
                 for act in newly_registered:
                     self._direct_routes.pop(act, None)
@@ -444,9 +449,12 @@ class PluginLoader:
         req: dict[str, Any],
     ) -> dict[str, Any]:
         try:
-            result = handler(req)
-            if inspect.isawaitable(result):
-                result = await result
+            if inspect.iscoroutinefunction(handler):
+                result = await handler(req)
+            else:
+                result = await asyncio.to_thread(handler, req)
+                if inspect.isawaitable(result):
+                    result = await result
             if isinstance(result, dict):
                 return result
             return {"ok": True, "result": result}

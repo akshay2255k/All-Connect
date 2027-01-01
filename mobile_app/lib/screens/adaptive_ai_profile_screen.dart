@@ -25,10 +25,14 @@ class _AdaptiveAiProfileScreenState extends State<AdaptiveAiProfileScreen> {
   }
 
   Future<void> _rescan() async {
+    if (_scanning) return;
     setState(() => _scanning = true);
-    await widget.connection.refreshDeviceCapabilities();
-    await widget.connection.refreshPhoneAiState();
-    if (mounted) setState(() => _scanning = false);
+    try {
+      await widget.connection.refreshDeviceCapabilities();
+      await widget.connection.refreshPhoneAiState();
+    } finally {
+      if (mounted) setState(() => _scanning = false);
+    }
   }
 
   @override
@@ -166,9 +170,17 @@ class _AdaptiveAiProfileScreenState extends State<AdaptiveAiProfileScreen> {
                           ButtonSegment(value: 'performance', label: Text('Perf')),
                         ],
                         selected: {
-                          perfAuto
-                              ? widget.connection.effectivePerformanceMode
-                              : widget.connection.manualPerformanceMode,
+                          const {'quiet', 'balanced', 'performance'}.contains(
+                            (perfAuto
+                                    ? widget.connection.effectivePerformanceMode
+                                    : widget.connection.manualPerformanceMode)
+                                .toLowerCase(),
+                          )
+                              ? (perfAuto
+                                      ? widget.connection.effectivePerformanceMode
+                                      : widget.connection.manualPerformanceMode)
+                                  .toLowerCase()
+                              : 'balanced',
                         },
                         onSelectionChanged: (sel) {
                           if (sel.isNotEmpty) {

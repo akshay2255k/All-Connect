@@ -605,13 +605,14 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             }
             return
         }
+        // Always inspect CATEGORY_CALL & dialer ongoing notifications BEFORE bg_notif_otp exit
+        // so caller-ID extraction still works when notification mirroring is toggled OFF!
+        handleCallNotificationIfMatch(applicationContext, sbn)
         if (!AppPowerState.isBgPrefEnabled(applicationContext, "bg_notif_otp")) {
             return
         }
 
         val parsed = parseNotification(sbn)
-        // Inspect CATEGORY_CALL & dialer ongoing notifications BEFORE skipping ongoing flags!
-        handleCallNotificationIfMatch(applicationContext, sbn)
         if (parsed == null) return
         val notification = sbn.notification ?: return
         val flags = notification.flags

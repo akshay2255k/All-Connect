@@ -182,6 +182,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   List<_QuickActionItem> _orderedQuickActions = List.of(_quickActions);
   bool _organizeMode = false;
   String? _draggingId;
+  DateTime? _lastMoveAt;
+  String? _lastMoveTargetId;
 
   @override
   void initState() {
@@ -279,9 +281,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _moveQuickAction(String fromId, String toId) {
     if (fromId == toId) return;
+    final now = DateTime.now();
+    if (_lastMoveTargetId == toId &&
+        _lastMoveAt != null &&
+        now.difference(_lastMoveAt!).inMilliseconds < 180) {
+      return;
+    }
     final fromIdx = _orderedQuickActions.indexWhere((e) => e.id == fromId);
     final toIdx = _orderedQuickActions.indexWhere((e) => e.id == toId);
     if (fromIdx < 0 || toIdx < 0) return;
+    _lastMoveTargetId = toId;
+    _lastMoveAt = now;
     setState(() {
       final item = _orderedQuickActions.removeAt(fromIdx);
       _orderedQuickActions.insert(toIdx, item);
@@ -366,6 +376,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _onQuickActionTap(_QuickActionItem item) {
     if (item.toggleKey == 'power_lock_control' && _connection.pairedPc != null) {
+      if (!_connection.isOnline) {
+        if (!_connection.bootUnlockReady) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Connect to your laptop first (Boot Unlock is not ready)'),
+              duration: Duration(seconds: 2),
+            ),
+          );
+          return;
+        }
+        showPowerSheet(context, _connection);
+        return;
+      }
+      if (!_connection.appServiceEnabled ||
+          _connection.toggles['power_lock_control'] != true) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Power & Lock Control is turned OFF in Feature Controller'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+        return;
+      }
       showPowerSheet(context, _connection);
       return;
     }
@@ -381,7 +414,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     if (item.actionId == 'photo_ocr') {
-      if (_connection.toggles['photo_ocr'] == false) {
+      if (_connection.toggles[item.toggleKey] != true) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Photo OCR is turned OFF in Feature Controller'),
@@ -399,7 +432,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     if (item.actionId == 'presentation_remote') {
-      if (_connection.toggles['presentation_remote'] == false) {
+      if (_connection.toggles[item.toggleKey] != true) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Presentation Remote is turned OFF in Feature Controller'),
@@ -698,21 +731,36 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ],
                 ),
                 const SizedBox(height: 8),
-                GridView.count(
-                  crossAxisCount: 2,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 12,
-                  childAspectRatio: 1.42,
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  children: _orderedQuickActions
-                      .where(
-                        (item) =>
-                            item.actionId != 'photo_ocr' ||
-                            _connection.isPhoneFeatureVisible('camera_tools'),
-                      )
-                      .map((item) => _buildDraggableQuickActionCard(item, isOnline))
-                      .toList(),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    const crossAxisSpacing = 12.0;
+                    const aspectRatio = 1.42;
+                    final tileWidth = (constraints.maxWidth - crossAxisSpacing) / 2;
+                    final tileHeight = tileWidth / aspectRatio;
+                    return GridView.count(
+                      crossAxisCount: 2,
+                      crossAxisSpacing: crossAxisSpacing,
+                      mainAxisSpacing: 12,
+                      childAspectRatio: aspectRatio,
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      children: _orderedQuickActions
+                          .where(
+                            (item) =>
+                                item.actionId != 'photo_ocr' ||
+                                _connection.isPhoneFeatureVisible('camera_tools'),
+                          )
+                          .map(
+                            (item) => _buildDraggableQuickActionCard(
+                              item,
+                              isOnline,
+                              tileWidth: tileWidth,
+                              tileHeight: tileHeight,
+                            ),
+                          )
+                          .toList(),
+                    );
+                  },
                 ),
                 const SizedBox(height: 12),
                 MobileDynamicSlotHost(
@@ -776,19 +824,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       '$verb ${transfer.currentIndex}/${transfer.totalFiles} • ${transfer.fileName}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
                       ),
                     ),
                   ),
                   const SizedBox(width: 8),
                   Text(
                     _formatDuration(transfer.elapsedSec),
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.bold,
-                      color: Colors.white70,
+                      color: p.textSecondary,
                     ),
                   ),
                 ],
@@ -1122,6 +1171,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 style: const TextStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.bold,
+                                  color: Colors.white,
                                   shadows: [
                                     Shadow(
                                       blurRadius: 6,
@@ -1359,14 +1409,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Widget _buildDraggableQuickActionCard(
     _QuickActionItem item,
-    bool isOnline,
-  ) {
+    bool isOnline, {
+    required double tileWidth,
+    required double tileHeight,
+  }) {
     final p = MobileGlassPalette.of(context);
     final tile = _buildQuickActionCard(item, isOnline);
 
     return DragTarget<String>(
       onWillAcceptWithDetails: (details) {
-        if (details.data != item.id) {
+        if (details.data != item.id && _draggingId == details.data) {
           HapticFeedback.selectionClick();
           _moveQuickAction(details.data, item.id);
         }
@@ -1388,17 +1440,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             hapticFeedbackOnStart: true,
             onDragStarted: () {
               HapticFeedback.heavyImpact();
+              _lastMoveAt = null;
+              _lastMoveTargetId = null;
               setState(() => _draggingId = item.id);
             },
             onDragEnd: (_) {
+              _lastMoveAt = null;
+              _lastMoveTargetId = null;
               setState(() => _draggingId = null);
               unawaited(_saveQuickActionsOrder());
             },
             feedback: Material(
               color: Colors.transparent,
               child: SizedBox(
-                width: (MediaQuery.of(context).size.width - 44) / 2,
-                height: 112,
+                width: tileWidth,
+                height: tileHeight,
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(22),
@@ -1440,7 +1496,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final isBeingDragged = _draggingId == item.id;
 
     return AnimatedLiquidButton(
-      onTap: _organizeMode ? null : () => _onQuickActionTap(item),
+      onTap: _organizeMode ? () {} : () => _onQuickActionTap(item),
       borderRadius: 22,
       enableBlur: false,
       tintOverride: p.glassFill,
@@ -1523,7 +1579,8 @@ class _SelfBoostQuickTile extends StatefulWidget {
   State<_SelfBoostQuickTile> createState() => _SelfBoostQuickTileState();
 }
 
-class _SelfBoostQuickTileState extends State<_SelfBoostQuickTile> {
+class _SelfBoostQuickTileState extends State<_SelfBoostQuickTile>
+    with WidgetsBindingObserver {
   static const MethodChannel _ch = MethodChannel('all_connect/native');
   bool _enabled = true;
   int _boostPct = 100;
@@ -1531,6 +1588,26 @@ class _SelfBoostQuickTileState extends State<_SelfBoostQuickTile> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    MobilePackStore.widgetStateTick.addListener(_onExternalBoostChanged);
+    unawaited(_refresh());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    MobilePackStore.widgetStateTick.removeListener(_onExternalBoostChanged);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refresh());
+    }
+  }
+
+  void _onExternalBoostChanged() {
     unawaited(_refresh());
   }
 

@@ -51,6 +51,10 @@ object VolumeBoosterEngine {
 
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
     private var registeredAudioManager: AudioManager? = null
+    @Volatile
+    private var lastPlaybackDebounceMs: Long = 0L
+    @Volatile
+    private var lastAttachedBoostKey: String = ""
 
     /**
      * Smooth perceptual loudness curve:
@@ -75,25 +79,30 @@ object VolumeBoosterEngine {
         currentEnabled = enabled
         currentBoostPercent = pct
         currentAiClarity = clarity
-        val activeEnh = enhancers.values.count {
-            try {
-                it.enabled
-            } catch (_: Exception) {
-                false
+        val activeEnh: Int
+        val activeDyn: Boolean
+        val activeBass: Boolean
+        synchronized(lock) {
+            activeEnh = enhancers.values.count {
+                try {
+                    it.enabled
+                } catch (_: Exception) {
+                    false
+                }
             }
-        }
-        val activeDyn = dynamics.values.any {
-            try {
-                it.enabled
-            } catch (_: Exception) {
-                false
+            activeDyn = dynamics.values.any {
+                try {
+                    it.enabled
+                } catch (_: Exception) {
+                    false
+                }
             }
-        }
-        val activeBass = bassBoosts.values.any {
-            try {
-                it.enabled
-            } catch (_: Exception) {
-                false
+            activeBass = bassBoosts.values.any {
+                try {
+                    it.enabled
+                } catch (_: Exception) {
+                    false
+                }
             }
         }
         return mapOf(
@@ -240,6 +249,7 @@ object VolumeBoosterEngine {
             "Boosting $clamped% (+${"%.1f".format(gainDb)} dB)" +
                 if (aiClarity) " • AI Clarity & Bass" else ""
         }
+        val attachedCount = synchronized(lock) { enhancers.size }
         return mapOf(
             "ok" to true,
             "enabled" to true,
@@ -248,7 +258,7 @@ object VolumeBoosterEngine {
             "ai_clarity" to aiClarity,
             "gain_db" to gainDb,
             "active" to true,
-            "attached_sessions" to enhancers.size,
+            "attached_sessions" to attachedCount,
             "message" to msg
         )
     }
@@ -273,7 +283,31 @@ object VolumeBoosterEngine {
     }
 
     private fun attachToSession(sessionId: Int, percent: Int, aiClarity: Boolean): Boolean {
-        val targetMb = percentToMillibels(percent)
+        // Strictly bypass media boost during active phone calls so call audio is never distorted
+        if (PhoneCallMonitor.isInCall()) {
+            enhancers[sessionId]?.let { le -> try { le.enabled = false } catch (_: Exception) {} }
+            dynamics[sessionId]?.let { dp -> try { dp.enabled = false } catch (_: Exception) {} }
+            bassBoosts[sessionId]?.let { bb -> try { bb.enabled = false } catch (_: Exception) {} }
+            return false
+        }
+        val boostKey = "$sessionId|$percent|$aiClarity"
+        val existingLe = enhancers[sessionId]
+        val existingDp = dynamics[sessionId]
+        // Avoid recreating LoudnessEnhancer on every playback config event when params haven't changed
+        if (sessionId == 0 && boostKey == lastAttachedBoostKey && (existingLe != null || existingDp != null)) {
+            try {
+                if (existingLe != null) existingLe.enabled = (percent > 100)
+                if (existingDp != null) existingDp.enabled = (aiClarity || percent > 100)
+            } catch (_: Exception) {
+            }
+            return true
+        }
+        val targetMb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && aiClarity) {
+            // Scale LoudnessEnhancer slightly conservatively when DynamicsProcessing is stacked
+            (percentToMillibels(percent) * 0.85).roundToInt().coerceIn(0, MAX_MILLIBELS)
+        } else {
+            percentToMillibels(percent)
+        }
         var enhancerReady = false
         for (attempt in 0..1) {
             try {
@@ -288,7 +322,7 @@ object VolumeBoosterEngine {
                 }
                 le.enabled = (percent > 100)
                 enhancerReady = (percent <= 100) || (le.enabled && le.hasControl())
-                if (percent > 100 && !enhancerReady) {
+                if (percent > 100 && !enhancerReady && attempt == 0 && boostKey != lastAttachedBoostKey) {
                     Log.w(TAG, "LoudnessEnhancer lacks control on session=$sessionId; retrying recreate")
                     enhancers.remove(sessionId)?.let { old -> try { old.release() } catch (_: Exception) {} }
                     continue
@@ -300,6 +334,9 @@ object VolumeBoosterEngine {
                     try { old.release() } catch (_: Exception) {}
                 }
             }
+        }
+        if (sessionId == 0 && enhancerReady) {
+            lastAttachedBoostKey = boostKey
         }
 
         var dynamicsReady = false
@@ -491,9 +528,18 @@ object VolumeBoosterEngine {
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val cb = object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+                val now = System.currentTimeMillis()
+                if (now - lastPlaybackDebounceMs < 500L) return
+                lastPlaybackDebounceMs = now
                 dspExecutor.execute {
                     synchronized(lock) {
                         if (!currentEnabled || (currentBoostPercent <= 100 && !currentAiClarity)) return@synchronized
+                        if (PhoneCallMonitor.isInCall()) {
+                            enhancers.values.forEach { try { it.enabled = false } catch (_: Exception) {} }
+                            dynamics.values.forEach { try { it.enabled = false } catch (_: Exception) {} }
+                            bassBoosts.values.forEach { try { it.enabled = false } catch (_: Exception) {} }
+                            return@synchronized
+                        }
                         attachToSession(0, currentBoostPercent, currentAiClarity)
                     }
                 }
@@ -549,6 +595,7 @@ object VolumeBoosterEngine {
                 }
             }
             bassBoosts.clear()
+            lastAttachedBoostKey = ""
         }
     }
 }

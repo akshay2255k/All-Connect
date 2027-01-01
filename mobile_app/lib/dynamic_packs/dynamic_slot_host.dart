@@ -68,23 +68,41 @@ class MobileDynamicSlotHost extends StatefulWidget {
 
 class _MobileDynamicSlotHostState extends State<MobileDynamicSlotHost> {
   List<MobileMountEntry> _entries = const [];
+  int _reloadGen = 0;
+
+  void _onWidgetStateChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     MobilePackStore.packStoreTick.addListener(_reload);
+    MobilePackStore.widgetStateTick.addListener(_onWidgetStateChanged);
     unawaited(_reload());
+  }
+
+  @override
+  void didUpdateWidget(covariant MobileDynamicSlotHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.slot != widget.slot) {
+      unawaited(_reload());
+    }
   }
 
   @override
   void dispose() {
     MobilePackStore.packStoreTick.removeListener(_reload);
+    MobilePackStore.widgetStateTick.removeListener(_onWidgetStateChanged);
     super.dispose();
   }
 
   Future<void> _reload() async {
+    final gen = ++_reloadGen;
     final entries = await MobilePackStore.getActiveMountsForSlot(widget.slot);
-    if (mounted) {
+    if (mounted && gen == _reloadGen) {
       setState(() => _entries = entries);
     }
   }
@@ -127,8 +145,12 @@ class _MobileDynamicSlotHostState extends State<MobileDynamicSlotHost> {
   Widget _buildDeclarativeNode(
     BuildContext context,
     Map<String, dynamic> node,
-    String packId,
-  ) {
+    String packId, {
+    int depth = 0,
+  }) {
+    if (depth > 5) {
+      return const SizedBox.shrink();
+    }
     final p = MobileGlassPalette.of(context);
     final type = (node['type'] ?? 'card').toString().toLowerCase();
     final label = (node['label'] ?? node['title'] ?? '').toString();
@@ -247,11 +269,20 @@ class _MobileDynamicSlotHostState extends State<MobileDynamicSlotHost> {
       case 'card':
       case 'section':
       default:
-        final kids = (node['children'] as List?)
-                ?.whereType<Map>()
-                .map((c) => _buildDeclarativeNode(context, Map<String, dynamic>.from(c), packId))
-                .toList() ??
-            const <Widget>[];
+        final kids = depth >= 5
+            ? const <Widget>[]
+            : (node['children'] as List?)
+                    ?.whereType<Map>()
+                    .map(
+                      (c) => _buildDeclarativeNode(
+                        context,
+                        Map<String, dynamic>.from(c),
+                        packId,
+                        depth: depth + 1,
+                      ),
+                    )
+                    .toList() ??
+                const <Widget>[];
         return LiquidGlassCard(
           onTap: action.isNotEmpty
               ? () => unawaited(
@@ -337,10 +368,25 @@ class _MobileAnimatedMountState extends State<_MobileAnimatedMount>
       vsync: this,
       duration: const Duration(milliseconds: 1600),
     );
-    if (widget.animation == 'glow' || widget.animation == 'pulse') {
+    _applyAnimation(widget.animation);
+  }
+
+  @override
+  void didUpdateWidget(covariant _MobileAnimatedMount oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _applyAnimation(widget.animation);
+    }
+  }
+
+  void _applyAnimation(String animation) {
+    _ctrl.stop();
+    if (animation == 'glow' || animation == 'pulse') {
       _ctrl.repeat(reverse: true);
-    } else if (widget.animation == 'slide' || widget.animation == 'scale') {
-      _ctrl.forward();
+    } else if (animation == 'slide' || animation == 'scale') {
+      _ctrl.forward(from: 0);
+    } else {
+      _ctrl.value = 0;
     }
   }
 

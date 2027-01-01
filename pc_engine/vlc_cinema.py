@@ -349,7 +349,15 @@ class VlcCinemaManager:
                 port=self.stream_port,
             )
 
+    def _cancel_active_video_tasks(self) -> None:
+        for _gen, bucket in list(self._active_video_tasks.items()):
+            for task in list(bucket):
+                if not task.done():
+                    task.cancel()
+        self._active_video_tasks.clear()
+
     async def stop(self) -> None:
+        self._cancel_active_video_tasks()
         await asyncio.to_thread(self.detach_phone)
         self.set_keep_awake(False)
         self._stop_keep_awake_worker()
@@ -363,6 +371,7 @@ class VlcCinemaManager:
         self._reset_media()
 
     def _reset_media(self) -> None:
+        self._cancel_active_video_tasks()
         self._token = ""
         self._media_id = ""
         self._current_file = None
@@ -709,6 +718,7 @@ class VlcCinemaManager:
             writer.write(data)
             await writer.drain()
 
+        headers_sent = False
         try:
             head_text = raw_head.decode("iso-8859-1", errors="replace")
             lines = head_text.split("\r\n")
@@ -729,14 +739,20 @@ class VlcCinemaManager:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
-            await self._dispatch_cinema_http(method, target, headers, write_fn)
+            async def _tracking_write_fn(data: bytes) -> None:
+                nonlocal headers_sent
+                headers_sent = True
+                await write_fn(data)
+
+            await self._dispatch_cinema_http(method, target, headers, _tracking_write_fn)
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             pass
         except Exception:
-            try:
-                await self._send_http_error(write_fn, 500, "Internal Server Error")
-            except Exception:
-                pass
+            if not headers_sent:
+                try:
+                    await self._send_http_error(write_fn, 500, "Internal Server Error")
+                except Exception:
+                    pass
         finally:
             try:
                 writer.close()

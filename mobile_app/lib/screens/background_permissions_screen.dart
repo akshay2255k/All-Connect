@@ -115,6 +115,9 @@ class _BackgroundSyncPermissionsScreenState
     final notifAccessOk = _perms['notificationAccess'] == true;
     final dndOk = _perms['dndAccess'] == true;
     final allFilesOk = _perms['allFilesAccess'] == true;
+    final smsOk = (_perms['readSms'] == true && _perms['sendSms'] == true) ||
+        (_perms['sms'] == true && _perms['sendSms'] != false);
+    final camMicOk = _perms['camera'] == true && _perms['microphone'] != false;
 
     final permItems = <_PermEntry>[
       _PermEntry('Notifications', 'Live connection status, transfers & camera approvals', Icons.notifications_active_rounded, notifOk, 'requestNotificationPermission'),
@@ -123,12 +126,12 @@ class _BackgroundSyncPermissionsScreenState
       _PermEntry('Accessibility (Auto-Copy)', 'Auto-copy text from WhatsApp & other apps', Icons.accessibility_new_rounded, accessOk, 'openAccessibilitySettings', optional: true),
       _PermEntry('Display Over Other Apps', 'Background clipboard helper overlay', Icons.layers_rounded, overlayOk, 'openOverlaySettings', optional: true),
       _PermEntry('Battery Unrestricted', 'Prevents OS from killing background sync when locked', Icons.battery_charging_full_rounded, batteryOk, 'requestBatteryExemption'),
-      _PermEntry('Auto-Start / Background Launch', oemGuide.isNotEmpty ? oemGuide : 'Recommended on $mfgLabel for auto-connect after reboot', Icons.rocket_launch_rounded, batteryOk, 'openAutoStartSettings', optional: true, customStatus: 'Open Settings'),
+      _PermEntry('Auto-Start / Background Launch', oemGuide.isNotEmpty ? oemGuide : 'Recommended on $mfgLabel for auto-connect after reboot', Icons.rocket_launch_rounded, false, 'openAutoStartSettings', optional: true, customStatus: 'Open Settings'),
       _PermEntry('All Files / Storage / Media', 'Browse phone storage & send large files over Wi-Fi/USB', Icons.folder_open_rounded, allFilesOk, 'openAllFilesAccessSettings'),
       _PermEntry('Phone, Calls & Call Logs', 'Incoming call popup caller ID & dialer sync', Icons.call_rounded, (_perms['phoneState'] == true) && (_perms['callLog'] == true), 'requestCompanionPermissions'),
       _PermEntry('Contacts', 'Resolve caller names on laptop incoming call popup', Icons.contacts_rounded, _perms['contacts'] == true, 'requestCompanionPermissions'),
-      _PermEntry('SMS & MMS Messages', 'Read & reply to SMS/MMS threads from laptop', Icons.sms_rounded, _perms['sms'] == true || _perms['readSms'] == true, 'requestCompanionPermissions'),
-      _PermEntry('Camera & Microphone', 'Use phone as Windows Virtual Camera after approval', Icons.videocam_rounded, _perms['camera'] == true, 'requestCompanionPermissions'),
+      _PermEntry('SMS & MMS Messages', 'Read & reply to SMS/MMS threads from laptop', Icons.sms_rounded, smsOk, 'requestCompanionPermissions'),
+      _PermEntry('Camera & Microphone', 'Use phone as Windows Virtual Camera after approval', Icons.videocam_rounded, camMicOk, 'requestCompanionPermissions'),
       _PermEntry('Bluetooth / Nearby Devices', 'Auto-pair, Instant BT Hotspot & laptop call audio', Icons.bluetooth_connected_rounded, _perms['bluetooth'] == true, 'requestCompanionPermissions'),
       _PermEntry('Do Not Disturb Control', 'Toggle phone DND from laptop quick bar', Icons.do_not_disturb_on_rounded, dndOk, 'openDndSettings', optional: true),
       _PermEntry('Install Unknown Apps', 'Install in-app APK updates seamlessly', Icons.system_update_rounded, _perms['installUnknownApps'] == true, 'openInstallUnknownAppsSettings', optional: true),
@@ -280,6 +283,30 @@ class _BackgroundSyncPermissionsScreenState
                         osGranted: notifAccessOk,
                         appEnabled: appEnabled,
                         onOpenSettings: widget.connection.openNotificationListenerSettings,
+                      ),
+                      Divider(height: 1, color: p.glassBorder.withValues(alpha: 0.3)),
+                      _bgToggle(
+                        p: p,
+                        icon: Icons.content_copy_rounded,
+                        title: 'Background Auto-Copy',
+                        subtitleActive: 'Active • Auto-copying clipboard & text helpers',
+                        subtitleInactive: 'Requires Accessibility (Auto-Copy)',
+                        prefKey: 'bg_auto_copy',
+                        osGranted: accessOk,
+                        appEnabled: appEnabled,
+                        onOpenSettings: widget.connection.openAccessibilitySettings,
+                      ),
+                      Divider(height: 1, color: p.glassBorder.withValues(alpha: 0.3)),
+                      _bgToggle(
+                        p: p,
+                        icon: Icons.touch_app_rounded,
+                        title: 'Remote Touch Control',
+                        subtitleActive: 'Active • Control phone screen from Windows',
+                        subtitleInactive: 'Requires Accessibility (Remote Touch)',
+                        prefKey: 'bg_remote_touch',
+                        osGranted: screenCtrlOk,
+                        appEnabled: appEnabled,
+                        onOpenSettings: widget.connection.openAccessibilitySettings,
                       ),
                     ],
                   ),

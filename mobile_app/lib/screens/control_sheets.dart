@@ -172,6 +172,12 @@ class _ClipboardSheetContent extends StatelessWidget {
                     child: Image.memory(
                       syncedImage,
                       fit: BoxFit.contain,
+                      errorBuilder: (_, _, _) => Center(
+                        child: Text(
+                          'Preview unavailable',
+                          style: TextStyle(color: p.textSecondary, fontSize: 12),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -293,10 +299,10 @@ Future<void> showMediaSheet(
             Container(
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: const Color(0xFF0B101B),
+                color: p.glassFill,
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.08),
+                  color: p.glassBorder,
                 ),
               ),
               child: Row(
@@ -366,6 +372,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
   bool _aiClarity = true;
   bool _loading = true;
   String _status = 'Standard (100%)';
+  int _applySeq = 0;
   Timer? _dragThrottleTimer;
 
   @override
@@ -423,6 +430,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
   }
 
   Future<void> _apply(double pct, bool clarity, {bool? enabled}) async {
+    final seq = ++_applySeq;
     final nextEnabled = enabled ?? _enabled;
     final rounded = pct.round().clamp(100, 900);
     setState(() {
@@ -437,7 +445,8 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
         'boost_percent': rounded,
         'ai_clarity': clarity,
       });
-      if (res is Map && mounted) {
+      if (seq != _applySeq || !mounted) return;
+      if (res is Map) {
         final msg = res['message']?.toString();
         if (res['ok'] == false) {
           setState(() => _status = msg ?? 'Boost failed on this device');
@@ -446,7 +455,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
         }
       }
     } catch (e) {
-      if (mounted) {
+      if (seq == _applySeq && mounted) {
         setState(() => _status = 'Boost error: $e');
       }
     }
@@ -551,7 +560,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                     activeTrackColor: accent,
                     thumbColor: accent,
                     overlayColor: accent.withValues(alpha: 0.2),
-                    inactiveTrackColor: Colors.white.withValues(alpha: 0.12),
+                    inactiveTrackColor: p.textSecondary.withValues(alpha: 0.22),
                     trackHeight: 5,
                   ),
                   child: Slider(
@@ -576,10 +585,10 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                         .map(
                           (t) => Text(
                             t,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.w600,
-                              color: Colors.white54,
+                              color: p.textSecondary,
                             ),
                           ),
                         )
@@ -620,7 +629,7 @@ class _PhoneSelfBoostCardState extends State<_PhoneSelfBoostCard> {
                       style: OutlinedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                         minimumSize: const Size(0, 32),
-                        side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
+                        side: BorderSide(color: p.glassBorder),
                       ),
                       onPressed: (!_enabled || _boostPct <= 100.0)
                           ? null
@@ -740,12 +749,41 @@ Future<void> showPowerSheet(
   ConnectionService connection,
 ) {
   final rootMessenger = ScaffoldMessenger.maybeOf(context);
-  void showPowerSnack(bool ok, String message) {
+  return showLiquidGlassBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    builder: (ctx) => _PowerSheetContent(
+      connection: connection,
+      rootMessenger: rootMessenger,
+    ),
+  );
+}
+
+class _PowerSheetContent extends StatefulWidget {
+  final ConnectionService connection;
+  final ScaffoldMessengerState? rootMessenger;
+
+  const _PowerSheetContent({
+    required this.connection,
+    required this.rootMessenger,
+  });
+
+  @override
+  State<_PowerSheetContent> createState() => _PowerSheetContentState();
+}
+
+class _PowerSheetContentState extends State<_PowerSheetContent> {
+  bool _busyUnlock = false;
+  bool _busyEnroll = false;
+  String _statusNote = '';
+  bool _statusOk = true;
+
+  void _showPowerSnack(bool ok, String message) {
     final text = message.trim().isNotEmpty
         ? message.trim()
         : (ok ? 'Command sent to laptop' : 'Laptop command failed');
-    rootMessenger?.hideCurrentSnackBar();
-    rootMessenger?.showSnackBar(
+    widget.rootMessenger?.hideCurrentSnackBar();
+    widget.rootMessenger?.showSnackBar(
       SnackBar(
         content: Text(text),
         backgroundColor:
@@ -755,16 +793,13 @@ Future<void> showPowerSheet(
     );
   }
 
-  Future<void> confirmAndRun({
-    required BuildContext sheetCtx,
-    required void Function(void Function()) setSheetState,
-    required void Function(bool ok, String msg) onFeedback,
+  Future<void> _confirmAndRun({
     required String title,
     required String message,
     required String command,
   }) async {
     final confirmed = await showDialog<bool>(
-      context: sheetCtx,
+      context: context,
       builder: (dialogCtx) => AlertDialog(
         title: Text(title),
         content: Text(message),
@@ -785,299 +820,297 @@ Future<void> showPowerSheet(
       ),
     );
     if (confirmed == true) {
-      final (ok, msg) = await connection.sendPowerCommand(command);
-      if (sheetCtx.mounted) {
-        setSheetState(() => onFeedback(ok, msg));
+      final (ok, msg) = await widget.connection.sendPowerCommand(command);
+      if (mounted) {
+        setState(() {
+          _statusOk = ok;
+          _statusNote = msg;
+        });
       }
-      showPowerSnack(ok, msg);
+      _showPowerSnack(ok, msg);
     }
   }
 
-  return showLiquidGlassBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    builder: (ctx) {
-      var busyUnlock = false;
-      var busyEnroll = false;
-      var statusNote = '';
-      var statusOk = true;
+  Future<void> _runUnlock() async {
+    if (_busyUnlock) return;
+    setState(() {
+      _busyUnlock = true;
+      _statusNote = 'Connecting to Unlock Service (Port 8769)...';
+      _statusOk = true;
+    });
+    try {
+      final (ok, msg) = await widget.connection.unlockPcWithBiometrics();
+      if (!mounted) return;
+      setState(() {
+        _statusNote = msg;
+        _statusOk = ok;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _statusNote = 'Unlock error: $e';
+        _statusOk = false;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _busyUnlock = false);
+      }
+    }
+  }
 
-      return ListenableBuilder(
-        listenable: connection,
-        builder: (ctx, _) => StatefulBuilder(
-        builder: (ctx, setSheetState) {
-          final isOnline = connection.isOnline;
-          final hasPaired = connection.pairedPc != null;
+  Future<void> _runEnroll() async {
+    if (_busyEnroll) return;
+    setState(() {
+      _busyEnroll = true;
+      _statusNote = 'Confirm enrollment prompt on your PC...';
+      _statusOk = true;
+    });
+    try {
+      final res = await widget.connection.enrollBiometricUnlock();
+      if (!mounted) return;
+      setState(() {
+        _statusOk = res['ok'] == true;
+        _statusNote = (res['message'] ?? 'Done').toString();
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _statusOk = false;
+        _statusNote = 'Enrollment error: $e';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _busyEnroll = false);
+      }
+    }
+  }
 
-          Future<void> runUnlock() async {
-            if (busyUnlock) return;
-            setSheetState(() {
-              busyUnlock = true;
-              statusNote = 'Connecting to Unlock Service (Port 8769)...';
-              statusOk = true;
-            });
-            final (ok, msg) = await connection.unlockPcWithBiometrics();
-            if (!ctx.mounted) return;
-            setSheetState(() {
-              busyUnlock = false;
-              statusNote = msg;
-              statusOk = ok;
-            });
-          }
+  @override
+  Widget build(BuildContext context) {
+    final connection = widget.connection;
+    return ListenableBuilder(
+      listenable: connection,
+      builder: (ctx, _) {
+        final p = MobileGlassPalette.of(ctx);
+        final isOnline = connection.isOnline;
+        final hasPaired = connection.pairedPc != null;
+        final canUnlockNow = connection.pcLocked || connection.bootUnlockReady;
+        final canTapLockOrUnlock =
+            (isOnline || connection.bootUnlockReady) && !(canUnlockNow && _busyUnlock);
 
-          Future<void> runEnroll() async {
-            if (busyEnroll) return;
-            setSheetState(() {
-              busyEnroll = true;
-              statusNote = 'Confirm enrollment prompt on your PC...';
-              statusOk = true;
-            });
-            final res = await connection.enrollBiometricUnlock();
-            if (!ctx.mounted) return;
-            setSheetState(() {
-              busyEnroll = false;
-              statusOk = res['ok'] == true;
-              statusNote = (res['message'] ?? 'Done').toString();
-            });
-          }
-
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: MobileGlassPalette.of(ctx).glassBorder,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: p.glassBorder,
+                  borderRadius: BorderRadius.circular(10),
                 ),
-                const SizedBox(height: 16),
-                const Row(
-                  children: [
-                    Icon(Icons.power_settings_new_rounded, color: Color(0xFF00D2B8)),
-                    SizedBox(width: 10),
-                    Text(
-                      'Power & Lock Control',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                SizedBox(
-                  width: double.infinity,
-                  height: 50,
-                  child: FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFF00D2B8),
-                      foregroundColor: const Color(0xFF0B101B),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
-                    onPressed: hasPaired && !busyUnlock ? runUnlock : null,
-                    icon: busyUnlock
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Color(0xFF0B101B),
-                            ),
-                          )
-                        : const Icon(Icons.fingerprint_rounded, size: 22),
-                    label: Text(
-                      busyUnlock
-                          ? 'Authenticating...'
-                          : 'Unlock Laptop (Fingerprint)',
-                      style: const TextStyle(fontWeight: FontWeight.w800),
-                    ),
-                  ),
-                ),
-                if (!connection.unlockEnrolled) ...[
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: isOnline && !busyEnroll ? runEnroll : null,
-                      icon: const Icon(Icons.verified_user_rounded, size: 17),
-                      label: Text(
-                        busyEnroll
-                            ? 'Waiting for PC approval...'
-                            : 'Enroll Phone for Boot/Lock Unlock',
-                        style: const TextStyle(fontSize: 12.5),
-                      ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  const Icon(Icons.power_settings_new_rounded, color: Color(0xFF00D2B8)),
+                  const SizedBox(width: 10),
+                  Text(
+                    'Power & Lock Control',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                      color: p.textPrimary,
                     ),
                   ),
                 ],
-                if (statusNote.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                    decoration: BoxDecoration(
-                      color: (statusOk
-                              ? const Color(0xFF00D2B8)
-                              : const Color(0xFFEF4444))
-                          .withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: (statusOk
-                                ? const Color(0xFF00D2B8)
-                                : const Color(0xFFEF4444))
-                            .withValues(alpha: 0.4),
-                      ),
-                    ),
-                    child: Text(
-                      statusNote,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: statusOk ? const Color(0xFF00D2B8) : const Color(0xFFFCA5A5),
-                        fontWeight: FontWeight.w600,
-                      ),
+              ),
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                height: 50,
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF00D2B8),
+                    foregroundColor: const Color(0xFF0B101B),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
                     ),
                   ),
-                ],
-                const SizedBox(height: 14),
-                Builder(
-                  builder: (_) {
-                    final canUnlockNow =
-                        connection.pcLocked || connection.bootUnlockReady;
-                    final canTapLockOrUnlock =
-                        isOnline || connection.bootUnlockReady;
-                    return GridView.count(
-                      crossAxisCount: 2,
-                      crossAxisSpacing: 12,
-                      mainAxisSpacing: 12,
-                      childAspectRatio: 1.9,
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      children: [
-                        IgnorePointer(
-                          ignoring: !canTapLockOrUnlock,
-                          child: Opacity(
-                            opacity: canTapLockOrUnlock ? 1.0 : 0.42,
-                            child: _PowerActionTile(
-                              icon: canUnlockNow
-                                  ? Icons.lock_open_rounded
-                                  : Icons.lock_rounded,
-                              label:
-                                  canUnlockNow ? 'Unlock Screen' : 'Lock Screen',
-                              accent: const Color(0xFF00D2B8),
-                              onTap: () async {
-                                Navigator.of(ctx).pop();
-                                final (ok, msg) = canUnlockNow
-                                    ? await connection.unlockPcWithBiometrics()
-                                    : await connection.sendPowerCommand('lock');
-                                showPowerSnack(ok, msg);
-                              },
-                            ),
+                  onPressed: hasPaired && !_busyUnlock ? _runUnlock : null,
+                  icon: _busyUnlock
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Color(0xFF0B101B),
                           ),
-                        ),
-                        IgnorePointer(
-                          ignoring: !isOnline,
-                          child: Opacity(
-                            opacity: isOnline ? 1.0 : 0.42,
-                            child: _PowerActionTile(
-                              icon: Icons.bedtime_rounded,
-                              label: 'Sleep',
-                              accent: const Color(0xFF3B82F6),
-                              onTap: () => confirmAndRun(
-                                sheetCtx: ctx,
-                                setSheetState: setSheetState,
-                                onFeedback: (ok, msg) {
-                                  statusOk = ok;
-                                  statusNote = msg;
-                                },
-                                title: 'Put Laptop to Sleep?',
-                                message:
-                                    'Your laptop will enter sleep mode immediately.',
-                                command: 'sleep',
-                              ),
-                            ),
-                          ),
-                        ),
-                        IgnorePointer(
-                          ignoring: !isOnline,
-                          child: Opacity(
-                            opacity: isOnline ? 1.0 : 0.42,
-                            child: _PowerActionTile(
-                              icon: Icons.restart_alt_rounded,
-                              label: 'Restart',
-                              accent: const Color(0xFFF59E0B),
-                              onTap: () => confirmAndRun(
-                                sheetCtx: ctx,
-                                setSheetState: setSheetState,
-                                onFeedback: (ok, msg) {
-                                  statusOk = ok;
-                                  statusNote = msg;
-                                },
-                                title: 'Restart Laptop?',
-                                message: 'Your laptop will restart in 5 seconds.',
-                                command: 'restart',
-                              ),
-                            ),
-                          ),
-                        ),
-                        IgnorePointer(
-                          ignoring: !isOnline,
-                          child: Opacity(
-                            opacity: isOnline ? 1.0 : 0.42,
-                            child: _PowerActionTile(
-                              icon: Icons.power_settings_new_rounded,
-                              label: 'Shut Down',
-                              accent: const Color(0xFFEF4444),
-                              onTap: () => confirmAndRun(
-                                sheetCtx: ctx,
-                                setSheetState: setSheetState,
-                                onFeedback: (ok, msg) {
-                                  statusOk = ok;
-                                  statusNote = msg;
-                                },
-                                title: 'Shut Down Laptop?',
-                                message:
-                                    'Your laptop will shut down in 5 seconds.',
-                                command: 'shutdown',
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
+                        )
+                      : const Icon(Icons.fingerprint_rounded, size: 22),
+                  label: Text(
+                    _busyUnlock
+                        ? 'Authenticating...'
+                        : 'Unlock Laptop (Fingerprint)',
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
                 ),
-                const SizedBox(height: 12),
+              ),
+              if (!connection.unlockEnrolled) ...[
+                const SizedBox(height: 8),
                 SizedBox(
                   width: double.infinity,
                   child: OutlinedButton.icon(
-                    onPressed: isOnline
-                        ? () async {
-                            final (ok, msg) = await connection.sendPowerCommand(
-                              'cancel_shutdown',
-                            );
-                            if (ctx.mounted) {
-                              setSheetState(() {
-                                statusOk = ok;
-                                statusNote = msg;
-                              });
-                            }
-                            showPowerSnack(ok, msg);
-                          }
-                        : null,
-                    icon: const Icon(Icons.undo_rounded, size: 18),
-                    label: const Text('Cancel Scheduled Restart / Shutdown'),
+                    onPressed: isOnline && !_busyEnroll ? _runEnroll : null,
+                    icon: const Icon(Icons.verified_user_rounded, size: 17),
+                    label: Text(
+                      _busyEnroll
+                          ? 'Waiting for PC approval...'
+                          : 'Enroll Phone for Boot/Lock Unlock',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
                   ),
                 ),
               ],
-            ),
-          );
-        },
-        ),
-      );
-    },
-  );
+              if (_statusNote.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: (_statusOk ? p.primary : p.danger)
+                        .withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: (_statusOk ? p.primary : p.danger)
+                          .withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Text(
+                    _statusNote,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _statusOk ? p.primary : p.danger,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              GridView.count(
+                crossAxisCount: 2,
+                crossAxisSpacing: 12,
+                mainAxisSpacing: 12,
+                childAspectRatio: 1.9,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                children: [
+                  IgnorePointer(
+                    ignoring: !canTapLockOrUnlock,
+                    child: Opacity(
+                      opacity: canTapLockOrUnlock ? 1.0 : 0.42,
+                      child: _PowerActionTile(
+                        icon: canUnlockNow
+                            ? Icons.lock_open_rounded
+                            : Icons.lock_rounded,
+                        label: canUnlockNow ? 'Unlock Screen' : 'Lock Screen',
+                        accent: const Color(0xFF00D2B8),
+                        onTap: () async {
+                          if (canUnlockNow) {
+                            await _runUnlock();
+                            if (ctx.mounted && _statusOk) {
+                              Navigator.of(ctx).pop();
+                            }
+                            _showPowerSnack(_statusOk, _statusNote);
+                          } else {
+                            Navigator.of(ctx).pop();
+                            final (ok, msg) = await connection.sendPowerCommand('lock');
+                            _showPowerSnack(ok, msg);
+                          }
+                        },
+                      ),
+                    ),
+                  ),
+                  IgnorePointer(
+                    ignoring: !isOnline,
+                    child: Opacity(
+                      opacity: isOnline ? 1.0 : 0.42,
+                      child: _PowerActionTile(
+                        icon: Icons.bedtime_rounded,
+                        label: 'Sleep',
+                        accent: const Color(0xFF3B82F6),
+                        onTap: () => _confirmAndRun(
+                          title: 'Put Laptop to Sleep?',
+                          message:
+                              'Your laptop will enter sleep mode immediately.',
+                          command: 'sleep',
+                        ),
+                      ),
+                    ),
+                  ),
+                  IgnorePointer(
+                    ignoring: !isOnline,
+                    child: Opacity(
+                      opacity: isOnline ? 1.0 : 0.42,
+                      child: _PowerActionTile(
+                        icon: Icons.restart_alt_rounded,
+                        label: 'Restart',
+                        accent: const Color(0xFFF59E0B),
+                        onTap: () => _confirmAndRun(
+                          title: 'Restart Laptop?',
+                          message: 'Your laptop will restart in 5 seconds.',
+                          command: 'restart',
+                        ),
+                      ),
+                    ),
+                  ),
+                  IgnorePointer(
+                    ignoring: !isOnline,
+                    child: Opacity(
+                      opacity: isOnline ? 1.0 : 0.42,
+                      child: _PowerActionTile(
+                        icon: Icons.power_settings_new_rounded,
+                        label: 'Shut Down',
+                        accent: const Color(0xFFEF4444),
+                        onTap: () => _confirmAndRun(
+                          title: 'Shut Down Laptop?',
+                          message: 'Your laptop will shut down in 5 seconds.',
+                          command: 'shutdown',
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: isOnline
+                      ? () async {
+                          final (ok, msg) = await connection.sendPowerCommand(
+                            'cancel_shutdown',
+                          );
+                          if (mounted) {
+                            setState(() {
+                              _statusOk = ok;
+                              _statusNote = msg;
+                            });
+                          }
+                          _showPowerSnack(ok, msg);
+                        }
+                      : null,
+                  icon: const Icon(Icons.undo_rounded, size: 18),
+                  label: const Text('Cancel Scheduled Restart / Shutdown'),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
 class _PowerActionTile extends StatelessWidget {
@@ -1095,8 +1128,9 @@ class _PowerActionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = MobileGlassPalette.of(context);
     return Material(
-      color: const Color(0xFF0B101B),
+      color: p.glassFill,
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
@@ -1106,7 +1140,7 @@ class _PowerActionTile extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(14),
             border: Border.all(
-              color: accent.withValues(alpha: 0.3),
+              color: accent.withValues(alpha: 0.35),
             ),
           ),
           child: Row(
@@ -1118,9 +1152,10 @@ class _PowerActionTile extends StatelessWidget {
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
                   ),
                 ),
               ),
