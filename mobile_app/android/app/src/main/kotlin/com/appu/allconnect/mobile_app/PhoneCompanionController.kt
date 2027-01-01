@@ -884,6 +884,7 @@ object PhoneCompanionController {
             }
             "set_call_audio_route" -> PhoneCallMonitor.setAudioOnPc(context, args["to_pc"] == true)
             "set_call_mute" -> PhoneCallMonitor.setCallMute(context, args["muted"] == true)
+            "set_call_speaker" -> PhoneCallMonitor.setCallSpeaker(context, args["speaker_on"] == true)
             else -> mapOf("ok" to false, "message" to "Unknown control command: $command")
         }
     }
@@ -914,13 +915,124 @@ object PhoneCompanionController {
         return transferCallAudio(context, toPc)
     }
 
+    fun isCallMuteOn(context: Context): Boolean {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.isMicrophoneMute
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isCallSpeakerOn(context: Context): Boolean {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val dev = am.communicationDevice
+                if (dev != null && dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    return true
+                }
+            }
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun setCallMute(context: Context, muted: Boolean): Map<String, Any> {
         return try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.isMicrophoneMute = muted
-            mapOf("ok" to true, "message" to if (muted) "Microphone muted" else "Microphone unmuted")
+            val actual = am.isMicrophoneMute
+            val supported = (actual == muted)
+            mapOf(
+                "ok" to supported,
+                "muted" to actual,
+                "mute_supported" to supported,
+                "message" to when {
+                    !supported -> "Microphone mute blocked by Android OS/OEM in background"
+                    actual -> "Microphone muted"
+                    else -> "Microphone unmuted"
+                }
+            )
+        } catch (e: SecurityException) {
+            mapOf(
+                "ok" to false,
+                "muted" to isCallMuteOn(context),
+                "mute_supported" to false,
+                "message" to "Microphone mute blocked by OS: ${e.message}"
+            )
         } catch (e: Exception) {
-            mapOf("ok" to false, "message" to "Mute toggle failed: ${e.message}")
+            mapOf(
+                "ok" to false,
+                "muted" to isCallMuteOn(context),
+                "mute_supported" to false,
+                "message" to "Mute toggle failed: ${e.message}"
+            )
+        }
+    }
+
+    fun setCallSpeaker(context: Context, speakerOn: Boolean): Map<String, Any> {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (speakerOn) {
+                    val speakerDev = am.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    var applied = false
+                    if (speakerDev != null) {
+                        applied = am.setCommunicationDevice(speakerDev)
+                    }
+                    if (!applied) {
+                        try {
+                            @Suppress("DEPRECATION")
+                            am.isSpeakerphoneOn = true
+                        } catch (_: Exception) {
+                        }
+                    }
+                } else {
+                    try {
+                        am.clearCommunicationDevice()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = false
+                    } catch (_: Exception) {
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = speakerOn
+            }
+            val actual = isCallSpeakerOn(context)
+            val supported = (actual == speakerOn)
+            mapOf(
+                "ok" to supported,
+                "speaker_on" to actual,
+                "speaker_supported" to supported,
+                "message" to when {
+                    !supported -> "Speakerphone toggle blocked by Android OS/OEM in background"
+                    actual -> "Speakerphone ON"
+                    else -> "Speakerphone OFF"
+                }
+            )
+        } catch (e: SecurityException) {
+            mapOf(
+                "ok" to false,
+                "speaker_on" to isCallSpeakerOn(context),
+                "speaker_supported" to false,
+                "message" to "Speakerphone blocked by OS: ${e.message}"
+            )
+        } catch (e: Exception) {
+            mapOf(
+                "ok" to false,
+                "speaker_on" to isCallSpeakerOn(context),
+                "speaker_supported" to false,
+                "message" to "Speaker toggle failed: ${e.message}"
+            )
         }
     }
 

@@ -28,6 +28,8 @@ from app_paths import get_data_dir, get_engine_dir, is_frozen
 
 BASE_DIR = get_data_dir()
 POPUP_LOG_PATH = BASE_DIR / "notification_popup.log"
+CALL_POPUP_PREFS_FILE = BASE_DIR / "call_popup_prefs.json"
+DRAG_THRESHOLD_PX = 5
 DEFAULT_IPC_PORT = 8767
 _NOTIF_FONT_FAMILIES = [
     "Nirmala UI",
@@ -35,6 +37,48 @@ _NOTIF_FONT_FAMILIES = [
     "Segoe UI Emoji",
     "Segoe UI Symbol",
 ]
+
+
+def clamp_position_to_work_area(
+    x: int,
+    y: int,
+    win_w: int,
+    win_h: int,
+    avail_left: int,
+    avail_top: int,
+    avail_right: int,
+    avail_bottom: int,
+    margin: int = 0,
+) -> tuple[int, int]:
+    """Clamps a window position cleanly inside the active monitor's rcWork bounds."""
+    min_x = int(avail_left) + margin
+    min_y = int(avail_top) + margin
+    max_x = max(min_x, int(avail_right) - max(1, int(win_w)) - margin)
+    max_y = max(min_y, int(avail_bottom) - max(1, int(win_h)) - margin)
+    return (max(min_x, min(max_x, int(x))), max(min_y, min(max_y, int(y))))
+
+
+def load_call_popup_prefs(path: Path | None = None) -> dict:
+    target = path or CALL_POPUP_PREFS_FILE
+    try:
+        if target.is_file():
+            raw = json.loads(target.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def save_call_popup_prefs(prefs: dict, path: Path | None = None) -> None:
+    target = path or CALL_POPUP_PREFS_FILE
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+        tmp.replace(target)
+    except Exception:
+        pass
 
 
 def encode_pipe_payload(payload: dict) -> str:
@@ -458,9 +502,13 @@ class NotificationPopupManager:
         phase: str = "ringing",
         audio_on_pc: bool = False,
         muted: bool = False,
+        speaker_on: bool = False,
         ai_tag: str = "",
         quick_reply: str = "",
+        quick_replies: list[str] | None = None,
         privacy_masked: bool = False,
+        call_controls_visibility: dict | None = None,
+        start_minimized_pill: bool = False,
     ) -> None:
         self._send_worker_cmd(
             {
@@ -472,9 +520,13 @@ class NotificationPopupManager:
                 "phase": str(phase or "ringing"),
                 "audio_on_pc": bool(audio_on_pc),
                 "muted": bool(muted),
+                "speaker_on": bool(speaker_on),
                 "ai_tag": str(ai_tag or "").strip(),
                 "quick_reply": str(quick_reply or "").strip(),
+                "quick_replies": list(quick_replies or []),
                 "privacy_masked": bool(privacy_masked),
+                "call_controls_visibility": dict(call_controls_visibility or {}),
+                "start_minimized_pill": bool(start_minimized_pill),
             }
         )
 
@@ -1127,6 +1179,176 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
     toast = PremiumNotificationToast()
 
+    class CallMiniPill(QWidget):
+        """Compact draggable floating corner capsule for active/ringing calls."""
+
+        def __init__(self, on_expand, on_end_call) -> None:
+            super().__init__()
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self._on_expand = on_expand
+            self._on_end_call = on_end_call
+            self._pill_w = 176
+            self._pill_h = 36
+            self.setFixedSize(self._pill_w, self._pill_h)
+            self._drag_origin_global: QPoint | None = None
+            self._drag_start_pos: QPoint | None = None
+            self._drag_moved = False
+            self._phase = "ringing"
+            self._pulse_on = True
+            self._pulse_timer = QTimer(self)
+            self._pulse_timer.setInterval(650)
+            self._pulse_timer.timeout.connect(self._toggle_pulse)
+            self._build_ui()
+
+        def _build_ui(self) -> None:
+            outer = QHBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            outer.setSpacing(0)
+
+            self.capsule = QFrame(self)
+            self.capsule.setObjectName("MiniPillCapsule")
+            self.capsule.setStyleSheet(
+                "QFrame#MiniPillCapsule {"
+                "background-color: rgba(11, 16, 27, 232);"
+                "border: 1px solid rgba(148, 163, 184, 72);"
+                "border-radius: 18px;"
+                "}"
+            )
+            outer.addWidget(self.capsule)
+
+            row = QHBoxLayout(self.capsule)
+            row.setContentsMargins(11, 0, 6, 0)
+            row.setSpacing(7)
+
+            self.dot_lbl = QLabel("", self.capsule)
+            self.dot_lbl.setFixedSize(8, 8)
+            row.addWidget(self.dot_lbl)
+
+            self.name_lbl = QLabel("Call", self.capsule)
+            self.name_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            self.name_lbl.setStyleSheet(
+                "color: #F8FAFC; font-size: 11.5px; font-weight: 700; background: transparent; border: none;"
+            )
+            row.addWidget(self.name_lbl, 1)
+
+            self.time_lbl = QLabel("Ring", self.capsule)
+            self.time_lbl.setStyleSheet(
+                "color: #94A3B8; font-size: 11px; font-weight: 700; background: transparent; border: none;"
+            )
+            row.addWidget(self.time_lbl)
+
+            self.end_btn = QPushButton("×", self.capsule)
+            self.end_btn.setToolTip("End Call")
+            self.end_btn.setFixedSize(24, 24)
+            self.end_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.end_btn.setStyleSheet(
+                "QPushButton { background-color: #DC2626; color: #FFFFFF; border: none; "
+                "border-radius: 12px; font-size: 13px; font-weight: 800; padding-bottom: 1px; }"
+                "QPushButton:hover { background-color: #EF4444; }"
+            )
+            self.end_btn.clicked.connect(self._on_end_call)
+            row.addWidget(self.end_btn)
+
+            self._apply_dot()
+
+        def _toggle_pulse(self) -> None:
+            self._pulse_on = not self._pulse_on
+            self._apply_dot()
+
+        def _apply_dot(self) -> None:
+            if self._phase == "ringing":
+                color = "#F59E0B" if self._pulse_on else "rgba(245, 158, 11, 0.35)"
+            else:
+                color = "#10B981" if self._pulse_on else "rgba(16, 185, 129, 0.45)"
+            self.dot_lbl.setStyleSheet(
+                f"background-color: {color}; border-radius: 4px; border: none;"
+            )
+
+        def update_content(self, caller: str, timer_text: str, phase: str) -> None:
+            self._phase = phase
+            short = _safe_truncate((caller or "Call").strip(), 13)
+            self.name_lbl.setText(short)
+            self.time_lbl.setText(timer_text)
+            self._apply_dot()
+
+        def _active_avail_geom(self):
+            scr = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+            return scr.availableGeometry() if scr is not None else None
+
+        def show_at_saved_or_default(self) -> None:
+            prefs = load_call_popup_prefs()
+            saved = prefs.get("pill") if isinstance(prefs.get("pill"), dict) else None
+            avail = self._active_avail_geom()
+            if avail is not None:
+                if saved and "x" in saved and "y" in saved:
+                    x, y = clamp_position_to_work_area(
+                        int(saved["x"]),
+                        int(saved["y"]),
+                        self._pill_w,
+                        self._pill_h,
+                        avail.left(),
+                        avail.top(),
+                        avail.right() + 1,
+                        avail.bottom() + 1,
+                        margin=8,
+                    )
+                else:
+                    x = avail.right() + 1 - self._pill_w - 16
+                    y = avail.bottom() + 1 - self._pill_h - 16
+                self.move(x, y)
+            self.show()
+            self.raise_()
+            self._pulse_timer.start()
+
+        def hide_pill(self) -> None:
+            self._pulse_timer.stop()
+            self.hide()
+
+        def mousePressEvent(self, event) -> None:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._drag_origin_global = event.globalPosition().toPoint()
+                self._drag_start_pos = self.pos()
+                self._drag_moved = False
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event) -> None:
+            if self._drag_origin_global is not None and self._drag_start_pos is not None:
+                delta = event.globalPosition().toPoint() - self._drag_origin_global
+                if not self._drag_moved and (abs(delta.x()) >= DRAG_THRESHOLD_PX or abs(delta.y()) >= DRAG_THRESHOLD_PX):
+                    self._drag_moved = True
+                if self._drag_moved:
+                    nx = self._drag_start_pos.x() + delta.x()
+                    ny = self._drag_start_pos.y() + delta.y()
+                    avail = self._active_avail_geom()
+                    if avail is not None:
+                        nx, ny = clamp_position_to_work_area(
+                            nx, ny, self._pill_w, self._pill_h,
+                            avail.left(), avail.top(), avail.right() + 1, avail.bottom() + 1,
+                            margin=4,
+                        )
+                    self.move(nx, ny)
+            super().mouseMoveEvent(event)
+
+        def mouseReleaseEvent(self, event) -> None:
+            if event.button() == Qt.MouseButton.LeftButton and self._drag_origin_global is not None:
+                was_drag = self._drag_moved
+                self._drag_origin_global = None
+                self._drag_start_pos = None
+                self._drag_moved = False
+                if was_drag:
+                    prefs = load_call_popup_prefs()
+                    prefs["pill"] = {"x": int(self.x()), "y": int(self.y())}
+                    save_call_popup_prefs(prefs)
+                else:
+                    self._on_expand()
+            super().mouseReleaseEvent(event)
+
     class IncomingCallPopup(QWidget):
         def __init__(self) -> None:
             super().__init__()
@@ -1143,26 +1365,30 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.setFixedWidth(self._card_width + self._margin * 2)
             self._slide_anim: QPropertyAnimation | None = None
             self._fade_anim: QPropertyAnimation | None = None
+            self._drag_origin_global: QPoint | None = None
+            self._drag_start_pos: QPoint | None = None
+            self._drag_moved = False
+            self._minimized = False
+            self._call_session_key = ""
             self._phase = "ringing"
             self._direction = "incoming"
             self._audio_on_pc = False
             self._muted = False
+            self._speaker_on = False
+            self._call_vis: dict = {}
             self._started_ts = 0
             self._raw_name = ""
             self._raw_number = ""
             self._privacy_masked = False
             self._privacy_revealed = False
             self._quick_reply_text = ""
+            self._mini_pill = CallMiniPill(self._expand_from_pill, self._on_pill_end_call)
             self._call_timer = QTimer(self)
             self._call_timer.setInterval(1000)
             self._call_timer.timeout.connect(self._tick_timer)
             self._build_ui()
 
         def _build_ui(self) -> None:
-            font_stack = (
-                "'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Symbol', "
-                "'Nirmala UI', sans-serif"
-            )
             outer = QVBoxLayout(self)
             outer.setContentsMargins(
                 self._margin, self._margin, self._margin, self._margin
@@ -1244,6 +1470,20 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             col.addWidget(self.tag_lbl)
 
             header.addLayout(col, 1)
+
+            self.min_btn = QPushButton("−", self.card)
+            self.min_btn.setToolTip("Minimize to Mini-Pill")
+            self.min_btn.setFixedSize(26, 26)
+            self.min_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.min_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(148, 163, 184, 0.14); color: #CBD5E1; "
+                "border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 13px; "
+                "font-size: 14px; font-weight: 700; padding-bottom: 2px; }"
+                "QPushButton:hover { background-color: rgba(0, 210, 184, 0.22); color: #FFFFFF; }"
+            )
+            self.min_btn.clicked.connect(self.collapse_to_pill)
+            header.addWidget(self.min_btn, 0, Qt.AlignmentFlag.AlignTop)
+
             layout.addLayout(header)
 
             self.privacy_btn = QPushButton("Private Call — Click to reveal", self.card)
@@ -1270,6 +1510,18 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             self.answer_btn.clicked.connect(self._on_primary_clicked)
             btn_row.addWidget(self.answer_btn, 1)
 
+            self.speaker_btn = QPushButton("Speaker", self.card)
+            self.speaker_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.speaker_btn.clicked.connect(lambda: self._trigger("toggle_speaker", dismiss_now=False))
+            self.speaker_btn.hide()
+            btn_row.addWidget(self.speaker_btn, 1)
+
+            self.mute_btn = QPushButton("Mute", self.card)
+            self.mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.mute_btn.clicked.connect(lambda: self._trigger("toggle_mute", dismiss_now=False))
+            self.mute_btn.hide()
+            btn_row.addWidget(self.mute_btn, 1)
+
             self.decline_btn = QPushButton("Decline", self.card)
             self.decline_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self.decline_btn.setStyleSheet(
@@ -1288,7 +1540,7 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 "border-radius: 10px; padding: 9px 12px; font-size: 12px; font-weight: 600; }"
                 "QPushButton:hover { background-color: #334155; color: #FFFFFF; }"
             )
-            self.ignore_btn.clicked.connect(self._on_tertiary_clicked)
+            self.ignore_btn.clicked.connect(self.collapse_to_pill)
             btn_row.addWidget(self.ignore_btn)
 
             layout.addLayout(btn_row)
@@ -1313,6 +1565,70 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 "}"
             )
 
+        def _active_avail_geom(self):
+            scr = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+            return scr.availableGeometry() if scr is not None else None
+
+        def mousePressEvent(self, event) -> None:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._drag_origin_global = event.globalPosition().toPoint()
+                self._drag_start_pos = self.pos()
+                self._drag_moved = False
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event) -> None:
+            if self._drag_origin_global is not None and self._drag_start_pos is not None:
+                delta = event.globalPosition().toPoint() - self._drag_origin_global
+                if not self._drag_moved and (abs(delta.x()) >= DRAG_THRESHOLD_PX or abs(delta.y()) >= DRAG_THRESHOLD_PX):
+                    self._drag_moved = True
+                if self._drag_moved:
+                    nx = self._drag_start_pos.x() + delta.x()
+                    ny = self._drag_start_pos.y() + delta.y()
+                    avail = self._active_avail_geom()
+                    if avail is not None:
+                        nx, ny = clamp_position_to_work_area(
+                            nx, ny, self.width(), self.height(),
+                            avail.left() - self._margin,
+                            avail.top() - self._margin,
+                            avail.right() + 1 + self._margin,
+                            avail.bottom() + 1 + self._margin,
+                        )
+                    self.move(nx, ny)
+            super().mouseMoveEvent(event)
+
+        def mouseReleaseEvent(self, event) -> None:
+            if event.button() == Qt.MouseButton.LeftButton and self._drag_origin_global is not None:
+                was_drag = self._drag_moved
+                self._drag_origin_global = None
+                self._drag_start_pos = None
+                self._drag_moved = False
+                if was_drag:
+                    prefs = load_call_popup_prefs()
+                    prefs["full"] = {"x": int(self.x()), "y": int(self.y())}
+                    save_call_popup_prefs(prefs)
+            super().mouseReleaseEvent(event)
+
+        def _update_pill_text(self) -> None:
+            masked = self._privacy_masked and not self._privacy_revealed
+            caller = "Private" if masked else (self._raw_name or self._raw_number or "Call")
+            timer_txt = "Ring" if self._phase == "ringing" else self._format_elapsed()
+            self._mini_pill.update_content(caller, timer_txt, self._phase)
+
+        def collapse_to_pill(self) -> None:
+            self._minimized = True
+            self.hide()
+            self._update_pill_text()
+            self._mini_pill.show_at_saved_or_default()
+
+        def _expand_from_pill(self) -> None:
+            self._minimized = False
+            self._mini_pill.hide_pill()
+            self._show_full_positioned(animate=True)
+
+        def _on_pill_end_call(self) -> None:
+            cmd = "decline" if self._phase == "ringing" else "end_call"
+            self._trigger(cmd, dismiss_now=True)
+
         def _reveal_privacy(self) -> None:
             self._privacy_revealed = True
             self.privacy_btn.hide()
@@ -1332,12 +1648,6 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                 self._trigger("decline", dismiss_now=True)
             else:
                 self._trigger("end_call", dismiss_now=True)
-
-        def _on_tertiary_clicked(self) -> None:
-            if self._phase == "ringing":
-                self._trigger("ignore", dismiss_now=True)
-            else:
-                self._trigger("toggle_mute", dismiss_now=False)
 
         def _on_quick_reply(self) -> None:
             if not self._quick_reply_text:
@@ -1360,10 +1670,12 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
         def _tick_timer(self) -> None:
             if self._phase in ("active", "dialing") and self._started_ts > 0:
                 self._refresh_labels()
+            if self._minimized:
+                self._update_pill_text()
 
         def _format_elapsed(self) -> str:
             if self._started_ts <= 0:
-                return "Dialing..."
+                return "Dialing"
             sec = max(0, int(time.time()) - self._started_ts)
             return f"{sec // 60:02d}:{sec % 60:02d}"
 
@@ -1390,6 +1702,73 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                     sub = f"{self._raw_number} • {elapsed}" if (self._raw_number and self._raw_number != disp) else elapsed
                 self.number_lbl.setText(sub)
             self.number_lbl.show()
+            if self._minimized:
+                self._update_pill_text()
+
+        def _apply_toggle_btn_style(self, btn: QPushButton, active: bool, accent_hex: str) -> None:
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {accent_hex}; color: #0B101B; "
+                    f"border: 1px solid {accent_hex}; border-radius: 10px; "
+                    f"padding: 9px 10px; font-size: 12px; font-weight: 800; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #1E293B; color: #E2E8F0; "
+                    "border: 1px solid rgba(148, 163, 184, 0.30); border-radius: 10px; "
+                    "padding: 9px 10px; font-size: 12px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #334155; color: #FFFFFF; }"
+                )
+
+        def _show_full_positioned(self, animate: bool = True) -> None:
+            self.adjustSize()
+            prefs = load_call_popup_prefs()
+            saved = prefs.get("full") if isinstance(prefs.get("full"), dict) else None
+            avail = self._active_avail_geom()
+            if avail is not None:
+                if saved and "x" in saved and "y" in saved:
+                    final_x, final_y = clamp_position_to_work_area(
+                        int(saved["x"]),
+                        int(saved["y"]),
+                        self.width(),
+                        self.height(),
+                        avail.left() - self._margin,
+                        avail.top() - self._margin,
+                        avail.right() + 1 + self._margin,
+                        avail.bottom() + 1 + self._margin,
+                    )
+                else:
+                    final_x = avail.right() - self.width() + self._margin - 16
+                    final_y = avail.top() + 14 - self._margin
+            else:
+                final_x, final_y = 900, 24
+
+            end_pos = QPoint(final_x, final_y)
+            if not animate:
+                self.move(end_pos)
+                self.setWindowOpacity(1.0)
+                self.show()
+                self.raise_()
+                return
+
+            start_pos = QPoint(final_x, final_y - 22)
+            self.setWindowOpacity(0.0)
+            self.move(start_pos)
+            self.show()
+            self.raise_()
+
+            self._slide_anim = QPropertyAnimation(self, b"pos", self)
+            self._slide_anim.setDuration(210)
+            self._slide_anim.setStartValue(start_pos)
+            self._slide_anim.setEndValue(end_pos)
+            self._slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._slide_anim.start()
+
+            self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+            self._fade_anim.setDuration(180)
+            self._fade_anim.setStartValue(0.0)
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
 
         def _trigger(self, cmd: str, dismiss_now: bool = True) -> None:
             if dismiss_now:
@@ -1411,33 +1790,52 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             ts: int = 0,
             audio_on_pc: bool = False,
             muted: bool = False,
+            speaker_on: bool = False,
             ai_tag: str = "",
             quick_reply: str = "",
             privacy_masked: bool = False,
+            call_controls_visibility: dict | None = None,
+            start_minimized_pill: bool = False,
         ) -> None:
-            prev_visible = self.isVisible()
+            prev_visible = self.isVisible() or self._mini_pill.isVisible()
+            new_session_key = f"{(number or '').strip()}|{(direction or 'incoming').lower()}"
+            is_new_call = (not prev_visible) or (new_session_key != self._call_session_key)
+            self._call_session_key = new_session_key
+
             self._raw_name = (name or "").strip()
             self._raw_number = (number or "").strip()
             self._direction = str(direction or "incoming").lower()
             self._phase = str(phase or "ringing").lower()
             self._audio_on_pc = bool(audio_on_pc)
             self._muted = bool(muted)
+            self._speaker_on = bool(speaker_on)
+            self._call_vis = dict(call_controls_visibility or {})
             self._started_ts = int(ts or 0)
             if self._privacy_masked != bool(privacy_masked):
                 self._privacy_revealed = False
             self._privacy_masked = bool(privacy_masked)
             self._quick_reply_text = (quick_reply or "").strip()
 
+            pc_route_ok = bool(self._call_vis.get("pc_audio_route_available", False))
+            show_route_btn = bool(self._call_vis.get("show_audio_route_toggle", pc_route_ok))
+            show_mute = bool(self._call_vis.get("show_mute", True))
+            show_speaker = bool(self._call_vis.get("show_speaker_loud", True))
+
             if self._phase == "ringing":
                 self.badge_lbl.setText("INCOMING CALL  •  ALL CONNECT")
-                self.answer_btn.setText("Answer on PC")
+                self.answer_btn.setText("Answer on PC" if pc_route_ok else "Answer")
                 self.answer_btn.setStyleSheet(
                     "QPushButton { background-color: #16A34A; color: #FFFFFF; border: none; "
                     "border-radius: 10px; padding: 9px 14px; font-size: 12px; font-weight: 700; }"
                     "QPushButton:hover { background-color: #22C55E; }"
                 )
+                self.answer_btn.show()
+                self.speaker_btn.hide()
+                self.mute_btn.hide()
                 self.decline_btn.setText("Decline")
-                self.ignore_btn.setText("Ignore")
+                self.ignore_btn.setText("Pill")
+                self.ignore_btn.setToolTip("Minimize to Mini-Pill")
+                self.ignore_btn.show()
                 self._call_timer.stop()
                 if self._quick_reply_text and not (privacy_masked and not self._privacy_revealed):
                     self.reply_btn.setText(f"SMS & Decline: {self._quick_reply_text[:48]}")
@@ -1447,14 +1845,33 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
             else:
                 lbl = "OUTGOING CALL  •  ALL CONNECT" if self._direction == "outgoing" else "ACTIVE CALL  •  ALL CONNECT"
                 self.badge_lbl.setText(lbl)
-                self.answer_btn.setText("On Phone" if self._audio_on_pc else "PC / BT Audio")
-                self.answer_btn.setStyleSheet(
-                    "QPushButton { background-color: #0F766E; color: #FFFFFF; border: none; "
-                    "border-radius: 10px; padding: 9px 12px; font-size: 12px; font-weight: 700; }"
-                    "QPushButton:hover { background-color: #14B8A6; }"
-                )
+                if show_route_btn:
+                    self.answer_btn.setText("On Phone" if self._audio_on_pc else "PC / BT Audio")
+                    self.answer_btn.setStyleSheet(
+                        "QPushButton { background-color: #0F766E; color: #FFFFFF; border: none; "
+                        "border-radius: 10px; padding: 9px 10px; font-size: 11.5px; font-weight: 700; }"
+                        "QPushButton:hover { background-color: #14B8A6; }"
+                    )
+                    self.answer_btn.show()
+                else:
+                    self.answer_btn.hide()
+
+                if show_mute:
+                    self.mute_btn.setText("Unmute" if self._muted else "Mute")
+                    self._apply_toggle_btn_style(self.mute_btn, self._muted, "#F59E0B")
+                    self.mute_btn.show()
+                else:
+                    self.mute_btn.hide()
+
+                if show_speaker:
+                    self.speaker_btn.setText("Speaker ON" if self._speaker_on else "Speaker")
+                    self._apply_toggle_btn_style(self.speaker_btn, self._speaker_on, "#00D2B8")
+                    self.speaker_btn.show()
+                else:
+                    self.speaker_btn.hide()
+
                 self.decline_btn.setText("End Call")
-                self.ignore_btn.setText("Unmute" if self._muted else "Mute")
+                self.ignore_btn.hide()
                 self.reply_btn.hide()
                 if self._started_ts <= 0:
                     self._started_ts = int(time.time())
@@ -1468,38 +1885,33 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
 
             self._refresh_labels()
             self.adjustSize()
-            if prev_visible:
-                return
-            screen = QApplication.primaryScreen()
-            avail = screen.availableGeometry() if screen is not None else None
-            if avail is not None:
-                final_x = avail.right() - self.width() + self._margin - 16
-                final_y = avail.top() + 14 - self._margin
+
+            want_pill = bool(start_minimized_pill or self._call_vis.get("start_minimized_pill", False))
+            if is_new_call:
+                self._minimized = want_pill
+                if want_pill:
+                    self.hide()
+                    self._update_pill_text()
+                    self._mini_pill.show_at_saved_or_default()
+                else:
+                    self._mini_pill.hide_pill()
+                    self._show_full_positioned(animate=True)
             else:
-                final_x, final_y = 900, 24
-
-            start_pos = QPoint(final_x, final_y - 24)
-            end_pos = QPoint(final_x, final_y)
-
-            self.setWindowOpacity(0.0)
-            self.move(start_pos)
-            self.show()
-            self.raise_()
-
-            self._slide_anim = QPropertyAnimation(self, b"pos", self)
-            self._slide_anim.setDuration(220)
-            self._slide_anim.setStartValue(start_pos)
-            self._slide_anim.setEndValue(end_pos)
-            self._slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._slide_anim.start()
-
-            self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
-            self._fade_anim.setDuration(190)
-            self._fade_anim.setStartValue(0.0)
-            self._fade_anim.setEndValue(1.0)
-            self._fade_anim.start()
+                if self._minimized:
+                    self.hide()
+                    self._update_pill_text()
+                    if not self._mini_pill.isVisible():
+                        self._mini_pill.show_at_saved_or_default()
+                else:
+                    self._mini_pill.hide_pill()
+                    if not self.isVisible():
+                        self._show_full_positioned(animate=False)
 
         def dismiss(self) -> None:
+            self._call_timer.stop()
+            self._minimized = False
+            self._call_session_key = ""
+            self._mini_pill.hide_pill()
             self.hide()
 
     call_popup = IncomingCallPopup()
@@ -1639,9 +2051,12 @@ def _run_ui_worker(ipc_port: int = DEFAULT_IPC_PORT) -> None:
                         ts=int(msg.get("ts", 0) or 0),
                         audio_on_pc=bool(msg.get("audio_on_pc", False)),
                         muted=bool(msg.get("muted", False)),
+                        speaker_on=bool(msg.get("speaker_on", False)),
                         ai_tag=str(msg.get("ai_tag", "")),
                         quick_reply=str(msg.get("quick_reply", "")),
                         privacy_masked=bool(msg.get("privacy_masked", False)),
+                        call_controls_visibility=msg.get("call_controls_visibility") if isinstance(msg.get("call_controls_visibility"), dict) else None,
+                        start_minimized_pill=bool(msg.get("start_minimized_pill", False)),
                     )
                     continue
                 if ev == "incoming_call_hide":

@@ -6,6 +6,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), fol
 
 > **Future Release Policy:** Every future feature addition or change MUST update both the English and Malayalam sections in `windows_app/lib/about_view.dart` and `mobile_app/lib/screens/about_screen.dart` before pushing.
 
+## [1.3.8] - 2027-01-01
+
+### Added & Upgraded
+- **Draggable Call Popup, Persistent Position & Ultra Mini-Pill Capsule:** Left-click drag & drop on both the Full Call Popup and the new `CallMiniPill` (`176×36 px`, obsidian glass capsule with pulsing amber/emerald status dot, truncated caller name, live `mm:ss` / `"Ring"` timer, and quick red End Call button) using a `>= 5px` drag-vs-click threshold. Positions save separately in `call_popup_prefs.json` and clamp to active monitor `rcWork` bounds across DPI/multi-monitor setups. Includes a `−` Collapse to Mini-Pill button without ending the call.
+- **Honest Windows 11 HFP / Phone Link Diagnostics:** Classified `ensure_windows_hfp_connected()` with structured `status_code`, `label`, and `message` (`native_hfp_ready`, `windows_hfp_restricted`, `phone_link_conflict`, `bt_not_paired`, `phone_audio_only`). Stops falsely blaming Phone Link for Windows 11 `DeniedBySystem (status=3)` and updates the Windows Calls tab pill to a calm slate/amber/emerald status badge with accurate tooltip.
+- **AI Dynamic `call_controls_visibility` Engine:** Auto-hides non-working PC audio route toggle, Transfer to PC, and Clear Voice DSP controls when PC Hands-Free is unavailable — showing only **Mute**, **Speaker (Loud)**, and **End Call** (plus Answer/Decline/Quick SMS when ringing), and auto-unhides when `native_hfp_ready` becomes available.
+- **Real Android Call Mute & Speaker Confirmation:** Added `setCallSpeaker` (`AudioManager.setCommunicationDevice(TYPE_BUILTIN_SPEAKER)` on Android 12+ with `isSpeakerphoneOn` fallback) and real OS read-back for both mute and speaker (`muted`, `speaker_on`, `mute_supported`, `speaker_supported`) with automatic reset on call end.
+- **AI App-Wide Optimizations:** SHA-256 hash-guarded reconnect sync deduplication for wallpaper, contacts, and call log (manual Refresh forces full sync); fullscreen/game-aware Ultra Mini-Pill auto-collapse; smart media auto-pause & conditional resume (`_ai_paused_media`); idle/lock/low-battery adaptive background check (`_is_low_power_background_mode`); duplicate call toast suppression; and contextual quick-reply SMS chip ranking (`rank_contextual_quick_replies`).
+
 ## [1.3.7] - 2026-12-28
 
 ### Fixed & Upgraded

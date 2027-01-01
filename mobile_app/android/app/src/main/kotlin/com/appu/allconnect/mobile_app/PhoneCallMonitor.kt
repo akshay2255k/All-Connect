@@ -63,6 +63,15 @@ object PhoneCallMonitor {
     private var muted: Boolean = false
 
     @Volatile
+    private var speakerOn: Boolean = false
+
+    @Volatile
+    private var muteSupported: Boolean = true
+
+    @Volatile
+    private var speakerSupported: Boolean = true
+
+    @Volatile
     private var stateTs: Long = 0L
 
     @Volatile
@@ -348,12 +357,29 @@ object PhoneCallMonitor {
     fun setCallMute(context: Context, mute: Boolean): Map<String, Any> {
         val appCtx = context.applicationContext
         val res = PhoneCompanionController.setCallMute(appCtx, mute)
-        if (res["ok"] == true) {
-            synchronized(lock) {
-                muted = mute
-            }
-            emitState()
+        val actualMuted = res["muted"] as? Boolean ?: PhoneCompanionController.isCallMuteOn(appCtx)
+        val supported = res["mute_supported"] as? Boolean ?: (res["ok"] == true)
+        synchronized(lock) {
+            muted = actualMuted
+            muteSupported = supported
         }
+        emitState()
+        return res
+    }
+
+    fun setCallSpeaker(context: Context, on: Boolean): Map<String, Any> {
+        val appCtx = context.applicationContext
+        val res = PhoneCompanionController.setCallSpeaker(appCtx, on)
+        val actualSpeaker = res["speaker_on"] as? Boolean ?: PhoneCompanionController.isCallSpeakerOn(appCtx)
+        val supported = res["speaker_supported"] as? Boolean ?: (res["ok"] == true)
+        synchronized(lock) {
+            speakerOn = actualSpeaker
+            if (actualSpeaker) {
+                audioOnPc = false
+            }
+            speakerSupported = supported
+        }
+        emitState()
         return res
     }
 
@@ -441,7 +467,7 @@ object PhoneCallMonitor {
 
                 TelephonyManager.CALL_STATE_IDLE -> {
                     if (currentState != "idle") {
-                        clearRouteNow = audioOnPc || muted
+                        clearRouteNow = audioOnPc || muted || speakerOn
                         currentState = "idle"
                         currentDirection = "incoming"
                         currentPhase = "idle"
@@ -451,6 +477,7 @@ object PhoneCallMonitor {
                         audioOnPc = false
                         laptopAnswerRequested = false
                         muted = false
+                        speakerOn = false
                         stateTs = System.currentTimeMillis() / 1000L
                         changed = true
                     }
@@ -470,6 +497,7 @@ object PhoneCallMonitor {
         } else if (clearRouteNow) {
             PhoneCompanionController.setCallAudioRoute(appCtx, false)
             PhoneCompanionController.setCallMute(appCtx, false)
+            PhoneCompanionController.setCallSpeaker(appCtx, false)
         }
 
         if (changed) {
@@ -520,6 +548,9 @@ object PhoneCallMonitor {
             "name" to currentName,
             "audio_on_pc" to audioOnPc,
             "muted" to muted,
+            "speaker_on" to speakerOn,
+            "mute_supported" to muteSupported,
+            "speaker_supported" to speakerSupported,
             "ts" to stateTs
         )
     }

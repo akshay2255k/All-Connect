@@ -238,6 +238,65 @@ def compute_pc_feature_visibility(
         "hidden_features": hidden,
     }
 
+def compute_call_controls_visibility(
+    hfp_status: dict[str, Any] | None = None,
+    call_state: str = "idle",
+    phone_call_caps: dict[str, Any] | None = None,
+    is_fullscreen: bool = False,
+) -> dict[str, Any]:
+    """
+    Deterministic AI Dynamic Call Controls Visibility engine.
+    - Automatically hides non-working PC audio routing / Clear Voice DSP controls
+      whenever Windows 11 HFP / classic BT HFP is unavailable.
+    - Keeps only the working phone-side controls (Mute, Speaker/Loud, End Call)
+      during active/outgoing calls (plus Answer/Decline/Quick SMS when ringing).
+    - Auto-unhides PC audio routing controls the moment HFP flips to native_hfp_ready.
+    - Collapses call popup straight to Ultra Mini-Pill when fullscreen app/game is active.
+    """
+    hfp = hfp_status if isinstance(hfp_status, dict) else {}
+    caps = phone_call_caps if isinstance(phone_call_caps, dict) else {}
+    status_code = str(hfp.get("status_code") or "").strip().lower()
+    if not status_code:
+        if hfp.get("ok") or hfp.get("native_win_hfp_active"):
+            status_code = "native_hfp_ready"
+        elif int(hfp.get("access_status", -1) if hfp.get("access_status") is not None else -1) == 3:
+            status_code = "windows_hfp_restricted"
+        elif hfp.get("phone_link_conflict"):
+            status_code = "phone_link_conflict"
+        else:
+            status_code = "phone_audio_only"
+
+    pc_audio_ok = status_code == "native_hfp_ready"
+    mute_supported = bool(caps.get("mute_supported", True))
+    speaker_supported = bool(caps.get("speaker_supported", True))
+
+    hidden: dict[str, str] = {}
+    if not pc_audio_ok:
+        reason = str(hfp.get("label") or hfp.get("message") or "PC Hands-Free call audio unavailable")
+        hidden["audio_route_toggle"] = reason
+        hidden["transfer_to_pc"] = reason
+        hidden["clear_voice_dsp"] = reason
+    if not mute_supported:
+        hidden["mute"] = "Microphone mute not supported by device/OS in background"
+    if not speaker_supported:
+        hidden["speaker_loud"] = "Speakerphone toggle not supported by device/OS in background"
+
+    return {
+        "status_code": status_code,
+        "call_state": str(call_state or "idle").strip().lower(),
+        "pc_audio_route_available": pc_audio_ok,
+        "show_audio_route_toggle": pc_audio_ok,
+        "show_transfer_to_pc": pc_audio_ok,
+        "show_clear_voice_dsp": pc_audio_ok,
+        "show_mute": mute_supported,
+        "show_speaker_loud": speaker_supported,
+        "show_end_call": True,
+        "start_minimized_pill": bool(is_fullscreen),
+        "hidden_controls": hidden,
+        "mode_label": "full_pc_audio" if pc_audio_ok else "phone_controls_only",
+    }
+
+
 _GAME_PROCESS_HINTS: tuple[str, ...] = (
     "valorant",
     "cs2",
@@ -1223,18 +1282,48 @@ class AdaptiveAiProfiler:
                     return "resume"
             return "none"
 
-    def get_contextual_quick_reply(self) -> str:
-        """Context-aware 1-click SMS decline reply based on current AI focus mode."""
+    def rank_contextual_quick_replies(
+        self,
+        *,
+        is_fullscreen: bool = False,
+        frequent_caller: bool = False,
+    ) -> list[str]:
+        """Ranks contextual quick-reply SMS chips heuristically for the current situation."""
         with self._lock:
-            if self._game_mode_active:
-                return "In a game right now, I'll call you back shortly!"
+            chips: list[tuple[int, str]] = []
+            if is_fullscreen or self._game_mode_active:
+                chips.append((100, "Busy right now, I'll call you back soon!"))
+                chips.append((85, "In a game right now, I'll call you back shortly!"))
             if self._meeting_mode_active or self._screen_share_active:
-                return "In a meeting right now, I'll call you back soon."
+                chips.append((98, "In a meeting right now, I'll call you back soon."))
             if self._coding_focus_active:
-                return "Busy working on my laptop right now — will call back soon!"
+                chips.append((88, "Busy working on my laptop right now — will call back soon!"))
+            if frequent_caller:
+                chips.append((92, "Hey! Busy right now, calling you right back."))
             if self._cinema_mode_active:
-                return "Busy right now, can I call you back in a bit?"
-            return "Can't talk right now. I'll call you back shortly!"
+                chips.append((80, "Busy right now, can I call you back in a bit?"))
+            chips.append((70, "Can't talk right now. I'll call you back shortly!"))
+            chips.append((60, "On my way / will text you in a minute."))
+            chips.append((50, "Please send a message if it's urgent."))
+            chips.sort(key=lambda item: item[0], reverse=True)
+            deduped: list[str] = []
+            for _, text in chips:
+                if text not in deduped:
+                    deduped.append(text)
+            return deduped[:4]
+
+    def get_contextual_quick_reply(
+        self,
+        *,
+        is_fullscreen: bool = False,
+        frequent_caller: bool = False,
+    ) -> str:
+        """Context-aware 1-click SMS decline reply based on current AI focus mode."""
+        ranked = self.rank_contextual_quick_replies(
+            is_fullscreen=is_fullscreen,
+            frequent_caller=frequent_caller,
+        )
+        return ranked[0] if ranked else "Can't talk right now. I'll call you back shortly!"
 
     def queue_missed_call_reminder(self, name: str, number: str) -> None:
         with self._lock:

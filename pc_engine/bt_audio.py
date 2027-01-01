@@ -364,11 +364,63 @@ class BluetoothAudioBridge:
             "audio_routing_status": -1,
             "phone_link_running": False,
             "phone_link_conflict": False,
+            "status_code": "phone_audio_only",
+            "label": "Audio on Phone",
             "message": "",
         }
         if sys.platform != "win32":
             result["message"] = "Windows only"
             return result
+
+        def _classify_hfp_result(res: dict) -> dict:
+            acc = int(res.get("access_status", -1) if res.get("access_status") is not None else -1)
+            pl_running = bool(res.get("phone_link_running", False))
+            msg_low = str(res.get("message") or "").lower()
+            is_busy_err = any(
+                tok in msg_low
+                for tok in ("in use", "busy", "already", "conflict", "held by", "sharing violation", "0x80070020", "0x800700aa")
+            )
+            if res.get("ok") or res.get("native_win_hfp_active"):
+                res["status_code"] = "native_hfp_ready"
+                res["label"] = "Native Win11 HFP Ready"
+                res["phone_link_conflict"] = False
+            elif acc == 3 or "deniedbysystem" in msg_low or "denied by system" in msg_low:
+                res["status_code"] = "windows_hfp_restricted"
+                res["label"] = "Audio on Phone (Win11 Restricted)"
+                res["phone_link_conflict"] = False
+                pl_note = (
+                    " (Microsoft Phone Link is also running in the background.)"
+                    if pl_running
+                    else ""
+                )
+                res["message"] = (
+                    "Windows 11 restricts self-signed apps from using phoneLineTransportManagement "
+                    f"(DeniedBySystem / status=3); a Microsoft Store-approved certificate is required.{pl_note}"
+                )
+            elif pl_running and is_busy_err:
+                res["status_code"] = "phone_link_conflict"
+                res["label"] = "Audio on Phone (Phone Link Active)"
+                res["phone_link_conflict"] = True
+                res["message"] = (
+                    "Microsoft Phone Link is actively holding your phone's Bluetooth Call transport. "
+                    "Disable Calls in Phone Link or disconnect your phone there, then click Retry."
+                )
+            elif any(tok in msg_low for tok in ("not found", "no bluetooth hands-free", "no paired")):
+                res["status_code"] = "bt_not_paired"
+                res["label"] = "BT Phone Audio Not Paired"
+                res["phone_link_conflict"] = False
+                if not res.get("message"):
+                    res["message"] = (
+                        "No matching paired Bluetooth phone Hands-Free transport found. "
+                        "Pair your phone in Windows Bluetooth settings and enable 'Phone calls'."
+                    )
+            else:
+                res["status_code"] = "phone_audio_only"
+                res["label"] = "Audio on Phone"
+                res["phone_link_conflict"] = False
+                if not res.get("message"):
+                    res["message"] = "Call audio remains on phone (PC Hands-Free route unavailable)."
+            return res
 
         phone_link_running = self._is_phone_link_running()
         result["phone_link_running"] = phone_link_running
@@ -379,13 +431,20 @@ class BluetoothAudioBridge:
         if isinstance(pkg_res, dict):
             result.update(pkg_res)
             result["phone_link_running"] = phone_link_running
-            if not result.get("ok") and phone_link_running:
-                result["phone_link_conflict"] = True
-                result["message"] = (
-                    "Microsoft Phone Link is holding your phone's Bluetooth Call channel. "
-                    "Disable Calls in Phone Link or disconnect your phone from Phone Link, then click Retry."
-                )
-            return result
+            if not result.get("ok") and not result.get("native_win_hfp_active"):
+                # Classic WASAPI Hands-Free fallback check before declaring unavailable
+                try:
+                    if await self.has_windows_hfp_device(preferred_name=preferred_name or self._paired_phone_bt_name):
+                        result["ok"] = True
+                        result["native_win_hfp_active"] = False
+                        result["status_code"] = "native_hfp_ready"
+                        result["label"] = "BT Call Mic Ready"
+                        result["phone_link_conflict"] = False
+                        result["message"] = "Classic Bluetooth Hands-Free audio endpoint is ready."
+                        return result
+                except Exception:
+                    pass
+            return _classify_hfp_result(result)
 
         # 2. Direct unpackaged WinRT fallback (uses real PhoneLineTransport enum!)
         pref = (preferred_name or self._paired_phone_bt_name or "").strip().lower()
@@ -404,7 +463,7 @@ class BluetoothAudioBridge:
             devs = await DeviceInformation.find_all_async_aqs_filter(selector)
             if not devs or len(devs) == 0:
                 result["message"] = "No Bluetooth Hands-Free phone transport devices paired on Windows."
-                return result
+                return _classify_hfp_result(result)
 
             chosen = None
             for dev in devs:
@@ -416,18 +475,21 @@ class BluetoothAudioBridge:
                 if tokens and any(t in d_name for t in tokens):
                     chosen = dev
                     break
+            # Single paired BT phone transport alias fallback (e.g. 'Loop' for 'realme narzo 60x 5G')
+            if chosen is None and len(devs) == 1:
+                chosen = devs[0]
             if chosen is None and not tokens and not target_mac:
                 chosen = devs[0]
             if chosen is None:
                 result["message"] = f"Paired phone '{pref or target_mac}' not found among HFP transports."
-                return result
+                return _classify_hfp_result(result)
 
             result["device_name"] = str(chosen.name or "")
             result["device_id"] = str(chosen.id or "")
             transport = PhoneLineTransportDevice.from_id(chosen.id)
             if transport is None:
                 result["message"] = "PhoneLineTransportDevice.from_id returned None."
-                return result
+                return _classify_hfp_result(result)
 
             result["transport_ready"] = True
             acc = int(await transport.request_access_async())
@@ -453,25 +515,17 @@ class BluetoothAudioBridge:
                 )
             elif acc != 1:
                 result["message"] = (
-                    f"Unpackaged Python denied Bluetooth Call access (status={acc}). "
-                    "Register All Connect's Sparse MSIX package to enable native Windows 11 HFP call audio."
+                    f"Windows 11 denied Bluetooth Call access (status={acc}). "
+                    "A Store-approved cert is required for phoneLineTransportManagement."
                 )
             else:
                 result["ok"] = True
                 result["message"] = f"HFP transport ready for {result['device_name']}"
 
-            if not result["ok"] and phone_link_running:
-                result["phone_link_conflict"] = True
-                result["message"] = (
-                    "Microsoft Phone Link is holding your phone's Bluetooth Call channel. "
-                    "Disable Calls in Phone Link or disconnect your phone from Phone Link, then click Retry."
-                )
-            return result
+            return _classify_hfp_result(result)
         except Exception as exc:
             result["message"] = f"WinRT HFP probe error: {exc}"
-            if phone_link_running:
-                result["phone_link_conflict"] = True
-            return result
+            return _classify_hfp_result(result)
 
     async def has_windows_hfp_device(self, preferred_name: str = "") -> bool:
         """Windows- Bluetooth Hands-Free (HFP) ."""

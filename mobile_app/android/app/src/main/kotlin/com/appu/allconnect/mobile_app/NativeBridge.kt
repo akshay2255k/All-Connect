@@ -1341,6 +1341,10 @@ object NativeBridge {
                     val muted = call.argument<Boolean>("muted") ?: false
                     result.success(PhoneCallMonitor.setCallMute(appCtx, muted))
                 }
+                "setCallSpeaker" -> {
+                    val speakerOn = call.argument<Boolean>("speakerOn") ?: false
+                    result.success(PhoneCallMonitor.setCallSpeaker(appCtx, speakerOn))
+                }
                 "getCallState" -> {
                     result.success(PhoneCallMonitor.getCurrentCallState(appCtx))
                 }

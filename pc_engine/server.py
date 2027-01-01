@@ -187,6 +187,9 @@ class AllConnectServer:
         self.notifications = NotificationPopupManager(ipc_port=self.ipc_port)
         self.bt_audio = BluetoothAudioBridge()
         self._hfp_status: dict = {}
+        self._phone_call_caps: dict = {"mute_supported": True, "speaker_supported": True}
+        self._sync_hashes: dict[str, str] = {"wallpaper": "", "contacts": "", "call_log": ""}
+        self._ai_paused_media: bool = False
         self.call_audio = CallAudioBridge()
         self.companion_panel = CompanionPanelManager(ipc_port=ipc_port)
         self.multi_app = MultiAppManager(ipc_port=ipc_port, ws_port=self.port)
@@ -436,11 +439,44 @@ class AllConnectServer:
             "ai_tag": "",
             "audio_on_pc": False,
             "muted": False,
+            "speaker_on": False,
+            "mute_supported": True,
+            "speaker_supported": True,
             "output_device": "",
             "input_device": "",
             "started_ts": 0,
             "ignored": False,
         }
+
+    def _get_call_controls_visibility(self, *, is_fullscreen: bool | None = None) -> dict:
+        from adaptive_ai import compute_call_controls_visibility
+
+        if is_fullscreen is None:
+            try:
+                is_fullscreen = bool(is_fullscreen_app_active())
+            except Exception:
+                is_fullscreen = False
+        return compute_call_controls_visibility(
+            hfp_status=self._hfp_status,
+            call_state=str(self.active_call.get("state", "idle")),
+            phone_call_caps=self._phone_call_caps,
+            is_fullscreen=bool(is_fullscreen),
+        )
+
+    def _is_low_power_background_mode(self) -> bool:
+        try:
+            batt = int(self.phone_state.get("battery_percent", 100) or 100)
+            charging = bool(self.phone_state.get("is_charging", True))
+            if 0 < batt < 20 and not charging:
+                return True
+        except Exception:
+            pass
+        try:
+            if is_windows_workstation_locked():
+                return True
+        except Exception:
+            pass
+        return False
 
     def _resolve_caller_name(self, name: str, number: str) -> str:
         clean_name = (name or "").strip()
@@ -2069,7 +2105,7 @@ class AllConnectServer:
                     resp = {"ok": False, "message": "Phone is offline"}
                 else:
                     sent = await self._forward_to_phone(
-                        {"action": "phone_control", "command": "sync_calls_data"}
+                        {"action": "phone_control", "command": "sync_calls_data", "force": True}
                     )
                     resp = {
                         "ok": sent,
@@ -2138,6 +2174,8 @@ class AllConnectServer:
                     "vlc_cinema": self.vlc_cinema.status_summary(),
                     "unlock_status": unlock_summary,
                     "hfp_status": dict(self._hfp_status),
+                    "call_controls_visibility": self._get_call_controls_visibility(is_fullscreen=False),
+                    "sync_hashes": dict(self._sync_hashes),
                     "bt_connected": bt_conn,
                     "pc_bt_mac": self._pc_bt_mac,
                     "pc_bt_name": self._pc_bt_name,
@@ -2419,6 +2457,23 @@ class AllConnectServer:
                         "ok": sent,
                         "muted": next_muted,
                         "message": "Mic muted" if next_muted else "Mic unmuted",
+                    }
+                elif cmd in ("toggle_speaker", "set_speaker"):
+                    next_spk = (
+                        bool(req.get("speaker_on"))
+                        if cmd == "set_speaker" and "speaker_on" in req
+                        else not bool(self.active_call.get("speaker_on", False))
+                    )
+                    self.active_call["speaker_on"] = next_spk
+                    if next_spk:
+                        self.active_call["audio_on_pc"] = False
+                    sent = await self._forward_to_phone(
+                        {"action": "call_control", "cmd": "set_speaker", "speaker_on": next_spk}
+                    )
+                    resp = {
+                        "ok": sent,
+                        "speaker_on": next_spk,
+                        "message": "Phone speaker ON" if next_spk else "Phone speaker OFF",
                     }
                 else:
                     resp = {"ok": False, "message": f"Unknown call action: {cmd}"}
@@ -3600,6 +3655,10 @@ class AllConnectServer:
         if action == "phone_wallpaper":
             wp_b64 = payload.get("image_b64")
             if isinstance(wp_b64, str) and wp_b64:
+                wp_sha = hashlib.sha256(wp_b64.encode("ascii", errors="ignore")).hexdigest()
+                if not payload.get("force") and wp_sha == self._sync_hashes.get("wallpaper"):
+                    return
+                self._sync_hashes["wallpaper"] = wp_sha
                 self.phone_state["wallpaper_b64"] = wp_b64
                 self.phone_state["wallpaper_hash"] = hashlib.blake2b(
                     wp_b64.encode("ascii", errors="ignore"), digest_size=8
@@ -3619,6 +3678,12 @@ class AllConnectServer:
                                 "number": str(it.get("number", "")).strip(),
                             }
                         )
+                c_sha = hashlib.sha256(
+                    json.dumps(cleaned, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+                if not payload.get("force") and c_sha == self._sync_hashes.get("contacts"):
+                    return
+                self._sync_hashes["contacts"] = c_sha
                 self.phone_contacts = cleaned
                 print(f"[CONTACTS] Synced {len(cleaned)} contacts from phone")
             return
@@ -3638,6 +3703,12 @@ class AllConnectServer:
                                 "duration": int(it.get("duration", 0) or 0),
                             }
                         )
+                l_sha = hashlib.sha256(
+                    json.dumps(cleaned_logs, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+                if not payload.get("force") and l_sha == self._sync_hashes.get("call_log"):
+                    return
+                self._sync_hashes["call_log"] = l_sha
                 self.phone_call_log = cleaned_logs
                 print(f"[CALL LOG] Synced {len(cleaned_logs)} recent calls from phone")
             return
@@ -3665,7 +3736,19 @@ class AllConnectServer:
             raw_name = str(payload.get("name", "")).strip()
             audio_on_pc = bool(payload.get("audio_on_pc", False))
             muted = bool(payload.get("muted", False))
+            speaker_on = bool(payload.get("speaker_on", False))
+            if "mute_supported" in payload:
+                self._phone_call_caps["mute_supported"] = bool(payload.get("mute_supported", True))
+            if "speaker_supported" in payload:
+                self._phone_call_caps["speaker_supported"] = bool(payload.get("speaker_supported", True))
             ts = int(payload.get("ts", 0) or time.time())
+
+            is_fs = False
+            try:
+                is_fs = bool(await asyncio.to_thread(is_fullscreen_app_active))
+            except Exception:
+                is_fs = False
+            call_vis = self._get_call_controls_visibility(is_fullscreen=is_fs)
 
             resolved_name = self._resolve_caller_name(raw_name, raw_number)
             ctx_ai = self.adaptive_ai.get_context_state()
@@ -3675,6 +3758,7 @@ class AllConnectServer:
 
             if state == "ringing":
                 if self.adaptive_ai.on_phone_call_state_changed("ringing") == "pause":
+                    self._ai_paused_media = True
                     try:
                         from controls import send_media_command
                         await asyncio.to_thread(send_media_command, "play_pause")
@@ -3698,6 +3782,9 @@ class AllConnectServer:
                     "ai_tag": ai_tag,
                     "audio_on_pc": False,
                     "muted": False,
+                    "speaker_on": False,
+                    "mute_supported": bool(self._phone_call_caps.get("mute_supported", True)),
+                    "speaker_supported": bool(self._phone_call_caps.get("speaker_supported", True)),
                     "output_device": "",
                     "input_device": "",
                     "started_ts": 0,
@@ -3713,9 +3800,12 @@ class AllConnectServer:
                         phase="ringing",
                         audio_on_pc=False,
                         muted=False,
+                        speaker_on=False,
                         ai_tag=ai_tag,
-                        quick_reply=self.adaptive_ai.get_contextual_quick_reply(),
+                        quick_reply=self.adaptive_ai.get_contextual_quick_reply(is_fullscreen=is_fs),
                         privacy_masked=privacy_masked,
+                        call_controls_visibility=call_vis,
+                        start_minimized_pill=is_fs,
                     )
             elif state in ("active", "dialing"):
                 prev_state = self.active_call.get("state")
@@ -3729,6 +3819,7 @@ class AllConnectServer:
                 )
                 if prev_state == "idle":
                     if self.adaptive_ai.on_phone_call_state_changed("active") == "pause":
+                        self._ai_paused_media = True
                         try:
                             from controls import send_media_command
                             await asyncio.to_thread(send_media_command, "play_pause")
@@ -3758,7 +3849,7 @@ class AllConnectServer:
                         await self._forward_to_phone({"action": "call_control", "cmd": "transfer_to_phone"})
                         audio_on_pc = False
                         self.phone_state["call_audio_on_pc"] = False
-                        out_dev = "Phone Earpiece"
+                        out_dev = "Phone Speaker" if speaker_on else "Phone Earpiece"
                         in_dev = "Phone Mic"
                     elif ok_bridge:
                         out_dev = self.call_audio.output_device or "Laptop Speakers"
@@ -3769,7 +3860,7 @@ class AllConnectServer:
                 else:
                     if not in_handshake and self.call_audio.is_active:
                         await asyncio.to_thread(self.call_audio.stop)
-                    out_dev = "Phone Earpiece"
+                    out_dev = "Phone Speaker" if speaker_on else "Phone Earpiece"
                     in_dev = "Phone Mic"
 
                 self.active_call = {
@@ -3781,6 +3872,9 @@ class AllConnectServer:
                     "ai_tag": ai_tag,
                     "audio_on_pc": audio_on_pc,
                     "muted": muted,
+                    "speaker_on": speaker_on,
+                    "mute_supported": bool(self._phone_call_caps.get("mute_supported", True)),
+                    "speaker_supported": bool(self._phone_call_caps.get("speaker_supported", True)),
                     "output_device": out_dev,
                     "input_device": in_dev,
                     "started_ts": started_ts,
@@ -3795,8 +3889,11 @@ class AllConnectServer:
                     phase=eff_phase,
                     audio_on_pc=audio_on_pc,
                     muted=muted,
+                    speaker_on=speaker_on,
                     ai_tag=ai_tag,
                     privacy_masked=privacy_masked,
+                    call_controls_visibility=call_vis,
+                    start_minimized_pill=is_fs,
                 )
             else:
                 prev_state = self.active_call.get("state")
@@ -3809,12 +3906,14 @@ class AllConnectServer:
                         str(self.active_call.get("name") or ""),
                         str(self.active_call.get("number") or ""),
                     )
-                if self.adaptive_ai.on_phone_call_state_changed("idle") == "resume":
-                    try:
-                        from controls import send_media_command
-                        await asyncio.to_thread(send_media_command, "play_pause")
-                    except Exception:
-                        pass
+                if self.adaptive_ai.on_phone_call_state_changed("idle") == "resume" or self._ai_paused_media:
+                    if self._ai_paused_media:
+                        self._ai_paused_media = False
+                        try:
+                            from controls import send_media_command
+                            await asyncio.to_thread(send_media_command, "play_pause")
+                        except Exception:
+                            pass
                 self.notifications.dismiss_incoming_call()
                 self.call_audio.set_muted(False)
                 if self.call_audio.is_active:
@@ -3895,6 +3994,18 @@ class AllConnectServer:
                     self._last_clipboard_text = otp
                     self._schedule_secret_clipboard_autoclear(otp, delay_sec=60)
                 otp_copied = bool(cb_ok)
+
+            # Duplicate call toast suppression: custom Call Popup / Ultra Mini-Pill handles active calls.
+            _low_pkg = package_name.lower()
+            _low_app = app_name.lower()
+            _is_call_toast = (
+                "dialer" in _low_pkg
+                or "incallui" in _low_pkg
+                or "telecom" in _low_pkg
+                or _low_app in ("phone", "dialer", "calls", "incoming call")
+            )
+            if _is_call_toast and self.active_call.get("state") in ("ringing", "active", "dialing"):
+                return
 
             pred = self.adaptive_ai.ml.notif_importance.predict(app_name, title, title, text)
             suppress_popup, _ = self.adaptive_ai.should_suppress_popup(

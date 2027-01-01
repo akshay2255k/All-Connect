@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import '../theme/mobile_glass_theme.dart';
 import 'dart:io' show CompressionOptions, HttpClient, HttpHeaders, Socket, WebSocket;
+import 'package:cryptography/cryptography.dart' show Sha256;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
@@ -230,6 +231,17 @@ class ConnectionService extends ChangeNotifier {
   Uint8List? _lastSyncedClipboardImageBytes;
   String _lastSyncDirection = '';
   String _lastSentPhoneWallpaperSig = '';
+  String _lastSentContactsSha = '';
+  String _lastSentCallLogSha = '';
+
+  static Future<String> _sha256Hex(List<int> bytes) async {
+    final hash = await Sha256().hash(bytes);
+    final sb = StringBuffer();
+    for (final b in hash.bytes) {
+      sb.write(b.toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
+  }
 
   Completer<List<JsonMap>>? _pcFsRootsCompleter;
   final Map<String, Completer<JsonMap>> _pcFsListCompleters = {};
@@ -744,20 +756,20 @@ class ConnectionService extends ChangeNotifier {
         'getPhoneWallpaper',
       );
       if (b64 != null && b64.isNotEmpty) {
-        final prefixLen = b64.length > 32 ? 32 : b64.length;
-        final sig = '${b64.length}:${b64.substring(0, prefixLen)}';
+        final sig = await _sha256Hex(utf8.encode(b64));
         if (force || sig != _lastSentPhoneWallpaperSig) {
           _lastSentPhoneWallpaperSig = sig;
           await _sendEncrypted({
             'action': 'phone_wallpaper',
             'image_b64': b64,
+            if (force) 'force': true,
           });
         }
       }
     } catch (_) {}
   }
 
-  Future<void> _sendContactsAndCallLog() async {
+  Future<void> _sendContactsAndCallLog({bool force = false}) async {
     if (!isOnline || !_appServiceEnabled || _syncingCallsData) return;
     _syncingCallsData = true;
     try {
@@ -774,10 +786,15 @@ class ConnectionService extends ChangeNotifier {
             });
           }
         }
-        await _sendEncrypted({
-          'action': 'phone_contacts',
-          'items': contacts,
-        });
+        final cSha = await _sha256Hex(utf8.encode(jsonEncode(contacts)));
+        if (force || cSha != _lastSentContactsSha) {
+          _lastSentContactsSha = cSha;
+          await _sendEncrypted({
+            'action': 'phone_contacts',
+            'items': contacts,
+            if (force) 'force': true,
+          });
+        }
       }
 
       final rawLogs = await _nativeChannel.invokeMethod<dynamic>(
@@ -798,10 +815,15 @@ class ConnectionService extends ChangeNotifier {
             });
           }
         }
-        await _sendEncrypted({
-          'action': 'phone_call_log',
-          'items': logs,
-        });
+        final lSha = await _sha256Hex(utf8.encode(jsonEncode(logs)));
+        if (force || lSha != _lastSentCallLogSha) {
+          _lastSentCallLogSha = lSha;
+          await _sendEncrypted({
+            'action': 'phone_call_log',
+            'items': logs,
+            if (force) 'force': true,
+          });
+        }
       }
     } catch (_) {
     } finally {
@@ -865,7 +887,7 @@ class ConnectionService extends ChangeNotifier {
     }
 
     if (command == 'sync_calls_data') {
-      await _sendContactsAndCallLog();
+      await _sendContactsAndCallLog(force: payload['force'] == true);
       return;
     }
 
@@ -937,10 +959,15 @@ class ConnectionService extends ChangeNotifier {
     await _sendEncrypted({
       'action': 'call_state_update',
       'state': (state['state'] ?? 'idle').toString(),
+      'direction': (state['direction'] ?? 'incoming').toString(),
+      'phase': (state['phase'] ?? 'idle').toString(),
       'number': (state['number'] ?? '').toString(),
       'name': (state['name'] ?? '').toString(),
       'audio_on_pc': state['audio_on_pc'] == true,
       'muted': state['muted'] == true,
+      'speaker_on': state['speaker_on'] == true,
+      'mute_supported': state['mute_supported'] != false,
+      'speaker_supported': state['speaker_supported'] != false,
       'ts': (state['ts'] is num)
           ? (state['ts'] as num).toInt()
           : (DateTime.now().millisecondsSinceEpoch ~/ 1000),
@@ -972,6 +999,11 @@ class ConnectionService extends ChangeNotifier {
         res = await _nativeChannel.invokeMethod<dynamic>(
           'setCallMute',
           {'muted': payload['muted'] == true},
+        );
+      } else if (cmd == 'set_speaker') {
+        res = await _nativeChannel.invokeMethod<dynamic>(
+          'setCallSpeaker',
+          {'speakerOn': payload['speaker_on'] == true},
         );
       }
       if (res is Map && res['ok'] == false) {

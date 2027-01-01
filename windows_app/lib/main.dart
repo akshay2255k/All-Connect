@@ -252,6 +252,8 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   bool _hotspotEnabled = false;
   bool _btCallAudioReady = false;
   Map<String, dynamic> _hfpStatus = const {};
+  Map<String, dynamic> _callControlsVisibility = const {};
+  bool _callSpeakerOn = false;
   int _networkBars = 0;
   String _networkLabel = '';
 
@@ -1017,6 +1019,11 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         if (status['hfp_status'] is Map) {
           _hfpStatus = Map<String, dynamic>.from(status['hfp_status'] as Map);
         }
+        if (status['call_controls_visibility'] is Map) {
+          _callControlsVisibility = Map<String, dynamic>.from(
+            status['call_controls_visibility'] as Map,
+          );
+        }
         if (phoneState['bt_call_audio_ready'] is bool) {
           _btCallAudioReady = phoneState['bt_call_audio_ready'] as bool;
         }
@@ -1197,6 +1204,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
           _callNumber = (callMap['number'] ?? '').toString();
           _callAudioOnPc = callMap['audio_on_pc'] == true;
           _callMuted = callMap['muted'] == true;
+          _callSpeakerOn = callMap['speaker_on'] == true;
           _callOutputDevice = (callMap['output_device'] ?? '').toString();
           _callInputDevice = (callMap['input_device'] ?? '').toString();
           _callStartedTs = (callMap['started_ts'] is num)
@@ -2479,7 +2487,7 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
                       ),
                       if (!isRinging) const SizedBox(width: 10),
                     ],
-                    if (!isRinging)
+                    if (!isRinging && _callControlsVisibility['pc_audio_route_available'] == true)
                       PopupMenuButton<String>(
                         tooltip: _callInputDevice.isNotEmpty
                             ? 'Output: $routeBadgeLabel\nMic: $_callInputDevice\nClick to switch device'
@@ -2649,67 +2657,104 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
               ),
             ),
           ] else ...[
-            OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: _callAudioOnPc
-                    ? const Color(0xFF60A5FA)
-                    : const Color(0xFF00D2B8),
-                side: BorderSide(
-                  color: (_callAudioOnPc
-                          ? const Color(0xFF60A5FA)
-                          : const Color(0xFF00D2B8))
-                      .withValues(alpha: 0.55),
+            if (_callControlsVisibility['show_audio_route_toggle'] == true ||
+                _callControlsVisibility['pc_audio_route_available'] == true) ...[
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _callAudioOnPc
+                      ? const Color(0xFF60A5FA)
+                      : const Color(0xFF00D2B8),
+                  side: BorderSide(
+                    color: (_callAudioOnPc
+                            ? const Color(0xFF60A5FA)
+                            : const Color(0xFF00D2B8))
+                        .withValues(alpha: 0.55),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(11),
+                  ),
                 ),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(11),
+                onPressed: _callActionBusy
+                    ? null
+                    : () => _sendCallAction(
+                          _callAudioOnPc ? 'transfer_to_phone' : 'switch_to_pc',
+                        ),
+                icon: Icon(
+                  _callAudioOnPc
+                      ? Icons.phone_forwarded_rounded
+                      : Icons.headset_rounded,
+                  size: 16,
                 ),
-              ),
-              onPressed: _callActionBusy
-                  ? null
-                  : () => _sendCallAction(
-                        _callAudioOnPc ? 'transfer_to_phone' : 'switch_to_pc',
-                      ),
-              icon: Icon(
-                _callAudioOnPc
-                    ? Icons.phone_forwarded_rounded
-                    : Icons.headset_rounded,
-                size: 16,
-              ),
-              label: Text(
-                _callAudioOnPc ? 'Transfer to Phone' : 'Switch to Laptop',
-                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-              ),
-            ),
-            const SizedBox(width: 8),
-            OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                backgroundColor: _callMuted
-                    ? const Color(0xFFF59E0B).withValues(alpha: 0.16)
-                    : null,
-                foregroundColor:
-                    _callMuted ? const Color(0xFFF59E0B) : cs.onSurface,
-                side: BorderSide(
-                  color: _callMuted
-                      ? const Color(0xFFF59E0B)
-                      : cs.outlineVariant,
-                ),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(11),
+                label: Text(
+                  _callAudioOnPc ? 'Transfer to Phone' : 'Switch to Laptop',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                 ),
               ),
-              onPressed: _callActionBusy ? null : () => _sendCallAction('toggle_mute'),
-              icon: Icon(
-                _callMuted ? Icons.mic_off_rounded : Icons.mic_rounded,
-                size: 16,
+              const SizedBox(width: 8),
+            ],
+            if (_callControlsVisibility['show_mute'] != false) ...[
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: _callMuted
+                      ? const Color(0xFFF59E0B).withValues(alpha: 0.16)
+                      : null,
+                  foregroundColor:
+                      _callMuted ? const Color(0xFFF59E0B) : cs.onSurface,
+                  side: BorderSide(
+                    color: _callMuted
+                        ? const Color(0xFFF59E0B)
+                        : cs.outlineVariant,
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                ),
+                onPressed: _callActionBusy ? null : () => _sendCallAction('toggle_mute'),
+                icon: Icon(
+                  _callMuted ? Icons.mic_off_rounded : Icons.mic_rounded,
+                  size: 16,
+                ),
+                label: Text(
+                  _callMuted ? 'Unmute' : 'Mute',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
               ),
-              label: Text(
-                _callMuted ? 'Unmute Mic' : 'Mute Mic',
-                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              const SizedBox(width: 8),
+            ],
+            if (_callControlsVisibility['show_speaker_loud'] != false) ...[
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: _callSpeakerOn
+                      ? const Color(0xFF00D2B8).withValues(alpha: 0.16)
+                      : null,
+                  foregroundColor:
+                      _callSpeakerOn ? const Color(0xFF00D2B8) : cs.onSurface,
+                  side: BorderSide(
+                    color: _callSpeakerOn
+                        ? const Color(0xFF00D2B8)
+                        : cs.outlineVariant,
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                ),
+                onPressed: _callActionBusy ? null : () => _sendCallAction('toggle_speaker'),
+                icon: Icon(
+                  _callSpeakerOn
+                      ? Icons.volume_up_rounded
+                      : Icons.volume_down_rounded,
+                  size: 16,
+                ),
+                label: Text(
+                  _callSpeakerOn ? 'Speaker ON' : 'Speaker',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
               ),
-            ),
-            const SizedBox(width: 8),
+              const SizedBox(width: 8),
+            ],
             FilledButton.icon(
               style: FilledButton.styleFrom(
                 backgroundColor: const Color(0xFFDC2626),
@@ -5261,74 +5306,79 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
               ],
             ),
             const Spacer(),
-            Tooltip(
-              message: _hfpStatus['phone_link_conflict'] == true
-                  ? ((_hfpStatus['message'] ?? 'Microsoft Phone Link is holding Bluetooth Call audio. Disable Calls in Phone Link, then retry.').toString())
-                  : (_btCallAudioReady
-                      ? (_hfpStatus['native_win_hfp_active'] == true
-                          ? 'Native Windows 11 Hands-Free Call Audio active'
-                          : 'Call audio & microphone are routed through Bluetooth Hands-Free')
-                      : ((_hfpStatus['message'] ?? '').toString().isNotEmpty
-                          ? _hfpStatus['message'].toString()
-                          : 'For laptop mic & speaker during calls, enable "Phone calls" for this PC in phone Bluetooth settings')),
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                decoration: BoxDecoration(
-                  color: (_hfpStatus['phone_link_conflict'] == true
-                          ? const Color(0xFFEF4444)
-                          : (_btCallAudioReady
-                              ? const Color(0xFF22C55E)
-                              : const Color(0xFFF59E0B)))
-                      .withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: (_hfpStatus['phone_link_conflict'] == true
-                            ? const Color(0xFFEF4444)
-                            : (_btCallAudioReady
-                                ? const Color(0xFF22C55E)
-                                : const Color(0xFFF59E0B)))
-                        .withValues(alpha: 0.35),
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      _hfpStatus['phone_link_conflict'] == true
-                          ? Icons.warning_amber_rounded
-                          : (_btCallAudioReady
-                              ? Icons.headset_mic_rounded
-                              : Icons.bluetooth_audio_rounded),
-                      size: 14,
-                      color: _hfpStatus['phone_link_conflict'] == true
-                          ? const Color(0xFFEF4444)
-                          : (_btCallAudioReady
-                              ? const Color(0xFF22C55E)
-                              : const Color(0xFFF59E0B)),
+            Builder(
+              builder: (context) {
+                final hfpCode = (_hfpStatus['status_code'] ?? '').toString();
+                final isReady = hfpCode == 'native_hfp_ready' ||
+                    _btCallAudioReady ||
+                    _hfpStatus['native_win_hfp_active'] == true;
+                final pillColor = isReady
+                    ? const Color(0xFF22C55E)
+                    : (hfpCode == 'phone_link_conflict'
+                        ? const Color(0xFFF59E0B)
+                        : const Color(0xFF94A3B8));
+                final pillLabel = isReady
+                    ? (_hfpStatus['native_win_hfp_active'] == true
+                        ? 'Native Win11 HFP Ready'
+                        : 'BT Call Mic Ready')
+                    : ((_hfpStatus['label'] ?? '').toString().isNotEmpty
+                        ? _hfpStatus['label'].toString()
+                        : (hfpCode == 'windows_hfp_restricted'
+                            ? 'Audio on Phone (Win11 Restricted)'
+                            : (hfpCode == 'phone_link_conflict'
+                                ? 'Audio on Phone (Phone Link Active)'
+                                : (hfpCode == 'bt_not_paired'
+                                    ? 'BT Phone Audio Not Paired'
+                                    : 'Audio on Phone'))));
+                final rawMsg = (_hfpStatus['message'] ?? '').toString();
+                final plNote = _hfpStatus['phone_link_running'] == true &&
+                        hfpCode == 'windows_hfp_restricted' &&
+                        !rawMsg.toLowerCase().contains('phone link')
+                    ? '\nNote: Microsoft Phone Link is also running in background.'
+                    : '';
+                final tip = isReady
+                    ? 'Call audio & microphone are routed through Windows Bluetooth Hands-Free'
+                    : (rawMsg.isNotEmpty
+                        ? '$rawMsg$plNote'
+                        : 'Call audio stays on phone. Mute, Speaker, and End Call work from your laptop.');
+                return Tooltip(
+                  message: tip,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6,
                     ),
-                    const SizedBox(width: 6),
-                    Text(
-                      _hfpStatus['phone_link_conflict'] == true
-                          ? 'Phone Link Blocking Calls'
-                          : (_btCallAudioReady
-                              ? (_hfpStatus['native_win_hfp_active'] == true
-                                  ? 'Native Win11 HFP Ready'
-                                  : 'BT Call Mic Ready')
-                              : 'BT Phone Audio: Check Settings'),
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: _hfpStatus['phone_link_conflict'] == true
-                            ? const Color(0xFFEF4444)
-                            : (_btCallAudioReady
-                                ? const Color(0xFF22C55E)
-                                : const Color(0xFFF59E0B)),
+                    decoration: BoxDecoration(
+                      color: pillColor.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: pillColor.withValues(alpha: 0.35),
                       ),
                     ),
-                  ],
-                ),
-              ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          isReady
+                              ? Icons.headset_mic_rounded
+                              : Icons.phone_in_talk_rounded,
+                          size: 14,
+                          color: pillColor,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          pillLabel,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: pillColor,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
             ),
             const SizedBox(width: 8),
             IconButton.filledTonal(
