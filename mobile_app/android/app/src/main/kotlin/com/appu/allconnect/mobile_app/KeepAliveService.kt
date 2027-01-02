@@ -506,13 +506,17 @@ class KeepAliveService : Service() {
 
     private val reconnectTickRunnable = object : Runnable {
         override fun run() {
-            if (!isRunning || !AppPowerState.isEnabled(this@KeepAliveService)) return
+            if (!isRunning ||
+                !AppPowerState.isEnabled(this@KeepAliveService) ||
+                AppPowerState.isGameModeSuspended(this@KeepAliveService)
+            ) return
             if (!PhoneAdaptiveAiEngine.overnightDeepSleep && !PhoneAdaptiveAiEngine.gameModeActive) {
                 acquireBgReconnectWakeLock()
                 NativeBridge.triggerBackgroundReconnect(this@KeepAliveService)
             }
             val delay = when {
                 PhoneAdaptiveAiEngine.overnightDeepSleep -> 90_000L
+                PhoneAdaptiveAiEngine.screenOff -> 45_000L
                 PhoneAdaptiveAiEngine.pocketOrFaceDown -> 45_000L
                 PhoneAdaptiveAiEngine.gameModeActive -> 35_000L
                 PhoneAdaptiveAiEngine.syncedPerformanceMode == "quiet" -> 30_000L
@@ -525,7 +529,7 @@ class KeepAliveService : Service() {
     }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (!AppPowerState.isEnabled(this)) return@OnPrimaryClipChangedListener
+        if (!AppPowerState.isEnabled(this) || AppPowerState.isGameModeSuspended(this)) return@OnPrimaryClipChangedListener
         if (PhoneAdaptiveAiEngine.gameModeActive) return@OnPrimaryClipChangedListener
         if (!AppPowerState.isBgPrefEnabled(this, "bg_auto_copy")) return@OnPrimaryClipChangedListener
         if (isRecentlyWrittenFromPc()) return@OnPrimaryClipChangedListener

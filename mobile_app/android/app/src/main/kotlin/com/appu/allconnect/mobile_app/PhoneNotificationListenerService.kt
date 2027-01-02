@@ -605,6 +605,10 @@ class PhoneNotificationListenerService : NotificationListenerService() {
             }
             return
         }
+        // True Full-Stop while gaming: zero forwarding, zero alerts, zero work
+        if (AppPowerState.isGameModeSuspended(applicationContext)) {
+            return
+        }
         // Always inspect CATEGORY_CALL & dialer ongoing notifications BEFORE bg_notif_otp exit
         // so caller-ID extraction still works when notification mirroring is toggled OFF!
         handleCallNotificationIfMatch(applicationContext, sbn)

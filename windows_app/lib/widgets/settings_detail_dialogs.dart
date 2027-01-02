@@ -294,6 +294,9 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
                         title: 'Live AI Status & Connection Route',
                         rows: [
                           ('Active AI Mode', _activeModeLabel()),
+                          ('VLC Full-Screen Hibernation', _contextState['vlc_fullscreen_hibernate'] == true ? 'ACTIVE (Peak Low-Power Mode)' : 'Standby'),
+                          ('Laptop 20% Battery Standby', _contextState['laptop_battery_standby'] == true ? 'PAUSED (Auto-resumes at 21%)' : 'Normal'),
+                          ('Phone Game Full-Stop', _contextState['phone_game_mode_suspended'] == true ? 'Phone Gaming — Paused (${_contextState['phone_game_package'] ?? 'Game'})' : 'Standby'),
                           ('Performance Tier', perfAuto ? 'AI Auto → $effMode' : 'Manual → $effMode'),
                           ('Connection Route', '${widget.connectionMode.toUpperCase()} • ${widget.securityMode}'),
                           ('RTT / Jitter / Drop Risk', '${netDrop['ewma_rtt_ms'] ?? 0} ms / ${netDrop['ewma_jitter_ms'] ?? 0} ms / ${(((netDrop['drop_risk_score'] as num?) ?? 0) * 100).round()}%'),
@@ -469,6 +472,9 @@ class _AdaptiveAiDetailsDialogState extends State<_AdaptiveAiDetailsDialog> {
                             const SizedBox(height: 6),
                             for (final item in [
                               ('auto_game_mode', 'Auto Game Mode (blocks Companion Panel & lowers CPU priority)'),
+                              ('vlc_fullscreen_hibernate', 'VLC Full-Screen Peak Hibernation (keeps only low-power heartbeat)'),
+                              if (_showHiddenFeatures || _pcFeatureVisibility['laptop_battery_standby_20'] != false)
+                                ('laptop_battery_standby_20', 'Laptop 20% Battery Auto-Standby (auto-resumes at 21%)'),
                               if (_showHiddenFeatures || _pcFeatureVisibility['laptop_battery_alerts'] != false)
                                 ('smart_battery_alerts', 'Two-Way Smart Battery Health Alerts'),
                               ('otp_auto_clear_60s', '60-Second OTP & Secret Clipboard Auto-Clear'),

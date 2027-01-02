@@ -348,6 +348,10 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
   DateTime? _onboardingGraceUntil;
   bool _openingAppWindow = false;
   bool _offlineHotspotBusy = false;
+  bool _vlcFullscreenHibernate = false;
+  bool _laptopBatteryStandby = false;
+  bool _phoneGameModeSuspended = false;
+  int _pollTickCount = 0;
   int _smsListGen = 0;
   int _smsThreadGen = 0;
   final ScrollController _smsThreadScrollCtrl = ScrollController();
@@ -468,8 +472,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final hidden =
-        state == AppLifecycleState.hidden || state == AppLifecycleState.paused;
+    final hidden = state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive;
     if (hidden != _windowHidden) {
       _windowHidden = hidden;
       if (!hidden && mounted) {
@@ -507,7 +512,20 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
     _pollTimer = Timer.periodic(
       const Duration(seconds: 2),
       (_) {
-        if (!_windowHidden) _pollServer();
+        _pollTickCount++;
+        if (_windowHidden) {
+          // Throttle hidden/tray polling down to every 12s to save laptop battery
+          if (_pollTickCount % 6 == 0) _pollServer();
+          return;
+        }
+        if (_vlcFullscreenHibernate ||
+            _laptopBatteryStandby ||
+            _phoneGameModeSuspended) {
+          // Minimal 10s polling while hibernating, in 20% Battery Standby, or phone game full-stop
+          if (_pollTickCount % 5 == 0) _pollServer();
+          return;
+        }
+        _pollServer();
       },
     );
     _callsPollTimer = Timer.periodic(
@@ -1008,6 +1026,9 @@ class _PhoneLinkWorkspaceState extends State<PhoneLinkWorkspace>
         }
         _phoneBtMac = (status['phone_bt_mac'] ?? '').toString();
         _phoneBtName = (status['phone_bt_name'] ?? '').toString();
+        _vlcFullscreenHibernate = status['vlc_fullscreen_hibernate'] == true;
+        _laptopBatteryStandby = status['laptop_battery_standby'] == true;
+        _phoneGameModeSuspended = status['phone_game_mode_suspended'] == true;
         _globalReady =
             (status['global_ws_url'] ?? '').toString().trim().isNotEmpty;
         _gatewayVersion = (status['gateway_version'] as num?)?.toInt() ?? 0;

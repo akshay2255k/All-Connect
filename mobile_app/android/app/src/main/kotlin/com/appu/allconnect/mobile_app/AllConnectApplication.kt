@@ -16,6 +16,8 @@ class AllConnectApplication : Application() {
                 return
             }
         }
+        // Clear any stale game-mode suspend flag on cold launch so a mid-game reboot never locks out the user
+        AppPowerState.setGameModeSuspended(this, false)
         NativeBridge.getOrCreateEngine(this)
         if (AppPowerState.isEnabled(this)) {
             val intent = Intent(this, KeepAliveService::class.java).apply {

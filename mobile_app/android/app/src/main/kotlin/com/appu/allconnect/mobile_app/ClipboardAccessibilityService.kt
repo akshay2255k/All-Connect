@@ -50,7 +50,7 @@ class ClipboardAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
-            if (!AppPowerState.isEnabled(this)) return
+            if (!AppPowerState.isEnabled(this) || AppPowerState.isGameModeSuspended(this)) return
             if (!AppPowerState.isBgPrefEnabled(this, "bg_auto_copy")) return
             if (event == null) return
             if (event.packageName?.toString() == packageName) return

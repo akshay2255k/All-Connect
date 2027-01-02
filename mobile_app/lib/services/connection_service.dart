@@ -229,6 +229,10 @@ class ConnectionService extends ChangeNotifier {
   String _effectivePerformanceMode = 'balanced';
   Map<String, dynamic> _adaptiveAiSummary = {};
   Map<String, dynamic> _phoneAiState = {};
+  bool _vlcFullscreenHibernate = false;
+  bool _laptopBatteryStandby = false;
+  bool _gameModeSuspended = false;
+  String _gameModePackage = '';
   String _lastSyncedClipboardText = '';
   Uint8List? _lastSyncedClipboardImageBytes;
   String _lastSyncDirection = '';
@@ -347,6 +351,10 @@ class ConnectionService extends ChangeNotifier {
       Map<String, dynamic>.unmodifiable(_adaptiveAiSummary);
   Map<String, dynamic> get phoneAiState =>
       Map<String, dynamic>.unmodifiable(_phoneAiState);
+  bool get vlcFullscreenHibernate => _vlcFullscreenHibernate;
+  bool get laptopBatteryStandby => _laptopBatteryStandby;
+  bool get gameModeSuspended => _gameModeSuspended;
+  String get gameModePackage => _gameModePackage;
 
   Future<Map<String, dynamic>> refreshPhoneAiState() async {
     try {
@@ -746,11 +754,16 @@ class ConnectionService extends ChangeNotifier {
   }
 
   Future<void> _sendPhoneWallpaper({bool force = false}) async {
-    if (!isOnline || !_appServiceEnabled || !getBgPref('bg_wallpaper_sync')) {
+    if (!isOnline ||
+        !_appServiceEnabled ||
+        _gameModeSuspended ||
+        !getBgPref('bg_wallpaper_sync')) {
       return;
     }
     if (!force &&
-        (_phoneAiState['phone_game_mode'] == true ||
+        (_vlcFullscreenHibernate ||
+            _laptopBatteryStandby ||
+            _phoneAiState['phone_game_mode'] == true ||
             _phoneAiState['pocket_power_saver_active'] == true)) {
       return;
     }
@@ -773,7 +786,15 @@ class ConnectionService extends ChangeNotifier {
   }
 
   Future<void> _sendContactsAndCallLog({bool force = false}) async {
-    if (!isOnline || !_appServiceEnabled || _syncingCallsData) return;
+    if (!isOnline ||
+        !_appServiceEnabled ||
+        _gameModeSuspended ||
+        _syncingCallsData) {
+      return;
+    }
+    if (!force && (_vlcFullscreenHibernate || _laptopBatteryStandby)) {
+      return;
+    }
     _syncingCallsData = true;
     try {
       final rawContacts = await _nativeChannel.invokeMethod<dynamic>(
@@ -1372,7 +1393,9 @@ class ConnectionService extends ChangeNotifier {
     Map<dynamic, dynamic> raw, {
     bool forceSend = false,
   }) async {
-    if (!_appServiceEnabled || !getBgPref('bg_notif_otp')) {
+    if (!_appServiceEnabled ||
+        _gameModeSuspended ||
+        !getBgPref('bg_notif_otp')) {
       return;
     }
     if (!forceSend &&
@@ -2351,7 +2374,48 @@ class ConnectionService extends ChangeNotifier {
           }));
         }
       }
+    } else if (call.method == 'onPhoneGameModeFullStop') {
+      final args = call.arguments;
+      final pkg = (args is Map ? (args['package'] ?? '') : '').toString();
+      _gameModeSuspended = true;
+      _gameModePackage = pkg;
+      _phoneAiState = {
+        ..._phoneAiState,
+        'game_mode_suspended': true,
+        'phone_game_mode': true,
+        if (pkg.isNotEmpty) 'game_package': pkg,
+      };
+      if (isOnline) {
+        try {
+          await _sendEncrypted({
+            'action': 'phone_game_mode_suspended',
+            'suspended': true,
+            'package': pkg,
+          }).timeout(const Duration(milliseconds: 300));
+        } catch (_) {}
+      }
+      _reconnectTimer?.cancel();
+      _stopFirebaseDeviceWatch();
+      _closeSocketOnly(notify: false, stopActiveMedia: true);
+      _statusMessage = 'Paused for Game Mode';
+      notifyListeners();
+    } else if (call.method == 'onPhoneGameModeResumed') {
+      _gameModeSuspended = false;
+      _gameModePackage = '';
+      _phoneAiState = {
+        ..._phoneAiState,
+        'game_mode_suspended': false,
+        'phone_game_mode': false,
+      };
+      notifyListeners();
+      if (_appServiceEnabled && !_manualDisconnect && _pairedPc != null) {
+        _startFirebaseDeviceWatch();
+        unawaited(connectToSavedPc(supersede: true));
+      }
     } else if (call.method == 'onBackgroundReconnectTick') {
+      if (_gameModeSuspended) {
+        return;
+      }
       if (!_initialized) {
         await init();
       }
@@ -3434,6 +3498,9 @@ class ConnectionService extends ChangeNotifier {
       return false;
     }
 
+    if (_gameModeSuspended) {
+      return false;
+    }
     if (_pairedPc == null || _sharedKeyBytes == null) {
       _statusMessage = 'No paired laptop. Scan QR to connect.';
       notifyListeners();
@@ -3718,6 +3785,7 @@ class ConnectionService extends ChangeNotifier {
 
   void _scheduleAutoReconnect() {
     if (!_appServiceEnabled ||
+        _gameModeSuspended ||
         _manualDisconnect ||
         _pairedPc == null ||
         isOnline) {
@@ -6061,6 +6129,35 @@ class ConnectionService extends ChangeNotifier {
         if (_applyAdaptiveAiSync(payload['adaptive_ai'])) {
           notifyListeners();
         }
+      } else if (action == 'ai_mode_sync') {
+        final vlcHib = payload['vlc_fullscreen_hibernate'] == true;
+        final laptopSb = payload['laptop_battery_standby'] == true;
+        final changed = vlcHib != _vlcFullscreenHibernate ||
+            laptopSb != _laptopBatteryStandby;
+        _vlcFullscreenHibernate = vlcHib;
+        _laptopBatteryStandby = laptopSb;
+        if (changed) {
+          notifyListeners();
+        }
+      } else if (action == 'laptop_battery_standby') {
+        final pct = (payload['battery_percent'] as num?)?.toInt();
+        final active = payload['active'] != false;
+        _laptopBatteryStandby = active;
+        if (active) {
+          _statusMessage = pct != null
+              ? 'Laptop in $pct% Battery Standby (auto-resumes at 21%)'
+              : 'Laptop in Battery Standby (auto-resumes at 21%)';
+          _reconnectTimer?.cancel();
+          _reconnectTimer = Timer(const Duration(seconds: 30), () {
+            if (_appServiceEnabled &&
+                !_gameModeSuspended &&
+                !_manualDisconnect &&
+                !isOnline) {
+              unawaited(connectToSavedPc());
+            }
+          });
+        }
+        notifyListeners();
       } else if (action == 'laptop_battery_alert') {
         if (_appServiceEnabled && _toggles['battery_alerts'] != false) {
           _lastServerLaptopAlertTs = DateTime.now().millisecondsSinceEpoch;

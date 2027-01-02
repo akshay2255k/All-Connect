@@ -36,7 +36,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from app_paths import get_data_dir, get_engine_dir, get_programdata_dir, is_frozen
 from bt_audio import BluetoothAudioBridge, get_pc_bluetooth_info
-from adaptive_ai import AdaptiveAiProfiler
+from adaptive_ai import AdaptiveAiProfiler, set_process_eco_qos
 from plugin_loader import PluginLoader
 from call_audio import CallAudioBridge
 from companion_panel import CompanionPanelManager
@@ -1092,20 +1092,167 @@ class AllConnectServer:
         self._otp_autoclear_task = asyncio.create_task(_clear_worker())
 
     def can_open_companion_panel(self) -> tuple[bool, str]:
-        """Strictly blocks Companion Side Panel when toggled OFF OR during Auto Game Mode."""
+        """Strictly blocks Companion Side Panel when toggled OFF OR during Auto Game Mode / VLC Hibernate / Battery Standby."""
         if not self._is_feature_enabled("companion_side_panel"):
             return False, "Companion Side Panel is OFF (click the Phone logo to enable)"
+        if self.adaptive_ai.laptop_battery_standby:
+            return False, "Paused while laptop is in 20% Battery Standby (auto-resumes at 21%)"
+        if self.adaptive_ai.vlc_fullscreen_hibernate:
+            return False, "Paused while VLC Full-Screen Peak Hibernation is active"
         if self.adaptive_ai.game_mode_active:
             return False, "Blocked while Auto Game Mode is active"
         return True, ""
 
+    async def _enter_laptop_battery_standby(self, pct: int) -> None:
+        msg = f"Laptop battery hit {pct}% — All Connect paused (auto-resumes at 21%)"
+        if self.connected_clients:
+            try:
+                await self._forward_to_phone(
+                    {
+                        "action": "laptop_battery_standby",
+                        "active": True,
+                        "battery_percent": pct,
+                        "message": msg,
+                    }
+                )
+                await asyncio.sleep(0.25)
+            except Exception:
+                pass
+        try:
+            self.screen_cast_active = False
+            self._vcam_phone_streaming = False
+            self.phone_state["vcam_active"] = False
+            if self.universal_input.is_active:
+                self.universal_input.stop()
+            if self.companion_panel.is_open():
+                self.companion_panel.hide()
+        except Exception:
+            pass
+        # Close active phone WebSockets cleanly so CPU/network drain drops near 0%
+        for dev_id, ws in list(self.connected_clients.items()):
+            try:
+                await ws.close(code=4005, reason="Laptop battery standby")
+            except Exception:
+                pass
+            self.connected_clients.pop(dev_id, None)
+        if self.enable_global_tunnel:
+            try:
+                await self.global_tunnel.stop()
+            except Exception:
+                pass
+        try:
+            import gc as _gc
+
+            _gc.collect()
+            set_process_eco_qos(True)
+        except Exception:
+            pass
+
+    async def _exit_laptop_battery_standby(self) -> None:
+        try:
+            set_process_eco_qos(False)
+        except Exception:
+            pass
+        if self.enable_global_tunnel:
+            try:
+                await self.global_tunnel.start(
+                    wait_timeout=10.0,
+                    on_url_ready=self._on_global_url_ready,
+                )
+                await self._publish_firebase_endpoints(force=True)
+            except Exception:
+                pass
+
     async def _master_ai_loop(self) -> None:
-        """Silent <0.5% CPU background Master AI loop (modes, battery, digest, watchdog)."""
+        """Silent <0.5% CPU background Master AI loop (VLC hibernate, 20%/21% standby, modes, battery, digest, watchdog)."""
+        no_client_since: float | None = None
+        last_full_tick_ts = 0.0
         while True:
             try:
+                now_mono = time.monotonic()
+                pc_vis = self.adaptive_ai.get_pc_feature_visibility()
+                has_batt = bool(pc_vis.get("laptop_battery_standby_20", pc_vis.get("laptop_battery_alerts", True)))
+
+                # 1. Laptop 20% Battery Auto-Standby / exact 21% Auto-Resume hysteresis
+                if has_batt:
+                    bat_info = await asyncio.to_thread(get_laptop_battery_info)
+                    lp_pct = bat_info.get("battery_percent")
+                    lp_chg = bool(bat_info.get("is_charging", False))
+                    st_action, st_pct = self.adaptive_ai.evaluate_laptop_battery_standby(
+                        has_battery=has_batt,
+                        battery_percent=lp_pct,
+                        is_charging=lp_chg,
+                        now_mono=now_mono,
+                    )
+                    if st_action == "enter":
+                        await self._enter_laptop_battery_standby(st_pct)
+                        await asyncio.sleep(15.0)
+                        continue
+                    elif st_action == "exit":
+                        await self._exit_laptop_battery_standby()
+                else:
+                    bat_info = {}
+                    lp_pct = None
+                    lp_chg = True
+
+                # While in 20% Battery Standby, keep ONLY ultra-light 15s battery watcher
+                if self.adaptive_ai.laptop_battery_standby:
+                    await asyncio.sleep(15.0)
+                    continue
+
+                # 2. VLC Full-Screen Peak Hibernation (1.5s debounce enter, immediate exit)
+                cinema_attached = bool(self.vlc_cinema.state == "playing" and getattr(self.vlc_cinema, "client_attached", False))
+                vlc_changed, vlc_hib = await asyncio.to_thread(
+                    lambda: self.adaptive_ai.evaluate_vlc_fullscreen_hibernate(
+                        vlc_cinema_attached=cinema_attached,
+                        now_mono=now_mono,
+                    )
+                )
+                if vlc_changed:
+                    if vlc_hib and self.companion_panel.is_open():
+                        self.companion_panel.hide()
+                    if self.connected_clients:
+                        await self._forward_to_phone(
+                            {
+                                "action": "ai_mode_sync",
+                                "vlc_fullscreen_hibernate": vlc_hib,
+                            }
+                        )
+                if vlc_hib:
+                    # Keep ONLY lightweight 2s foreground-window exit probe while hibernating
+                    await asyncio.sleep(2.0)
+                    continue
+
+                # 3. Idle / Battery EcoQoS throttling (restores immediately when active stream runs)
+                active_stream = bool(
+                    self.screen_cast_active
+                    or self._vcam_phone_streaming
+                    or self.vlc_cinema.state == "playing"
+                    or self.active_call.get("state") in ("ringing", "active")
+                    or getattr(self.transfer_server, "is_transferring", False)
+                )
+                if self.connected_clients:
+                    no_client_since = None
+                elif no_client_since is None:
+                    no_client_since = now_mono
+                idle_long = no_client_since is not None and (now_mono - no_client_since) >= 60.0
+                if active_stream:
+                    set_process_eco_qos(False)
+                elif (has_batt and not lp_chg) or idle_long:
+                    set_process_eco_qos(True)
+                else:
+                    set_process_eco_qos(False)
+
+                # Run full heavy AI tick every 10-15s (or 25s on battery/idle) while keeping VLC probe at 2s
+                eff = self.adaptive_ai.get_performance_state().get("effective_mode", "balanced")
+                full_interval = 25.0 if ((has_batt and not lp_chg) or idle_long) else (15.0 if eff == "quiet" else 10.0)
+                if (now_mono - last_full_tick_ts) < full_interval:
+                    await asyncio.sleep(2.0)
+                    continue
+                last_full_tick_ts = now_mono
+
                 wl = "vlc_cinema" if self.vlc_cinema.state == "playing" else "normal"
                 await asyncio.to_thread(self.adaptive_ai.update_runtime_metrics, wl)
-                pc_vis = self.adaptive_ai.get_pc_feature_visibility()
                 try:
                     _pc_info = self.adaptive_ai.get_profile().get("pc") or {}
                     self.call_audio.set_oem_audio_stacks(_pc_info.get("oem_audio_stacks") or [])
@@ -1122,8 +1269,6 @@ class AllConnectServer:
                 # Laptop -> Phone exact battery health alerts (20% drain; 70/80/90/100% charge)
                 # Auto-skipped on Desktop PCs without an internal battery!
                 if pc_vis.get("laptop_battery_alerts", True):
-                    bat_info = await asyncio.to_thread(get_laptop_battery_info)
-                    lp_chg = bool(bat_info.get("is_charging", False))
                     new_pwr_prof = self.adaptive_ai.apply_power_state_check(lp_chg)
                     if new_pwr_prof is not None and self.mirror_quality_tier == "auto" and self.connected_clients:
                         await self._forward_to_phone(
@@ -1134,7 +1279,6 @@ class AllConnectServer:
                             }
                         )
                     if self._is_feature_enabled("battery_alerts"):
-                        lp_pct = bat_info.get("battery_percent")
                         if lp_pct is not None and int(lp_pct) > 0:
                             pc_name = str(self.security.identity.get("device_name", "Laptop") or "Laptop")
                             alerts = self.adaptive_ai.evaluate_laptop_battery(
@@ -1187,8 +1331,7 @@ class AllConnectServer:
                 raise
             except Exception:
                 pass
-            eff = self.adaptive_ai.get_performance_state().get("effective_mode", "balanced")
-            await asyncio.sleep(15.0 if eff == "quiet" else 10.0)
+            await asyncio.sleep(2.0)
 
     def _cancel_proximity_lock(self, *, reset_samples: bool = False) -> None:
         task = self._proximity_lock_task
@@ -1634,7 +1777,10 @@ class AllConnectServer:
 
     async def _network_sync_loop(self) -> None:
         while True:
-            await asyncio.sleep(5.0)
+            hib = self.adaptive_ai.vlc_fullscreen_hibernate or self.adaptive_ai.laptop_battery_standby
+            await asyncio.sleep(15.0 if hib else (10.0 if not self.connected_clients else 5.0))
+            if hib:
+                continue
             try:
                 await self._publish_firebase_endpoints(force=False)
             except asyncio.CancelledError:
@@ -2182,6 +2328,9 @@ class AllConnectServer:
                     "phone_bt_mac": str(self.phone_state.get("phone_bt_mac", "") or ""),
                     "phone_bt_name": str(self.phone_state.get("phone_bt_name", "") or ""),
                     "bt_onboarding_verified": bool(self._bt_onboarding_verified),
+                    "vlc_fullscreen_hibernate": self.adaptive_ai.vlc_fullscreen_hibernate,
+                    "laptop_battery_standby": self.adaptive_ai.laptop_battery_standby,
+                    "phone_game_mode_suspended": self.adaptive_ai.phone_game_mode_suspended,
                     "adaptive_profile": self.adaptive_ai.get_profile(),
                     "pc_feature_visibility": self.adaptive_ai.get_pc_feature_visibility(),
                     "companion_panel_open": self.companion_panel.is_open(),
@@ -3405,8 +3554,9 @@ class AllConnectServer:
         last_seq = -1
 
         while True:
-            await asyncio.sleep(0.6)
-            if not self.connected_clients or not self._is_feature_enabled("clipboard_sync"):
+            hib = self.adaptive_ai.vlc_fullscreen_hibernate or self.adaptive_ai.laptop_battery_standby
+            await asyncio.sleep(3.0 if (hib or not self.connected_clients) else 0.6)
+            if hib or not self.connected_clients or not self._is_feature_enabled("clipboard_sync"):
                 continue
 
             if sys.platform == "win32":
@@ -3718,6 +3868,14 @@ class AllConnectServer:
                 self._sync_hashes["call_log"] = l_sha
                 self.phone_call_log = cleaned_logs
                 print(f"[CALL LOG] Synced {len(cleaned_logs)} recent calls from phone")
+            return
+
+        if action == "phone_game_mode_suspended":
+            active = bool(payload.get("active", True))
+            pkg = str(payload.get("game_package") or "").strip()
+            self.adaptive_ai.set_phone_game_mode_suspended(active, pkg)
+            self.phone_state["phone_game_mode"] = active
+            self.phone_state["phone_game_mode_suspended"] = active
             return
 
         if action == "phone_battery_auto_shutdown":

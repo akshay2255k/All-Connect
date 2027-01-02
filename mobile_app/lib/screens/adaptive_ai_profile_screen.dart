@@ -136,6 +136,24 @@ class _AdaptiveAiProfileScreenState extends State<AdaptiveAiProfileScreen> {
                   ('Performance Mode', perfAuto ? 'AI Auto → $effMode' : 'Manual → $manMode'),
                   ('Connection Channel', widget.connection.isOnline ? '${widget.connection.connectionMode.toUpperCase()} • Encrypted' : 'Offline'),
                   ('Network Drop Risk', '$dropRiskPct%'),
+                  (
+                    'VLC Full-Screen Hibernation',
+                    widget.connection.vlcFullscreenHibernate
+                        ? 'Active (Peak Power Saved)'
+                        : 'Idle',
+                  ),
+                  (
+                    'Laptop Battery Standby (20%/21%)',
+                    widget.connection.laptopBatteryStandby
+                        ? 'Standby (Resumes at 21%)'
+                        : 'Active',
+                  ),
+                  (
+                    'Phone Game Full-Stop',
+                    widget.connection.gameModeSuspended
+                        ? 'Suspended (${widget.connection.gameModePackage.isNotEmpty ? widget.connection.gameModePackage : 'Game'})'
+                        : 'Ready',
+                  ),
                 ],
               ),
               const SizedBox(height: 12),

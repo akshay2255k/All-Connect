@@ -184,6 +184,7 @@ def compute_pc_feature_visibility(
 
     visibility: dict[str, Any] = {
         "laptop_battery_alerts": has_battery,
+        "laptop_battery_standby_20": has_battery,
         "smart_power_display_profile": has_battery,
         "bluetooth_features": has_pc_bt,
         "offline_bt_hotspot": has_pc_bt,
@@ -210,6 +211,7 @@ def compute_pc_feature_visibility(
 
     if not has_battery:
         hidden.append({"key": "laptop_battery_alerts", "label": "Laptop Battery Health Alerts", "reason": "Desktop PC detected (no internal battery)"})
+        hidden.append({"key": "laptop_battery_standby_20", "label": "Laptop 20% Battery Auto-Standby", "reason": "Desktop PC detected (no internal battery)"})
         hidden.append({"key": "smart_power_display_profile", "label": "AC/Battery Display Profile", "reason": "Desktop PC always runs on AC power"})
         auto_applied.append("Desktop PC detected → Battery alerts auto-hidden")
     if not has_pc_bt:
@@ -856,11 +858,159 @@ def _trim_process_working_set() -> None:
     try:
         gc.collect()
         if sys.platform == "win32":
+            from ctypes import wintypes
+
             psapi = ctypes.windll.psapi
             k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.argtypes = []
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+            psapi.EmptyWorkingSet.restype = wintypes.BOOL
             psapi.EmptyWorkingSet(k32.GetCurrentProcess())
     except Exception:
         pass
+
+
+def set_process_eco_qos(low: bool) -> bool:
+    """Applies Windows EcoQoS (ProcessPowerThrottling) + priority class safely."""
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+
+        class _ProcessPowerThrottlingState(ctypes.Structure):
+            _fields_ = [
+                ("Version", wintypes.ULONG),
+                ("ControlMask", wintypes.ULONG),
+                ("StateMask", wintypes.ULONG),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.argtypes = []
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetPriorityClass.restype = wintypes.BOOL
+
+        proc = k32.GetCurrentProcess()
+        state = _ProcessPowerThrottlingState()
+        state.Version = 1
+        state.ControlMask = 0x1
+        state.StateMask = 0x1 if low else 0x0
+        k32.SetProcessInformation(proc, 4, ctypes.byref(state), ctypes.sizeof(state))
+        k32.SetPriorityClass(proc, 0x00004000 if low else 0x00000020)
+        return True
+    except Exception:
+        return False
+
+
+def detect_foreground_vlc_fullscreen() -> bool:
+    """Returns True ONLY when foreground window is non-minimized vlc.exe in TRUE full-screen."""
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+
+        class _MonitorInfo(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u32.GetWindowRect.restype = wintypes.BOOL
+        u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.GetWindowLongW.restype = wintypes.LONG
+        u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u32.MonitorFromWindow.restype = wintypes.HMONITOR
+        u32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MonitorInfo)]
+        u32.GetMonitorInfoW.restype = wintypes.BOOL
+
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        hwnd = u32.GetForegroundWindow()
+        if not hwnd or u32.IsIconic(hwnd):
+            return False
+
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return False
+
+        hproc = k32.OpenProcess(0x1000, False, pid.value)
+        if not hproc:
+            return False
+        try:
+            buf_len = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(512)
+            if not k32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(buf_len)):
+                return False
+            exe_name = Path(buf.value).name.lower()
+            if exe_name != "vlc.exe":
+                return False
+        finally:
+            k32.CloseHandle(hproc)
+
+        rect = wintypes.RECT()
+        if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+        hmon = u32.MonitorFromWindow(hwnd, 2)
+        if not hmon:
+            return False
+        mi = _MonitorInfo()
+        mi.cbSize = ctypes.sizeof(_MonitorInfo)
+        if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return False
+
+        mon = mi.rcMonitor
+        work = mi.rcWork
+        covers_monitor = (
+            rect.left <= mon.left + 2
+            and rect.top <= mon.top + 2
+            and rect.right >= mon.right - 2
+            and rect.bottom >= mon.bottom - 2
+        )
+        if not covers_monitor:
+            return False
+
+        style = int(u32.GetWindowLongW(hwnd, -16))
+        is_borderless = (style & 0x00C00000) == 0
+        covers_taskbar = (
+            work.left != mon.left
+            or work.top != mon.top
+            or work.right != mon.right
+            or work.bottom != mon.bottom
+        )
+        return bool(is_borderless or covers_taskbar)
+    except Exception:
+        return False
 
 
 def scan_pc_profile() -> dict[str, Any]:
@@ -1036,6 +1186,8 @@ class AdaptiveAiProfiler:
             "media_auto_handoff": True,
             "storage_cache_auto_cleaner": True,
             "call_ai_clear_voice": True,
+            "vlc_fullscreen_hibernate": True,
+            "laptop_battery_standby_20": True,
         }
         self._missed_call_reminders: list[dict[str, Any]] = []
 
@@ -1043,6 +1195,14 @@ class AdaptiveAiProfiler:
         self._game_mode_active: bool = False
         self._game_name: str = ""
         self._cinema_mode_active: bool = False
+        self._vlc_fullscreen_hibernate: bool = False
+        self._vlc_fs_candidate_since: float | None = None
+        self._vlc_cinema_exempt: bool = False
+        self._laptop_battery_standby: bool = False
+        self._laptop_low_batt_streak: int = 0
+        self._laptop_low_batt_since: float | None = None
+        self._phone_game_mode_suspended: bool = False
+        self._phone_game_package: str = ""
         self._meeting_mode_active: bool = False
         self._coding_focus_active: bool = False
         self._night_profile_active: bool = False
@@ -1176,6 +1336,145 @@ class AdaptiveAiProfiler:
             return self._game_mode_active
 
     @property
+    def vlc_fullscreen_hibernate(self) -> bool:
+        with self._lock:
+            return self._vlc_fullscreen_hibernate
+
+    @property
+    def laptop_battery_standby(self) -> bool:
+        with self._lock:
+            return self._laptop_battery_standby
+
+    @property
+    def phone_game_mode_suspended(self) -> bool:
+        with self._lock:
+            return self._phone_game_mode_suspended
+
+    def set_phone_game_mode_suspended(self, active: bool, package: str = "") -> None:
+        with self._lock:
+            prev = self._phone_game_mode_suspended
+            self._phone_game_mode_suspended = bool(active)
+            self._phone_game_package = str(package or "").strip()[:80] if active else ""
+            if bool(active) != prev:
+                self.log_decision(
+                    "game_mode",
+                    f"Phone Gaming — Paused ({self._phone_game_package or 'Game'})"
+                    if active
+                    else "Phone exited game — Resuming sync",
+                )
+
+    def evaluate_vlc_fullscreen_hibernate(
+        self,
+        *,
+        is_vlc_fullscreen: bool | None = None,
+        vlc_cinema_attached: bool = False,
+        now_mono: float | None = None,
+    ) -> tuple[bool, bool]:
+        """Returns (changed, active). Debounces entry 1.5s; exits immediately."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        raw_fs = (
+            detect_foreground_vlc_fullscreen()
+            if is_vlc_fullscreen is None
+            else bool(is_vlc_fullscreen)
+        )
+        with self._lock:
+            self._vlc_cinema_exempt = bool(vlc_cinema_attached)
+            enabled = self._options.get("vlc_fullscreen_hibernate", True)
+            prev = self._vlc_fullscreen_hibernate
+            if not enabled or not raw_fs:
+                self._vlc_fs_candidate_since = None
+                if prev:
+                    self._vlc_fullscreen_hibernate = False
+                    self._apply_process_priority(low=False)
+                    self.log_decision(
+                        "vlc_hibernate",
+                        "VLC exited full-screen → Full All Connect activity restored",
+                    )
+                    return True, False
+                return False, False
+
+            if prev:
+                return False, True
+            if self._vlc_fs_candidate_since is None:
+                self._vlc_fs_candidate_since = now
+                return False, False
+            if (now - self._vlc_fs_candidate_since) >= 1.5:
+                self._vlc_fullscreen_hibernate = True
+                self._apply_process_priority(low=True)
+                self.log_decision(
+                    "vlc_hibernate",
+                    "VLC Full-Screen Peak Hibernation active"
+                    + (" (4K Cinema stream exempted)" if vlc_cinema_attached else ""),
+                )
+                return True, True
+            return False, False
+
+    def evaluate_laptop_battery_standby(
+        self,
+        *,
+        has_battery: bool,
+        battery_percent: int | None,
+        is_charging: bool,
+        now_mono: float | None = None,
+    ) -> tuple[str, int]:
+        """
+        Strict 20% enter / 21% resume hysteresis.
+        Returns ('enter' | 'exit' | 'none', pct).
+        Desktop PCs without battery NEVER enter standby.
+        """
+        if not has_battery or battery_percent is None:
+            return "none", 0
+        try:
+            pct = int(battery_percent)
+        except (TypeError, ValueError):
+            return "none", 0
+        if not (1 <= pct <= 100):
+            return "none", 0
+
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            enabled = self._options.get("laptop_battery_standby_20", True)
+            if not enabled:
+                self._laptop_low_batt_streak = 0
+                self._laptop_low_batt_since = None
+                if self._laptop_battery_standby:
+                    self._laptop_battery_standby = False
+                    self._apply_process_priority(low=False)
+                    self.log_decision("battery", "Laptop 20% Battery Standby disabled → Resumed")
+                    return "exit", pct
+                return "none", pct
+
+            if self._laptop_battery_standby:
+                if pct >= 21:
+                    self._laptop_battery_standby = False
+                    self._laptop_low_batt_streak = 0
+                    self._laptop_low_batt_since = None
+                    self._apply_process_priority(low=False)
+                    self.log_decision(
+                        "battery",
+                        f"Laptop battery reached {pct}% → Auto-resumed all services",
+                    )
+                    return "exit", pct
+                return "none", pct
+
+            if not is_charging and pct <= 20:
+                self._laptop_low_batt_streak += 1
+                if self._laptop_low_batt_since is None:
+                    self._laptop_low_batt_since = now
+                if self._laptop_low_batt_streak >= 2 or (now - self._laptop_low_batt_since) >= 5.0:
+                    self._laptop_battery_standby = True
+                    self._apply_process_priority(low=True)
+                    self.log_decision(
+                        "battery",
+                        f"Laptop battery hit {pct}% → Entered Battery Standby (auto-resumes at 21%)",
+                    )
+                    return "enter", pct
+            else:
+                self._laptop_low_batt_streak = 0
+                self._laptop_low_batt_since = None
+            return "none", pct
+
+    @property
     def public_wifi_shield_active(self) -> bool:
         with self._lock:
             return self._options.get("public_wifi_shield", True) and self._public_wifi_active
@@ -1185,6 +1484,8 @@ class AdaptiveAiProfiler:
         if is_call:
             return False, ""
         with self._lock:
+            if self._vlc_fullscreen_hibernate:
+                return True, "VLC Full-Screen Peak Hibernation"
             if self._screen_share_active and self._options.get("screen_share_privacy_shield", True):
                 return True, f"Screen-Share Privacy Shield ({self._screen_share_app or 'Sharing'})"
             if self._game_mode_active and self._options.get("auto_game_mode", True):
@@ -1534,12 +1835,7 @@ class AdaptiveAiProfiler:
         if low == self._priority_lowered:
             return
         try:
-            import psutil
-
-            proc = psutil.Process()
-            proc.nice(
-                psutil.BELOW_NORMAL_PRIORITY_CLASS if low else psutil.NORMAL_PRIORITY_CLASS
-            )
+            set_process_eco_qos(low)
             self._priority_lowered = low
         except Exception:
             pass
@@ -1550,6 +1846,11 @@ class AdaptiveAiProfiler:
                 "game_mode_active": self._game_mode_active,
                 "game_name": self._game_name,
                 "cinema_mode_active": self._cinema_mode_active,
+                "vlc_fullscreen_hibernate": self._vlc_fullscreen_hibernate,
+                "vlc_cinema_exempt": self._vlc_cinema_exempt,
+                "laptop_battery_standby": self._laptop_battery_standby,
+                "phone_game_mode_suspended": self._phone_game_mode_suspended,
+                "phone_game_package": self._phone_game_package,
                 "meeting_mode_active": self._meeting_mode_active,
                 "coding_focus_active": self._coding_focus_active,
                 "night_profile_active": self._night_profile_active,
@@ -1881,6 +2182,9 @@ class AdaptiveAiProfiler:
                 "effective_mode": self._effective_performance_mode,
                 "game_mode_active": self._game_mode_active,
                 "cinema_mode_active": self._cinema_mode_active,
+                "vlc_fullscreen_hibernate": self._vlc_fullscreen_hibernate,
+                "laptop_battery_standby": self._laptop_battery_standby,
+                "phone_game_mode_suspended": self._phone_game_mode_suspended,
                 "meeting_mode_active": self._meeting_mode_active,
                 "phone_eta_to_80_min": self.ml.battery_eta.predict("phone").get("phone_eta_to_80_min"),
                 "laptop_eta_to_80_min": self.ml.battery_eta.predict("laptop").get("laptop_eta_to_80_min"),

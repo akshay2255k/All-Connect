@@ -1,6 +1,9 @@
 package com.appu.allconnect.mobile_app
 
 import android.app.ActivityManager
+import android.app.NotificationManager
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
 import android.content.Context
@@ -69,10 +72,27 @@ object PhoneAdaptiveAiEngine {
         OPT_OVERNIGHT_SLEEP
     )
 
+    private const val GAME_ENTER_DEBOUNCE_MS = 1500L
     private const val GAME_EXIT_DEBOUNCE_MS = 3000L
     private const val THERMAL_MOD_C = 40.0f
     private const val THERMAL_HIGH_C = 43.0f
     private const val SMART_CHARGE_MAX_C = 38.0f
+
+    private val TRANSIENT_OVERLAY_PACKAGES = setOf(
+        "com.android.systemui",
+        "android",
+        "com.google.android.permissioncontroller",
+        "com.android.permissioncontroller",
+        "com.android.incallui",
+        "com.google.android.dialer",
+        "com.oplus.games",
+        "com.coloros.gamespace",
+        "com.heytap.games",
+        "com.xiaomi.joyose",
+        "com.miui.securitycenter",
+        "com.samsung.android.game.gametools",
+        "com.vivo.gamecube"
+    )
 
     private val KNOWN_GAME_TOKENS = listOf(
         "com.pubg", "bgmi", "com.dts.freefire", "freefire",
@@ -100,7 +120,9 @@ object PhoneAdaptiveAiEngine {
 
     @Volatile private var appContext: Context? = null
     @Volatile var gameModeActive: Boolean = false; private set
+    @Volatile var gameModeSuspended: Boolean = false; private set
     @Volatile var activeGamePackage: String = ""; private set
+    @Volatile var screenOff: Boolean = false; private set
     @Volatile var heavyTaskActive: Boolean = false; private set
     @Volatile var activeHeavyPackage: String = ""; private set
     @Volatile var batteryPercent: Int = -1; private set
@@ -139,6 +161,8 @@ object PhoneAdaptiveAiEngine {
     @Volatile private var lastEmitMs: Long = 0L
     @Volatile private var lastChargingSyncNotifyMs: Long = 0L
     @Volatile private var lastGameExitCandidateMs: Long = 0L
+    @Volatile private var pendingGameEnterPkg: String = ""
+    @Volatile private var lastA11yEventMs: Long = 0L
     @Volatile private var pendingSavedMirrorTier: String = ""
 
     private var batteryReceiver: BroadcastReceiver? = null
@@ -150,13 +174,130 @@ object PhoneAdaptiveAiEngine {
     private var accelSensor: Sensor? = null
     private var sensorsRegistered = false
 
+    private val gameEnterRunnable = Runnable {
+        val ctx = appContext ?: return@Runnable
+        val pkg = pendingGameEnterPkg
+        if (pkg.isEmpty() || !AppPowerState.isEnabled(ctx) || !isOptEnabled(ctx, OPT_GAME_MODE)) return@Runnable
+        if (gameModeActive && activeGamePackage == pkg && gameModeSuspended) return@Runnable
+        enterGameModeFullStop(ctx, pkg)
+    }
+
     private val gameExitRunnable = Runnable {
+        val ctx = appContext ?: return@Runnable
         if (gameModeActive && lastGameExitCandidateMs > 0L) {
-            gameModeActive = false
-            activeGamePackage = ""
-            lastGameExitCandidateMs = 0L
-            restoreMirrorIfNeeded()
-            emitStateChanged(immediate = true, reason = "game_exit_resume")
+            exitGameModeFullResume(ctx)
+        }
+    }
+
+    private val usageStatsPollRunnable = object : Runnable {
+        override fun run() {
+            val ctx = appContext ?: return
+            if (!started.get() || screenOff || !AppPowerState.isEnabled(ctx)) return
+            val now = System.currentTimeMillis()
+            // Only use UsageStats fallback when Accessibility hasn't reported recently
+            if (isOptEnabled(ctx, OPT_GAME_MODE) && (now - lastA11yEventMs) > 4_000L) {
+                aiExecutor.execute {
+                    val fg = queryForegroundPackageUsageStats(ctx)
+                    if (!fg.isNullOrEmpty()) {
+                        mainHandler.post { onForegroundPackageChanged(ctx, fg, fromUsageStats = true) }
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, 2_500L)
+        }
+    }
+
+    private fun enterGameModeFullStop(ctx: Context, pkg: String) {
+        gameModeActive = true
+        gameModeSuspended = true
+        activeGamePackage = pkg
+        lastGameExitCandidateMs = 0L
+        AppPowerState.setGameModeSuspended(ctx, true)
+
+        // Step 1: Notify Dart (best-effort 300ms to send encrypted notice to PC)
+        mainHandler.post {
+            NativeBridge.methodChannel?.invokeMethod(
+                "onPhoneGameModeFullStop",
+                mapOf("game_package" to pkg)
+            )
+        }
+        // Step 2: After brief grace for PC notice, execute true native full-stop
+        mainHandler.postDelayed({
+            if (!gameModeSuspended) return@postDelayed
+            suspendMirrorForShield(ctx, "Game Mode Full-Stop active")
+            try { ctx.stopService(Intent(ctx, PhoneCameraService::class.java)) } catch (_: Exception) {}
+            try {
+                ctx.startService(Intent(ctx, KeepAliveService::class.java).apply {
+                    action = KeepAliveService.ACTION_STOP
+                })
+            } catch (_: Exception) {
+                try { ctx.stopService(Intent(ctx, KeepAliveService::class.java)) } catch (_: Exception) {}
+            }
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancelAll()
+            } catch (_: Exception) {}
+        }, 320L)
+        emitStateChanged(immediate = true, reason = "game_enter_full_stop")
+    }
+
+    private fun exitGameModeFullResume(ctx: Context) {
+        mainHandler.removeCallbacks(gameEnterRunnable)
+        mainHandler.removeCallbacks(gameExitRunnable)
+        pendingGameEnterPkg = ""
+        lastGameExitCandidateMs = 0L
+        gameModeActive = false
+        gameModeSuspended = false
+        activeGamePackage = ""
+        AppPowerState.setGameModeSuspended(ctx, false)
+
+        // NEVER restart if manual Master Power is OFF or Battery Auto-OFF triggered
+        if (!AppPowerState.isEnabled(ctx)) {
+            emitStateChanged(immediate = true, reason = "game_exit_master_off")
+            return
+        }
+
+        restoreMirrorIfNeeded()
+        // Restart KeepAliveService safely handling Android 12+ ForegroundServiceStartNotAllowedException
+        try {
+            ContextCompat.startForegroundService(
+                ctx,
+                Intent(ctx, KeepAliveService::class.java).apply {
+                    action = KeepAliveService.ACTION_START
+                    putExtra(KeepAliveService.EXTRA_STATUS, "Reconnecting...")
+                }
+            )
+        } catch (_: Exception) {
+            // Gracefully fall back to headless Dart reconnect below
+        }
+        mainHandler.post {
+            NativeBridge.methodChannel?.invokeMethod("onPhoneGameModeResumed", emptyMap<String, Any>())
+        }
+        emitStateChanged(immediate = true, reason = "game_exit_resume")
+    }
+
+    private fun queryForegroundPackageUsageStats(ctx: Context): String? {
+        return try {
+            val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
+            val end = System.currentTimeMillis()
+            val start = end - 10_000L
+            val events = usm.queryEvents(start, end) ?: return null
+            val ev = UsageEvents.Event()
+            var lastPkg: String? = null
+            while (events.hasNextEvent()) {
+                events.getNextEvent(ev)
+                @Suppress("DEPRECATION")
+                if (ev.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && ev.eventType == UsageEvents.Event.ACTIVITY_RESUMED)
+                ) {
+                    if (!ev.packageName.isNullOrEmpty()) {
+                        lastPkg = ev.packageName
+                    }
+                }
+            }
+            lastPkg
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -265,12 +406,15 @@ object PhoneAdaptiveAiEngine {
             evaluateMemoryPressure(ctx)
         }
         mainHandler.postDelayed(periodicEvalRunnable, 8_000L)
+        mainHandler.postDelayed(usageStatsPollRunnable, 2_500L)
     }
 
     fun stop(context: Context) {
         started.set(false)
+        mainHandler.removeCallbacks(gameEnterRunnable)
         mainHandler.removeCallbacks(gameExitRunnable)
         mainHandler.removeCallbacks(periodicEvalRunnable)
+        mainHandler.removeCallbacks(usageStatsPollRunnable)
         unregisterSensors()
         batteryReceiver?.let { r ->
             try { context.applicationContext.unregisterReceiver(r) } catch (_: Exception) {}
@@ -290,13 +434,35 @@ object PhoneAdaptiveAiEngine {
         cameraCallback = null
     }
 
-    fun onForegroundPackageChanged(context: Context, packageName: String) {
+    fun onForegroundPackageChanged(
+        context: Context,
+        packageName: String,
+        fromUsageStats: Boolean = false
+    ) {
         val ctx = context.applicationContext
         appContext = ctx
         if (!AppPowerState.isEnabled(ctx)) return
+        if (!fromUsageStats) {
+            lastA11yEventMs = System.currentTimeMillis()
+        }
         val pkg = packageName.trim().lowercase(Locale.US)
-        if (pkg.isEmpty() || pkg == ctx.packageName.lowercase(Locale.US)) return
-        if (pkg == "com.android.systemui" || pkg.contains("inputmethod") || pkg.contains("keyboard")) return
+        if (pkg.isEmpty()) return
+
+        // Opening All Connect explicitly triggers INSTANT game-mode exit & resume!
+        if (pkg == ctx.packageName.lowercase(Locale.US)) {
+            if (gameModeActive || gameModeSuspended) {
+                exitGameModeFullResume(ctx)
+            }
+            return
+        }
+
+        // Ignore transient system / game-helper overlays so volume/quick-settings/Game Space never exit Game Mode
+        if (pkg in TRANSIENT_OVERLAY_PACKAGES ||
+            pkg.contains("inputmethod") ||
+            pkg.contains("keyboard")
+        ) {
+            return
+        }
 
         val isGame = isOptEnabled(ctx, OPT_GAME_MODE) && isGamePackage(ctx, pkg)
         val isHeavy = !isGame && isOptEnabled(ctx, OPT_HEAVY_TASK) && isHeavyPackage(pkg)
@@ -305,15 +471,20 @@ object PhoneAdaptiveAiEngine {
             mainHandler.removeCallbacks(gameExitRunnable)
             lastGameExitCandidateMs = 0L
             if (!gameModeActive || activeGamePackage != pkg) {
-                gameModeActive = true
-                activeGamePackage = pkg
-                suspendMirrorForShield(ctx, "Game Mode active — paused heavy sync & mirroring")
-                emitStateChanged(immediate = true, reason = "game_enter")
+                pendingGameEnterPkg = pkg
+                mainHandler.removeCallbacks(gameEnterRunnable)
+                mainHandler.postDelayed(gameEnterRunnable, GAME_ENTER_DEBOUNCE_MS)
             }
-        } else if (gameModeActive) {
-            lastGameExitCandidateMs = System.currentTimeMillis()
-            mainHandler.removeCallbacks(gameExitRunnable)
-            mainHandler.postDelayed(gameExitRunnable, GAME_EXIT_DEBOUNCE_MS)
+        } else {
+            if (pendingGameEnterPkg.isNotEmpty() && !gameModeActive) {
+                pendingGameEnterPkg = ""
+                mainHandler.removeCallbacks(gameEnterRunnable)
+            }
+            if (gameModeActive) {
+                lastGameExitCandidateMs = System.currentTimeMillis()
+                mainHandler.removeCallbacks(gameExitRunnable)
+                mainHandler.postDelayed(gameExitRunnable, GAME_EXIT_DEBOUNCE_MS)
+            }
         }
 
         if (isHeavy != heavyTaskActive) {
@@ -677,19 +848,24 @@ object PhoneAdaptiveAiEngine {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        screenOff = false
                         if (overnightDeepSleep) {
                             overnightDeepSleep = false
                             emitStateChanged(immediate = true, reason = "overnight_wake")
                         }
-                        if (AppPowerState.isEnabled(ctx)) {
+                        if (AppPowerState.isEnabled(ctx) && !AppPowerState.isGameModeSuspended(ctx)) {
                             // <2s fast wake reconnect!
                             NativeBridge.triggerBackgroundReconnect(ctx)
                         }
                         if (isOptEnabled(ctx, OPT_POCKET_SAVER)) {
                             registerSensors(ctx)
                         }
+                        mainHandler.removeCallbacks(usageStatsPollRunnable)
+                        mainHandler.postDelayed(usageStatsPollRunnable, 2_500L)
                     }
                     Intent.ACTION_SCREEN_OFF -> {
+                        screenOff = true
+                        mainHandler.removeCallbacks(usageStatsPollRunnable)
                         unregisterSensors()
                         aiExecutor.execute { evaluateOvernightSleep(ctx) }
                     }
@@ -809,6 +985,8 @@ object PhoneAdaptiveAiEngine {
         }
         return mapOf(
             "phone_game_mode" to gameModeActive,
+            "game_mode_suspended" to gameModeSuspended,
+            "screen_off" to screenOff,
             "active_game_package" to activeGamePackage,
             "heavy_task_active" to heavyTaskActive,
             "active_heavy_package" to activeHeavyPackage,

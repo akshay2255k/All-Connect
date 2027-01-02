@@ -23,7 +23,15 @@ class BootReceiver : BroadcastReceiver() {
                     return
                 }
             }
-            if (!AppPowerState.isEnabled(appCtx)) {
+            if (action == Intent.ACTION_BOOT_COMPLETED ||
+                action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
+                action == Intent.ACTION_MY_PACKAGE_REPLACED ||
+                action == "android.intent.action.QUICKBOOT_POWERON"
+            ) {
+                // Never stay locked out after reboot/upgrade mid-game
+                AppPowerState.setGameModeSuspended(appCtx, false)
+            }
+            if (!AppPowerState.isEnabled(appCtx) || AppPowerState.isGameModeSuspended(appCtx)) {
                 return
             }
             NativeBridge.getOrCreateEngine(appCtx)

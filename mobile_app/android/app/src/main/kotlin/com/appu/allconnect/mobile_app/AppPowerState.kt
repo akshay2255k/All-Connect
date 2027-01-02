@@ -5,6 +5,7 @@ import android.content.Context
 object AppPowerState {
     private const val PREFS_NAME = "all_connect_master_power"
     private const val KEY_ENABLED = "master_enabled"
+    private const val KEY_GAME_MODE_SUSPENDED = "game_mode_suspended"
 
     val BG_PREF_KEYS = listOf(
         "bg_wallpaper_sync",
@@ -36,6 +37,29 @@ object AppPowerState {
             prefs.getBoolean(KEY_ENABLED, true)
         } catch (_: Exception) {
             true
+        }
+    }
+
+    fun isGameModeSuspended(context: Context): Boolean {
+        return try {
+            val prefs = context.applicationContext.getSharedPreferences(
+                PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs.getBoolean(KEY_GAME_MODE_SUSPENDED, false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun setGameModeSuspended(context: Context, suspended: Boolean) {
+        try {
+            val prefs = context.applicationContext.getSharedPreferences(
+                PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs.edit().putBoolean(KEY_GAME_MODE_SUSPENDED, suspended).commit()
+        } catch (_: Exception) {
         }
     }
 
